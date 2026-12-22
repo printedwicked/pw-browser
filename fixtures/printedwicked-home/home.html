@@ -1,0 +1,875 @@
+<!doctype html>
+<html lang="en">
+  <head>
+<!-- PHP includes, not SSI.
+
+     This page used Server Side Includes like the rest of the site. This
+     host does not run mod_include: not on .html, not on .shtml, confirmed by
+     a test page where both #echo and #include produced nothing. No .htaccess
+     line can enable a module the server has not loaded.
+
+     SSI also failed silently — the directives were served as ordinary HTML
+     comments, the page returned 200, nothing reached the error log, and the
+     page simply arrived with no nav, no fonts and no footer.
+
+     PHP include does the same job, in one line, everywhere PHP runs.
+     DOCUMENT_ROOT because include takes a filesystem path and not a URL: a
+     bare "/includes/nav.php" would be looked up from the server's root
+     directory rather than the site's. The fragments in /includes/ are
+     unchanged — they are plain HTML and do not care who assembles them. -->
+
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- color-scheme and theme-color are set once, in head.php below.
+         They used to be duplicated here, and because the FIRST tag wins
+         the copy in head.php never applied on this page. -->
+    <title>MEMENTO &mdash; Index</title>
+    <meta name="description" content="Project index." />
+
+    <!-- Favicon, the site's four faces, and the shared stage stylesheet —
+         which is what styles the utility strip below. Assembled by SSI at
+         request time; Vite passes the comment through untouched. -->
+    <script>
+(function () {
+  var d = document.documentElement, lock = "", def = "dark", t = null;
+  if (lock) { t = lock; d.setAttribute('data-theme-lock', lock); }
+  else {
+    try { t = localStorage.getItem('pw-theme'); } catch (e) {}
+    if (t !== 'light' && t !== 'dark') t = def;
+  }
+  d.setAttribute('data-theme', t);
+})();
+</script>
+<!-- Browser chrome colour, and the identity when someone installs the site.
+
+     TWO theme-colors, chosen by the visitor's OS theme rather than by the
+     page - the page is dark either way. Light gets the void, so the toolbar
+     disappears into the page; dark gets Dopesmoker's orchid, which is the one
+     colour on this site that reads as PRINTED WICKED rather than as any one
+     destination.
+
+     A browser that does not understand `media` here takes the first, which is
+     the void - the same flat value every page used to hardcode, so nothing
+     regresses.
+
+     THIS IS NOW THE ONLY PLACE THESE ARE SET. index.php, category.php and
+     collaborator.php each carried their own copy above their include of this
+     file, and the first tag wins - so head.php's value was being ignored on
+     every page that had one. The duplicates are gone. -->
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#050505" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#b563d8" media="(prefers-color-scheme: dark)">
+
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" href="/projects/mesh-viewer/assets/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/assets/pw/apple-touch-icon.png">
+<link rel="manifest" href="/site.webmanifest">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;900&family=Archivo+Black&family=Space+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/assets/pw/stage.css?v=1797369259">
+<link rel="stylesheet" href="/assets/pw/stage.light.css?v=1797369259">
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-MJ91XYLZCT"></script>
+<script>
+window.dataLayer = window.dataLayer || [];
+function gtag(){dataLayer.push(arguments);}
+gtag('js', new Date());
+gtag('config', "G-MJ91XYLZCT", { content_group: "home" });
+window.pwTrack = function (name, params) { try { gtag('event', name, params || {}); } catch (e) {} };
+</script>
+    <script type="module" crossorigin src="./assets/index-9aZx33zt.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-mgC7tKGl.css">
+    <link rel="stylesheet" href="/assets/index.light.css?v=1790811275">
+  </head>
+  <body>
+    <!-- The site nav, shared with every other page. It lives OUTSIDE
+         #root deliberately: React replaces that element's contents on
+         mount and would wipe anything placed inside it. -->
+    <header class="pw-strip">
+  <a class="pw-strip__home" href="/" aria-current="page">PRINTED WICKED</a>
+
+  <nav class="pw-strip__links" aria-label="Sections">
+    <div class="pw-strip__group">
+      <a class="pw-strip__link" href="/now/">Now</a>
+    </div>
+    <!-- The group is the hover target, so the pointer can travel from the
+         link down into the menu without crossing a gap that would close it. -->
+    <div class="pw-strip__group" data-pw-menu>
+      <a class="pw-strip__link" href="/shop/">Shop</a>
+
+      <!-- Hidden in the markup and revealed by the script below, because a
+           caret is only worth having where something can respond to a tap.
+           Without JavaScript the menu still opens on hover and on keyboard
+           focus, and this button would be a control that does nothing. -->
+      <button class="pw-strip__caret" type="button" hidden
+              aria-expanded="false" aria-controls="pw-menu-shop"
+              aria-label="Shop menu">
+        <span aria-hidden="true">&#9662;</span>
+      </button>
+
+      <ul class="pw-menu" id="pw-menu-shop">
+        <li class="pw-menu__item">
+          <a class="pw-menu__link pw-hue-gold" href="/shop/engravings/">Engravings</a>
+        </li>
+        <li class="pw-menu__item">
+          <a class="pw-menu__link pw-hue-xeno" href="/shop/3d-printed/">3D Printed</a>
+        </li>
+        <li class="pw-menu__item">
+          <a class="pw-menu__link pw-hue-orchid" href="/shop/collaborations/">Collaborations</a>
+        </li>
+      </ul>
+    </div>
+    <div class="pw-strip__group">
+      <a class="pw-strip__link" href="/makers/">Standard Contraband</a>
+    </div>
+    <div class="pw-strip__group">
+      <a class="pw-strip__link" href="/gallery/">Gallery</a>
+    </div>
+    <!-- The group is the hover target, so the pointer can travel from the
+         link down into the menu without crossing a gap that would close it. -->
+    <div class="pw-strip__group" data-pw-menu>
+      <a class="pw-strip__link" href="/projects/">Projects</a>
+
+      <!-- Hidden in the markup and revealed by the script below, because a
+           caret is only worth having where something can respond to a tap.
+           Without JavaScript the menu still opens on hover and on keyboard
+           focus, and this button would be a control that does nothing. -->
+      <button class="pw-strip__caret" type="button" hidden
+              aria-expanded="false" aria-controls="pw-menu-projects"
+              aria-label="Projects menu">
+        <span aria-hidden="true">&#9662;</span>
+      </button>
+
+      <ul class="pw-menu" id="pw-menu-projects">
+        <li class="pw-menu__item">
+          <a class="pw-menu__link pw-hue-gold" href="/projects/hustle/">Stick Hustle</a>
+        </li>
+        <li class="pw-menu__item">
+          <a class="pw-menu__link pw-hue-ember" href="/projects/pulse-grid/">Pulse Grid</a>
+        </li>
+        <li class="pw-menu__item">
+          <a class="pw-menu__link pw-hue-ember" href="/projects/zimsmith/">Zimsmith</a>
+        </li>
+        <li class="pw-menu__item">
+          <a class="pw-menu__link pw-hue-ember" href="/projects/live-translate/">Live Translate</a>
+        </li>
+        <li class="pw-menu__item">
+          <a class="pw-menu__link pw-hue-ember" href="/projects/chip-load/">Chip Load</a>
+        </li>
+        <li class="pw-menu__item">
+          <a class="pw-menu__link pw-hue-ember" href="/projects/cipher-forge/">Cipher Forge</a>
+        </li>
+        <li class="pw-menu__item">
+          <a class="pw-menu__link pw-hue-ember" href="https://fpv.printedwicked.com/">FPV Live</a>
+        </li>
+        <li class="pw-menu__item">
+          <a class="pw-menu__link pw-hue-crimson" href="/projects/haunt/">Haunted AR Photobooth</a>
+        </li>
+        <li class="pw-menu__item">
+          <a class="pw-menu__link pw-hue-violet" href="https://id-iris.printedwicked.com/">idiris</a>
+        </li>
+        <li class="pw-menu__item">
+          <a class="pw-menu__link pw-hue-lumen" href="https://mesh.printedwicked.com/">Mesh Comms</a>
+        </li>
+        <li class="pw-menu__item">
+          <a class="pw-menu__link pw-hue-ember" href="/projects/mesh-viewer/">3D Mesh Viewer</a>
+        </li>
+        <li class="pw-menu__item">
+          <a class="pw-menu__link pw-hue-azure" href="/projects/radio-bench/">Radio Bench</a>
+        </li>
+        <li class="pw-menu__item">
+          <a class="pw-menu__link pw-hue-azure" href="https://sdr.printedwicked.com/">N6ADL WebSDR</a>
+        </li>
+        <li class="pw-menu__item">
+          <a class="pw-menu__link pw-hue-crimson" href="/projects/sentinel/">PW Sentinel</a>
+        </li>
+        <li class="pw-menu__item">
+          <a class="pw-menu__link pw-hue-lumen" href="/projects/we-see-you/">We See You</a>
+        </li>
+      </ul>
+    </div>
+    <!-- The group is the hover target, so the pointer can travel from the
+         link down into the menu without crossing a gap that would close it. -->
+    <div class="pw-strip__group" data-pw-menu>
+      <a class="pw-strip__link" href="/drops/">Drops</a>
+
+      <!-- Hidden in the markup and revealed by the script below, because a
+           caret is only worth having where something can respond to a tap.
+           Without JavaScript the menu still opens on hover and on keyboard
+           focus, and this button would be a control that does nothing. -->
+      <button class="pw-strip__caret" type="button" hidden
+              aria-expanded="false" aria-controls="pw-menu-drops"
+              aria-label="Drops menu">
+        <span aria-hidden="true">&#9662;</span>
+      </button>
+
+      <ul class="pw-menu" id="pw-menu-drops">
+        <li class="pw-menu__item">
+          <a class="pw-menu__link pw-hue-lumen" href="/drops/auction/">Auction</a>
+        </li>
+        <li class="pw-menu__item">
+          <a class="pw-menu__link pw-hue-rose" href="/drops/raffle/">Raffle</a>
+        </li>
+        <li class="pw-menu__item">
+          <a class="pw-menu__link pw-hue-mint" href="/drops/wall/">Push the Wall</a>
+        </li>
+      </ul>
+    </div>
+    <!-- The group is the hover target, so the pointer can travel from the
+         link down into the menu without crossing a gap that would close it. -->
+    <div class="pw-strip__group" data-pw-menu>
+      <a class="pw-strip__link" href="/custom/">Custom Ordering</a>
+
+      <!-- Hidden in the markup and revealed by the script below, because a
+           caret is only worth having where something can respond to a tap.
+           Without JavaScript the menu still opens on hover and on keyboard
+           focus, and this button would be a control that does nothing. -->
+      <button class="pw-strip__caret" type="button" hidden
+              aria-expanded="false" aria-controls="pw-menu-custom"
+              aria-label="Custom Ordering menu">
+        <span aria-hidden="true">&#9662;</span>
+      </button>
+
+      <ul class="pw-menu" id="pw-menu-custom">
+        <li class="pw-menu__item">
+          <a class="pw-menu__link pw-hue-gold" href="/custom/coin/">Coin Maker</a>
+        </li>
+        <li class="pw-menu__item">
+          <a class="pw-menu__link pw-hue-ember" href="/custom/buckle/">Buckle Maker</a>
+        </li>
+        <li class="pw-menu__item">
+          <a class="pw-menu__link pw-hue-forge" href="/custom/lighter/">Lighter Maker</a>
+        </li>
+      </ul>
+    </div>
+  </nav>
+  <a class="pw-strip__cart" href="/cart/" aria-label="Cart, 0 items">
+    Cart  </a>
+
+  <!-- Light / dark switch. Hidden until the script below has run (it does
+       nothing without it), and not drawn at all on a page that locks itself
+       dark - see $pw_theme_lock in head.php. Shows the theme you would GO TO:
+       a sun while dark, a moon while light. -->
+  <button class="pw-strip__theme" type="button" hidden
+          aria-label="Switch to light theme" title="Switch to light theme">
+    <svg class="pw-strip__theme-sun" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="4.2" fill="none" stroke="currentColor" stroke-width="1.8"/><g stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 2.5v2.6M12 18.9v2.6M2.5 12h2.6M18.9 12h2.6M5.3 5.3l1.8 1.8M16.9 16.9l1.8 1.8M5.3 18.7l1.8-1.8M16.9 7.1l1.8-1.8"/></g></svg>
+    <svg class="pw-strip__theme-moon" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" focusable="false"><path d="M20.2 14.6A8.3 8.3 0 0 1 9.4 3.8a8.3 8.3 0 1 0 10.8 10.8z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+  </button>
+
+  <!-- Shown only once the script has run and only on a narrow screen; see
+       the .pw-js rules in stage.css. Same reasoning as the caret. -->
+  <button class="pw-strip__burger" type="button"
+          aria-expanded="false" aria-controls="pw-nav-panel">Menu</button>
+</header>
+
+<!-- The narrow-screen menu. Rendered here rather than assembled in
+     JavaScript so there is one source for the link list, and so the markup
+     is in the page for anything that reads it without running scripts. -->
+<div class="pw-nav-panel" id="pw-nav-panel" hidden>
+  <nav aria-label="All sections">
+    <div class="pw-nav-panel__group">
+      <a class="pw-nav-panel__head" href="/now/">Now</a>
+    </div>
+    <div class="pw-nav-panel__group">
+      <a class="pw-nav-panel__head" href="/shop/">Shop</a>
+      <ul class="pw-nav-panel__list">
+        <li><a class="pw-nav-panel__link pw-hue-gold" href="/shop/engravings/">Engravings</a></li>
+        <li><a class="pw-nav-panel__link pw-hue-xeno" href="/shop/3d-printed/">3D Printed</a></li>
+        <li><a class="pw-nav-panel__link pw-hue-orchid" href="/shop/collaborations/">Collaborations</a></li>
+      </ul>
+    </div>
+    <div class="pw-nav-panel__group">
+      <a class="pw-nav-panel__head" href="/makers/">Standard Contraband</a>
+    </div>
+    <div class="pw-nav-panel__group">
+      <a class="pw-nav-panel__head" href="/gallery/">Gallery</a>
+    </div>
+    <div class="pw-nav-panel__group">
+      <a class="pw-nav-panel__head" href="/projects/">Projects</a>
+      <ul class="pw-nav-panel__list">
+        <li><a class="pw-nav-panel__link pw-hue-gold" href="/projects/hustle/">Stick Hustle</a></li>
+        <li><a class="pw-nav-panel__link pw-hue-ember" href="/projects/pulse-grid/">Pulse Grid</a></li>
+        <li><a class="pw-nav-panel__link pw-hue-ember" href="/projects/zimsmith/">Zimsmith</a></li>
+        <li><a class="pw-nav-panel__link pw-hue-ember" href="/projects/live-translate/">Live Translate</a></li>
+        <li><a class="pw-nav-panel__link pw-hue-ember" href="/projects/chip-load/">Chip Load</a></li>
+        <li><a class="pw-nav-panel__link pw-hue-ember" href="/projects/cipher-forge/">Cipher Forge</a></li>
+        <li><a class="pw-nav-panel__link pw-hue-ember" href="https://fpv.printedwicked.com/">FPV Live</a></li>
+        <li><a class="pw-nav-panel__link pw-hue-crimson" href="/projects/haunt/">Haunted AR Photobooth</a></li>
+        <li><a class="pw-nav-panel__link pw-hue-violet" href="https://id-iris.printedwicked.com/">idiris</a></li>
+        <li><a class="pw-nav-panel__link pw-hue-lumen" href="https://mesh.printedwicked.com/">Mesh Comms</a></li>
+        <li><a class="pw-nav-panel__link pw-hue-ember" href="/projects/mesh-viewer/">3D Mesh Viewer</a></li>
+        <li><a class="pw-nav-panel__link pw-hue-azure" href="/projects/radio-bench/">Radio Bench</a></li>
+        <li><a class="pw-nav-panel__link pw-hue-azure" href="https://sdr.printedwicked.com/">N6ADL WebSDR</a></li>
+        <li><a class="pw-nav-panel__link pw-hue-crimson" href="/projects/sentinel/">PW Sentinel</a></li>
+        <li><a class="pw-nav-panel__link pw-hue-lumen" href="/projects/we-see-you/">We See You</a></li>
+      </ul>
+    </div>
+    <div class="pw-nav-panel__group">
+      <a class="pw-nav-panel__head" href="/drops/">Drops</a>
+      <ul class="pw-nav-panel__list">
+        <li><a class="pw-nav-panel__link pw-hue-lumen" href="/drops/auction/">Auction</a></li>
+        <li><a class="pw-nav-panel__link pw-hue-rose" href="/drops/raffle/">Raffle</a></li>
+        <li><a class="pw-nav-panel__link pw-hue-mint" href="/drops/wall/">Push the Wall</a></li>
+      </ul>
+    </div>
+    <div class="pw-nav-panel__group">
+      <a class="pw-nav-panel__head" href="/custom/">Custom Ordering</a>
+      <ul class="pw-nav-panel__list">
+        <li><a class="pw-nav-panel__link pw-hue-gold" href="/custom/coin/">Coin Maker</a></li>
+        <li><a class="pw-nav-panel__link pw-hue-ember" href="/custom/buckle/">Buckle Maker</a></li>
+        <li><a class="pw-nav-panel__link pw-hue-forge" href="/custom/lighter/">Lighter Maker</a></li>
+      </ul>
+    </div>
+  </nav>
+</div>
+
+<!-- Second row, its own band. It was originally tucked into the right end
+     of the strip above, which read as clutter rather than as a trail: two
+     unrelated things sharing one line. On its own row it starts at the
+     same left inset as the wordmark, so the eye follows one vertical edge
+     down the page.
+
+     Always rendered, root included — where it is just "Home". The chrome's
+     height is what every page pads itself by to clear it, so a bar that
+     came and went would change that number from page to page. -->
+<nav class="pw-crumbs" aria-label="Breadcrumb">
+  <ol class="pw-crumbs__list">
+    <li class="pw-crumbs__item">
+      <span class="pw-crumbs__here" aria-current="page">Home</span>
+    </li>
+  </ol>
+</nav>
+
+<script>
+/* Nav behaviour. Inline and dependency-free on purpose: this file is
+   included by every page, but /assets/pw/scripts.php is not — the index
+   loads a React bundle instead — and a nav that only works on some pages is
+   worse than one that works with no script at all.
+
+   Everything here is enhancement. With scripts off the menus still open on
+   hover and on keyboard focus (CSS :hover and :focus-within), and the strip
+   keeps its horizontally scrolling row of category links on a phone. The
+   class below is what the stylesheet keys the JS-only affordances on, so
+   they never appear unless they can work. */
+(function () {
+  var root = document.documentElement;
+  root.classList.add('pw-js');
+
+  var groups = [].slice.call(document.querySelectorAll('[data-pw-menu]'));
+  var burger = document.querySelector('.pw-strip__burger');
+  var panel  = document.getElementById('pw-nav-panel');
+
+  function setGroup(group, open) {
+    var caret = group.querySelector('.pw-strip__caret');
+    if (open) group.setAttribute('data-open', '');
+    else group.removeAttribute('data-open');
+    if (caret) caret.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+
+  function closeGroups(except) {
+    groups.forEach(function (g) { if (g !== except) setGroup(g, false); });
+  }
+
+  function setPanel(open) {
+    if (!panel || !burger) return;
+    panel.hidden = !open;
+    burger.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+
+  groups.forEach(function (group) {
+    var caret = group.querySelector('.pw-strip__caret');
+    if (!caret) return;
+    caret.hidden = false;
+
+    caret.addEventListener('click', function (e) {
+      e.preventDefault();
+      var open = !group.hasAttribute('data-open');
+      closeGroups(group);
+      setGroup(group, open);
+    });
+
+    /* Tabbing out of an open menu should shut it, the same as clicking away
+       would. focusout fires before the new element takes focus, so the check
+       is deferred by a tick — otherwise activeElement is still <body> and
+       every tab inside the menu would read as leaving it. */
+    group.addEventListener('focusout', function () {
+      setTimeout(function () {
+        if (!group.contains(document.activeElement)) setGroup(group, false);
+      }, 0);
+    });
+  });
+
+  if (burger) {
+    burger.addEventListener('click', function () {
+      setPanel(panel.hidden);
+      closeGroups(null);
+    });
+  }
+
+  /* A tap anywhere else is the ordinary way to dismiss an open menu, and the
+     only way on a touch screen, where there is no pointer to move away. */
+  document.addEventListener('click', function (e) {
+    var t = e.target;
+    if (!t || typeof t.closest !== 'function') return;
+    if (!t.closest('[data-pw-menu]')) closeGroups(null);
+    if (panel && !panel.hidden &&
+        !t.closest('#pw-nav-panel') &&
+        !t.closest('.pw-strip__burger')) setPanel(false);
+  });
+
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Escape') return;
+
+    /* Escape returns focus to the control that opened the menu, which is the
+       convention — and is only safe because the stylesheet drops
+       :focus-within once this script has run. Without that, focus landing
+       back on the caret would re-open what Escape just closed. */
+    var open = document.querySelector('[data-pw-menu][data-open]');
+    if (open) {
+      var caret = open.querySelector('.pw-strip__caret');
+      closeGroups(null);
+      if (caret && open.contains(document.activeElement)) caret.focus();
+    }
+    if (panel && !panel.hidden) { setPanel(false); burger.focus(); }
+  });
+
+  /* Light / dark. head.php has already set data-theme before first paint;
+     this only wires the button and keeps the browser toolbar colour in step.
+     An explicit pick is remembered; until then the OS setting is followed,
+     live, so flipping the phone to light mode flips the page too. */
+  var themeBtn = document.querySelector('.pw-strip__theme');
+  var metas = [].slice.call(document.querySelectorAll('meta[name="theme-color"]'));
+  metas.forEach(function (m) { m.setAttribute('data-dark', m.getAttribute('content')); });
+
+  function applyTheme(t) {
+    if (root.hasAttribute('data-theme-lock')) return;
+    root.setAttribute('data-theme', t);
+    metas.forEach(function (m) {
+      m.setAttribute('content', t === 'light' ? '#f3eee3' : m.getAttribute('data-dark'));
+    });
+    if (themeBtn) {
+      var next = t === 'light' ? 'dark' : 'light';
+      themeBtn.setAttribute('aria-label', 'Switch to ' + next + ' theme');
+      themeBtn.setAttribute('title', 'Switch to ' + next + ' theme');
+    }
+    try { document.dispatchEvent(new CustomEvent('pw-theme', { detail: t })); } catch (e) {}
+  }
+
+  applyTheme(root.getAttribute('data-theme') === 'light' ? 'light' : 'dark');
+
+  if (themeBtn) {
+    themeBtn.hidden = false;
+    themeBtn.addEventListener('click', function () {
+      var t = root.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+      try { localStorage.setItem('pw-theme', t); } catch (e) {}
+      applyTheme(t);
+    });
+  }
+
+  /* No following the OS setting: dark is the default until the button says otherwise. */
+
+  /* Dragging the window from phone width back to desktop would otherwise
+     leave the panel open behind a strip that has gone back to showing its
+     links, with no visible control to shut it. */
+  window.addEventListener('resize', function () {
+    if (panel && !panel.hidden && window.innerWidth >= 720) setPanel(false);
+  });
+})();
+</script>
+
+<script src="/assets/pw/fpv-live-badge.js?v=1794349293" defer></script>
+
+    <!-- React mounts here and renders ONLY the stage: the WebGL dust, the
+         video layer, and the pointer/gyro input behind the parallax.
+         Everything it renders is position:fixed, so this element has no
+         height of its own. -->
+    <div id="root"></div>
+
+    <!-- The page's actual words. Plain HTML so they can be edited and
+         uploaded without rebuilding the bundle. Must sit outside #root:
+         React replaces that element's contents on mount. -->
+    <!-- Styles live here rather than in the stylesheet because
+     /assets/index-*.css is a Vite BUILD ARTIFACT with a hashed filename —
+     anything added there is destroyed by the next npm run build, and the
+     filename it is referenced by changes too. This file is hand-edited and
+     hand-uploaded, so a rule that belongs to this file's markup belongs in
+     this file.
+
+     WHY A SPAN AND NOT THE <br>. A transform needs a box to act on, and an
+     inline line broken by <br> is not one. Each line gets its own block-level
+     span instead; the <br> is gone because the spans already break.
+
+     ROTATED, NOT MIRRORED. rotate(180deg) turns the line genuinely upside
+     down — the letters run the other way, as they would if you spun the page.
+     scaleY(-1) only mirrors it top-to-bottom, which leaves the word order
+     reading left-to-right and is a reflection rather than an inversion.
+
+     Worth keeping straight now the words are PRINTED / WICKED rather than
+     AS ABOVE / SO BELOW: with a shorter second line the difference between
+     the two is more obvious, not less. A mirrored WICKED still reads
+     left-to-right and looks like a printing fault; a rotated one reads
+     right-to-left and looks deliberate.
+
+     WHY width: fit-content. A block-level span fills the whole column, so
+     rotating it 180 degrees swings the text to the opposite end of that
+     column and it lands hard right, off the left edge everything else on
+     this page is aligned to. Shrinking the box to the text means the box and
+     the text are the same thing, so the rotation happens in place and the
+     left edge stays put.
+
+     THE NUDGE. The rotation is about the centre of the LINE BOX, but capitals
+     do not sit centred in theirs — they hang from the baseline, filling the
+     upper part and leaving the empty descender space below. So a plain
+     rotation drops the glyphs by roughly that difference, opening a gap that
+     reads as a mistake rather than as intent. --hero-mirror-nudge lifts them
+     back, in em so it holds at every size in the clamp().
+
+     Tuned by calculation against Cinzel's metrics, not by eye — my sandbox
+     cannot load the real font. Check it on screen and adjust this one number
+     if the two lines do not sit as a tight pair. More negative closes the
+     gap; less opens it. -->
+<style>
+  .hero__line {
+    display: block;
+  }
+
+  .hero__line--mirrored {
+    --hero-mirror-nudge: -0.2em;
+    width: fit-content;
+    transform: translateY(var(--hero-mirror-nudge)) rotate(180deg);
+  }
+
+  /* The turned line is decoration, not a second reading of the name.
+     Screen readers get the words in order from the markup regardless, and
+     anyone who has asked for less motion is unaffected — this is a static
+     transform, nothing animates. */
+</style>
+
+<div class="frame">
+  <main class="hero" id="index">
+    <div class="hero__eyebrow">EST. 2019 &mdash;</div>
+
+    <!-- The name, in two lines, the second one turned over.
+         Was AS ABOVE / SO BELOW, where the flip was the phrase illustrating
+         itself. It is the studio name now and the inversion is style rather
+         than argument - which is a reason to keep it, not to drop it: the
+         page is a skull under falling dust, and a mark that reads one way
+         from above and another from below belongs on it. -->
+    <h1 class="hero__title">
+      <span class="hero__line">PRINTED</span>
+      <span class="hero__line hero__line--mirrored">WICKED</span>
+    </h1>
+
+    <p class="hero__lede">
+      A staging ground for my work. Storefront in development.    </p>
+
+    <!-- One roster per category, in the order sections.php lists them, so
+         the index reads in the same shape as the nav above it.
+
+         The numbering restarts in each category rather than running 01-06
+         down the page: a continuous count would imply a single ranked list
+         that the headings have just said it is not.
+
+         Rustland Revision is deliberately NOT listed, and cannot be —
+         sections.php does not name it. It is a client slug under the mesh
+         viewer, shared privately; publishing it here would both duplicate
+         the viewer entry and expose work that is not ours to announce. The
+         URL still works for anyone who has it, it just isn't advertised. -->
+    <h2 class="pw-roster-head">
+      <a href="/now/">Now</a>
+    </h2>
+    <p class="roster__blurb">What is running right now — every open drop, auction and wall, live.</p>
+    <h2 class="pw-roster-head">
+      <a href="/shop/">Shop</a>
+    </h2>
+
+    <ol class="roster" aria-label="Shop">
+      <li class="roster__row">
+        <a href="/shop/engravings/" class="roster__link">
+          <span class="roster__index">01</span>
+          <span class="roster__title">Engravings</span>
+          <span class="roster__blurb">Fibre-laser work on brass and steel.</span>
+          <span class="roster__status roster__status--in-progress">in-progress</span>
+        </a>
+      </li>
+      <li class="roster__row">
+        <a href="/shop/3d-printed/" class="roster__link">
+          <span class="roster__index">02</span>
+          <span class="roster__title">3D Printed</span>
+          <span class="roster__status roster__status--in-progress">in-progress</span>
+        </a>
+      </li>
+      <li class="roster__row">
+        <a href="/shop/collaborations/" class="roster__link">
+          <span class="roster__index">03</span>
+          <span class="roster__title">Collaborations</span>
+          <span class="roster__blurb">The pieces made with other people.</span>
+          <span class="roster__status roster__status--live">live</span>
+        </a>
+      </li>
+    </ol>
+    <h2 class="pw-roster-head">
+      <a href="/makers/">Standard Contraband</a>
+    </h2>
+    <p class="roster__blurb">Handmade work, listed by the people who made it. Buy it now, bid on it, haggle at the yard sale or take a raffle ticket.</p>
+    <h2 class="pw-roster-head">
+      <a href="/gallery/">Gallery</a>
+    </h2>
+    <p class="roster__blurb">Everything made here, shuffled. Filter by tag, or just let it play.</p>
+    <h2 class="pw-roster-head">
+      <a href="/projects/">Projects</a>
+    </h2>
+
+    <ol class="roster" aria-label="Projects">
+      <li class="roster__row">
+        <a href="/projects/hustle/" class="roster__link">
+          <span class="roster__index">01</span>
+          <span class="roster__title">Stick Hustle</span>
+          <span class="roster__blurb">A free stick-figure life, open every day. Work, train, brawl — points buy store credit.</span>
+          <span class="roster__status roster__status--live">live</span>
+        </a>
+      </li>
+      <li class="roster__row">
+        <a href="/projects/pulse-grid/" class="roster__link">
+          <span class="roster__index">02</span>
+          <span class="roster__title">Pulse Grid</span>
+          <span class="roster__blurb">Fiber laser settings that land on a clean grid, and a LightBurn library snapped to your source.</span>
+          <span class="roster__status roster__status--live">live</span>
+        </a>
+      </li>
+      <li class="roster__row">
+        <a href="/projects/zimsmith/" class="roster__link">
+          <span class="roster__index">03</span>
+          <span class="roster__title">Zimsmith</span>
+          <span class="roster__blurb">A website in, a .zim out. Keep whole sites offline for Kiwix, from a bookmark or a free Windows app.</span>
+          <span class="roster__status roster__status--live">live</span>
+        </a>
+      </li>
+      <li class="roster__row">
+        <a href="/projects/live-translate/" class="roster__link">
+          <span class="roster__index">04</span>
+          <span class="roster__title">Live Translate</span>
+          <span class="roster__blurb">Spanish videos and live streams with English captions and an English voice that matches the speaker. In your browser, or with the free Windows app.</span>
+          <span class="roster__status roster__status--live">live</span>
+        </a>
+      </li>
+      <li class="roster__row">
+        <a href="/projects/chip-load/" class="roster__link">
+          <span class="roster__index">05</span>
+          <span class="roster__title">Chip Load</span>
+          <span class="roster__blurb">Run the mill. Take orders, pick tools and feeds, touch off, cycle start, inspect, ship — or crash, and hear about it.</span>
+          <span class="roster__status roster__status--live">live</span>
+        </a>
+      </li>
+      <li class="roster__row">
+        <a href="/projects/cipher-forge/" class="roster__link">
+          <span class="roster__index">06</span>
+          <span class="roster__title">Cipher Forge</span>
+          <span class="roster__blurb">Build a payload, encrypt it, then attack your own ciphertext.</span>
+          <span class="roster__status roster__status--live">live</span>
+        </a>
+      </li>
+      <li class="roster__row">
+        <a href="https://fpv.printedwicked.com/" class="roster__link" rel="noopener">
+          <span class="roster__index">07</span>
+          <span class="roster__title">FPV Live</span>
+          <span class="roster__blurb">The Avata 2’s goggle view, live, whenever it is in the air.</span>
+          <span class="roster__status roster__status--live">live</span>
+        </a>
+      </li>
+      <li class="roster__row">
+        <a href="/projects/haunt/" class="roster__link">
+          <span class="roster__index">08</span>
+          <span class="roster__title">Haunted AR Photobooth</span>
+          <span class="roster__blurb">Full-size monsters through your phone camera. Summon one, stand beside it, take the picture.</span>
+          <span class="roster__status roster__status--live">live</span>
+        </a>
+      </li>
+      <li class="roster__row">
+        <a href="https://id-iris.printedwicked.com/" class="roster__link" rel="noopener">
+          <span class="roster__index">09</span>
+          <span class="roster__title">idiris</span>
+          <span class="roster__blurb">Know who’s visiting — but only the people who tell you. Consent-first, first-party identification: anonymous stays anonymous, and opt-out is real.</span>
+          <span class="roster__status roster__status--live">live</span>
+        </a>
+      </li>
+      <li class="roster__row">
+        <a href="https://mesh.printedwicked.com/" class="roster__link" rel="noopener">
+          <span class="roster__index">10</span>
+          <span class="roster__title">Mesh Comms</span>
+          <span class="roster__blurb">Private rooms for your people: encrypted chat, voice, push-to-talk, video and project boards. The server only ever holds ciphertext. Includes Mesh Chat, the open no-account room.</span>
+          <span class="roster__status roster__status--live">live</span>
+        </a>
+      </li>
+      <li class="roster__row">
+        <a href="/projects/mesh-viewer/" class="roster__link">
+          <span class="roster__index">11</span>
+          <span class="roster__title">3D Mesh Viewer</span>
+          <span class="roster__status roster__status--live">live</span>
+        </a>
+      </li>
+      <li class="roster__row">
+        <a href="/projects/radio-bench/" class="roster__link">
+          <span class="roster__index">12</span>
+          <span class="roster__title">Radio Bench</span>
+          <span class="roster__blurb">Program radios by the box: flash and configure MeshCore nodes, clone UV-5Rs, build channel lists from your ZIP, and watch the mesh on a live map that feeds ATAK.</span>
+          <span class="roster__status roster__status--live">live</span>
+        </a>
+      </li>
+      <li class="roster__row">
+        <a href="https://sdr.printedwicked.com/" class="roster__link" rel="noopener">
+          <span class="roster__index">13</span>
+          <span class="roster__title">N6ADL WebSDR</span>
+          <span class="roster__blurb">Tune the shop station live: HF to 70 cm panadapters, FT8 and APRS activity, and audio. Licensed guests can request a turn at the rig.</span>
+          <span class="roster__status roster__status--live">live</span>
+        </a>
+      </li>
+      <li class="roster__row">
+        <a href="/projects/sentinel/" class="roster__link">
+          <span class="roster__index">14</span>
+          <span class="roster__title">PW Sentinel</span>
+          <span class="roster__blurb">The site’s own defense layer, live: attack globe, tarpit leaderboard, payload museum, honeypot trips, the analyst’s briefs, time-to-ban and the signed threat feed.</span>
+          <span class="roster__status roster__status--live">live</span>
+        </a>
+      </li>
+      <li class="roster__row">
+        <a href="/projects/we-see-you/" class="roster__link">
+          <span class="roster__index">15</span>
+          <span class="roster__title">We See You</span>
+          <span class="roster__blurb">What this site can tell about you, shown to you. Your connection, your browser, your own trail in the log.</span>
+          <span class="roster__status roster__status--live">live</span>
+        </a>
+      </li>
+    </ol>
+    <h2 class="pw-roster-head">
+      <a href="/drops/">Drops</a>
+    </h2>
+
+    <ol class="roster" aria-label="Drops">
+      <li class="roster__row">
+        <a href="/drops/auction/" class="roster__link">
+          <span class="roster__index">01</span>
+          <span class="roster__title">Auction</span>
+          <span class="roster__blurb">One lot, one room. Build a bidder and fight for it.</span>
+          <span class="roster__status roster__status--live">live</span>
+        </a>
+      </li>
+      <li class="roster__row">
+        <a href="/drops/raffle/" class="roster__link">
+          <span class="roster__index">02</span>
+          <span class="roster__title">Raffle</span>
+          <span class="roster__blurb">Buy a sticker, get a ticket, watch the wall fill up.</span>
+          <span class="roster__status roster__status--live">live</span>
+        </a>
+      </li>
+      <li class="roster__row">
+        <a href="/drops/wall/" class="roster__link">
+          <span class="roster__index">03</span>
+          <span class="roster__title">Push the Wall</span>
+          <span class="roster__blurb">The more of us there are, the less it costs. Everybody pays the closing price.</span>
+          <span class="roster__status roster__status--live">live</span>
+        </a>
+      </li>
+    </ol>
+    <h2 class="pw-roster-head">
+      <a href="/custom/">Custom Ordering</a>
+    </h2>
+
+    <ol class="roster" aria-label="Custom Ordering">
+      <li class="roster__row">
+        <a href="/custom/coin/" class="roster__link">
+          <span class="roster__index">01</span>
+          <span class="roster__title">Coin Maker</span>
+          <span class="roster__blurb">Design your own coin, coffin pendant or dog tag.</span>
+          <span class="roster__status roster__status--live">live</span>
+        </a>
+      </li>
+      <li class="roster__row">
+        <a href="/custom/buckle/" class="roster__link">
+          <span class="roster__index">02</span>
+          <span class="roster__title">Buckle Maker</span>
+          <span class="roster__blurb">Your art on a brass belt buckle.</span>
+          <span class="roster__status roster__status--live">live</span>
+        </a>
+      </li>
+      <li class="roster__row">
+        <a href="/custom/lighter/" class="roster__link">
+          <span class="roster__index">03</span>
+          <span class="roster__title">Lighter Maker</span>
+          <span class="roster__blurb">Your art on a brass lighter, both sides.</span>
+          <span class="roster__status roster__status--live">live</span>
+        </a>
+      </li>
+    </ol>
+
+    <footer class="contact" id="contact">
+      <span class="contact__label">Contact</span>
+      <a class="contact__value" href="/cdn-cgi/l/email-protection#056c6b636a4575776c6b716061726c666e60612b666a68">
+        <span class="__cf_email__" data-cfemail="7910171f1639090b10170d1c1d0e101a121c1d571a1614">[email&#160;protected]</span>
+      </a>
+    </footer>
+  </main>
+</div>
+
+
+    <!-- The column: Amir's own recording of sand, looped, louder while
+         the scene is being panned. There is NO synthesis in this build —
+         the pour, pile, room tone, skull strikes and resonance were all
+         removed on 2026-08-26, because every version that contained any
+         of them still read as synthesised.
+
+         OFF until somebody presses the button, always. The button hides
+         itself on phones — see /includes/dust.php. No visual side.
+
+         These numbers are LIVE-EDITABLE from the browser console. Turn
+         the sound on, then:
+
+             pwDust.help()                  what everything does
+             pwDust.set({ volumePan: 0.2 }) takes effect immediately
+             pwDust.dump()                  paste-ready block for HERE
+
+         Nothing is persisted, so a reload always returns to exactly what
+         is written below.
+
+         volume     master at rest, 0-1.
+         volumePan  master while the scene is being PANNED. Rises in about
+                    a twentieth of a second, falls away over a quarter.
+                    Set equal to volume to switch the effect off.
+         panSense   how little pointer movement counts as a full pan. The
+                    one number that could not be measured here — headless
+                    Chromium throttles the frame rate, which corrupts any
+                    per-frame delta. Tune it on real hardware:
+                      setInterval(()=>console.log(
+                        pwDust.panSpeed().toFixed(2),
+                        pwDust.panLift().toFixed(2)), 100)
+                    and set panSense so a normal gesture drives panSpeed
+                    to about 1.0 and panLift reaches its ceiling.
+         double     a second copy of the loop at 0.87 speed so it never
+                    lines up with itself. 0 = off, because playing a
+                    recording back slow is a colouration. Turn it up only
+                    if the 20.6-second repeat ever becomes noticeable. -->
+    <script data-cfasync="false" src="/cdn-cgi/scripts/5c5dd728/cloudflare-static/email-decode.min.js"></script><script>window.PW_DUST = {
+      volume: 0.1,
+      volumePan: 0.15,
+      panSense: 1,
+      double: 0
+    };</script>
+    <!-- The button. Offered only to pointers and to screens at least 600 px
+     on their SHORT side, which is every laptop and every tablet and no
+     phone. Phones are excluded on purpose — they are the devices most
+     likely to be in a pocket, on a bus, or in a room with other people in
+     it, and a page that can make noise on one is a page you close.
+
+     `hidden` in the markup and not in CSS, so it is genuinely absent for
+     a visitor with no JavaScript rather than present and inert.
+
+     Bottom RIGHT: the index already has its tilt button bottom left. -->
+<button class="pw-sound" data-pw-dust type="button" hidden aria-pressed="false">
+  <span class="pw-sound__bars" aria-hidden="true"><i></i><i></i><i></i></span>
+  <span data-pw-dust-label>Dust</span>
+</button>
+
+<script src="/assets/pw/dust.js?v=1797369259" defer></script>
+  <script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"9dd46d769ec54b7a9de5c139e9dc6b55","r":1,"spa":2}' crossorigin="anonymous"></script>
+</body>
+</html>

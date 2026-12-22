@@ -1,0 +1,11 @@
+[package]
+name = "pwb"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "A web browser engine written from scratch. No dependencies."
+
+[dependencies]
+
+[profile.release]
+opt-level = 3

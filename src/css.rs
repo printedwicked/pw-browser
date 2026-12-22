@@ -1,0 +1,426 @@
+//! Stage 2a: CSS text -> rules.
+//!
+//! Handles style rules, selector lists, `!important`, comments and `@media` (width and screen/print
+//! tests against the viewport). Other at-rules are skipped whole.
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Compound {
+    pub tag: Option<String>,
+    pub id: Option<String>,
+    pub classes: Vec<String>,
+    /// `[name]` or `[name=value]`
+    pub attrs: Vec<(String, Option<String>)>,
+    pub pseudo: Vec<Pseudo>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pseudo {
+    Root,
+    FirstChild,
+    LastChild,
+    /// `:hover`, `::before` and anything else this engine does not act on: never matches.
+    Never,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Combinator {
+    Descendant,
+    Child,
+    NextSibling,
+    LaterSibling,
+}
+
+/// A complex selector, stored right to left: `parts[0]` is the element itself, and each later
+/// entry says how the next compound relates to the one before it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Selector {
+    pub subject: Compound,
+    pub ancestors: Vec<(Combinator, Compound)>,
+}
+
+impl Selector {
+    /// (ids, classes+attributes+pseudo-classes, tags)
+    pub fn specificity(&self) -> (u32, u32, u32) {
+        let mut s = (0, 0, 0);
+        for c in std::iter::once(&self.subject).chain(self.ancestors.iter().map(|(_, c)| c)) {
+            s.0 += c.id.is_some() as u32;
+            s.1 += (c.classes.len() + c.attrs.len() + c.pseudo.len()) as u32;
+            s.2 += c.tag.is_some() as u32;
+        }
+        s
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Declaration {
+    pub name: String,
+    pub value: String,
+    pub important: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Rule {
+    pub selectors: Vec<Selector>,
+    pub declarations: Vec<Declaration>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Stylesheet {
+    pub rules: Vec<Rule>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Viewport {
+    pub width: f32,
+    pub height: f32,
+}
+
+pub fn parse(css: &str, viewport: Viewport) -> Stylesheet {
+    let clean = strip_comments(css);
+    let mut sheet = Stylesheet::default();
+    parse_rules(&clean, viewport, &mut sheet.rules);
+    sheet
+}
+
+fn strip_comments(css: &str) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(i) = rest.find("/*") {
+        out.push_str(&rest[..i]);
+        out.push(' ');
+        rest = match rest[i + 2..].find("*/") {
+            Some(j) => &rest[i + 2 + j + 2..],
+            None => "",
+        };
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Index of the `}` that closes a block whose `{` has just been consumed. Quotes are respected.
+fn block_end(s: &str) -> usize {
+    let (mut depth, mut quote) = (1usize, 0u8);
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 1,
+            c if quote != 0 => {
+                if c == quote {
+                    quote = 0
+                }
+            }
+            b'"' | b'\'' => quote = b[i],
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    s.len()
+}
+
+fn parse_rules(mut s: &str, vp: Viewport, out: &mut Vec<Rule>) {
+    loop {
+        s = s.trim_start();
+        if s.is_empty() {
+            return;
+        }
+        let brace = s.find('{');
+        if s.starts_with('@') {
+            let semi = s.find(';');
+            // `@import x;` and `@charset` end at a semicolon and have no block.
+            if let Some(sc) = semi {
+                if brace.map_or(true, |b| sc < b) {
+                    s = &s[sc + 1..];
+                    continue;
+                }
+            }
+            let Some(b) = brace else { return };
+            let prelude = s[1..b].trim();
+            let body = &s[b + 1..];
+            let end = block_end(body);
+            if let Some(query) = prelude.strip_prefix("media") {
+                if media_matches(query, vp) {
+                    parse_rules(&body[..end], vp, out);
+                }
+            }
+            s = &body[(end + 1).min(body.len())..];
+            continue;
+        }
+        let Some(b) = brace else { return };
+        let prelude = &s[..b];
+        let body = &s[b + 1..];
+        let end = block_end(body);
+        let selectors: Vec<Selector> = split_top(prelude, ',').iter().filter_map(|x| parse_selector(x)).collect();
+        let declarations = parse_declarations(&body[..end]);
+        if !selectors.is_empty() && !declarations.is_empty() {
+            out.push(Rule { selectors, declarations });
+        }
+        s = &body[(end + 1).min(body.len())..];
+    }
+}
+
+/// Split on `sep`, ignoring separators inside parentheses, brackets or quotes.
+pub fn split_top(s: &str, sep: char) -> Vec<String> {
+    let (mut depth, mut quote, mut cur, mut out) = (0i32, None::<char>, String::new(), vec![]);
+    for c in s.chars() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None
+                }
+            }
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth -= 1,
+                _ => {}
+            },
+        }
+        if c == sep && depth == 0 && quote.is_none() {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    out.push(cur);
+    out.into_iter().map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()
+}
+
+pub fn parse_declarations(body: &str) -> Vec<Declaration> {
+    let mut out = vec![];
+    for part in split_top(body, ';') {
+        let Some(colon) = part.find(':') else { continue };
+        let name = part[..colon].trim();
+        let mut value = part[colon + 1..].trim();
+        if name.is_empty() || value.is_empty() || name.contains(|c: char| c.is_whitespace() || c == '{') {
+            continue;
+        }
+        let lower = value.to_ascii_lowercase();
+        let important = lower.ends_with("!important") || lower.ends_with("! important");
+        if important {
+            value = value[..value.rfind('!').unwrap()].trim();
+        }
+        // Custom properties keep their case; everything else is lowercased by name.
+        let name = if name.starts_with("--") { name.to_string() } else { name.to_ascii_lowercase() };
+        out.push(Declaration { name, value: value.to_string(), important });
+    }
+    out
+}
+
+fn media_matches(query: &str, vp: Viewport) -> bool {
+    // A comma means "or". Inside one query, every `and` part must hold.
+    split_top(query, ',').iter().any(|q| {
+        let q = q.to_ascii_lowercase();
+        let mut negate = false;
+        let mut ok = true;
+        for term in q.split(" and ").map(str::trim) {
+            let term = match term.strip_prefix("not ") {
+                Some(t) => {
+                    negate = true;
+                    t.trim()
+                }
+                None => term.strip_prefix("only ").unwrap_or(term).trim(),
+            };
+            let holds = match term {
+                "all" | "screen" | "" => true,
+                "print" | "speech" => false,
+                _ if term.starts_with('(') => {
+                    let inner = term.trim_matches(|c| c == '(' || c == ')');
+                    let (name, value) = inner.split_once(':').map_or((inner.trim(), ""), |(a, b)| (a.trim(), b.trim()));
+                    let px = length_px(value, 16.0);
+                    match (name, px) {
+                        ("min-width", Some(v)) => vp.width >= v,
+                        ("max-width", Some(v)) => vp.width <= v,
+                        ("min-height", Some(v)) => vp.height >= v,
+                        ("max-height", Some(v)) => vp.height <= v,
+                        ("orientation", _) => (value == "landscape") == (vp.width >= vp.height),
+                        ("prefers-color-scheme", _) => value == "light",
+                        ("prefers-reduced-motion", _) => value == "no-preference",
+                        ("hover", _) => value == "hover",
+                        _ => false,
+                    }
+                }
+                _ => false,
+            };
+            ok &= holds;
+        }
+        ok != negate
+    })
+}
+
+/// `12px`, `1.5em`, `2rem`, `0` -> pixels. `em` is relative to `font_px`; `rem` to 16.
+pub fn length_px(value: &str, font_px: f32) -> Option<f32> {
+    let v = value.trim().to_ascii_lowercase();
+    let split = v.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+')).unwrap_or(v.len());
+    let n: f32 = v[..split].parse().ok()?;
+    match &v[split..] {
+        "px" => Some(n),
+        "" if n == 0.0 => Some(0.0),
+        "em" => Some(n * font_px),
+        "rem" => Some(n * 16.0),
+        "pt" => Some(n * 96.0 / 72.0),
+        _ => None,
+    }
+}
+
+fn parse_selector(text: &str) -> Option<Selector> {
+    // Tokenise into compounds and the combinators between them, left to right.
+    let mut parts: Vec<(Combinator, Compound)> = vec![];
+    let mut pending = Combinator::Descendant;
+    let mut cur = String::new();
+    let mut depth = 0;
+    let flush = |cur: &mut String, pending: &mut Combinator, parts: &mut Vec<(Combinator, Compound)>| -> Option<()> {
+        if !cur.is_empty() {
+            parts.push((*pending, parse_compound(cur)?));
+            cur.clear();
+            *pending = Combinator::Descendant;
+        }
+        Some(())
+    };
+    for c in text.trim().chars() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 && (c.is_whitespace() || matches!(c, '>' | '+' | '~')) {
+            flush(&mut cur, &mut pending, &mut parts)?;
+            match c {
+                '>' => pending = Combinator::Child,
+                '+' => pending = Combinator::NextSibling,
+                '~' => pending = Combinator::LaterSibling,
+                _ => {}
+            }
+        } else {
+            cur.push(c);
+        }
+    }
+    flush(&mut cur, &mut pending, &mut parts)?;
+    // Reverse: the last compound is the subject; each combinator moves to the compound on its left.
+    let (mut link, subject) = parts.pop()?;
+    let mut ancestors = vec![];
+    while let Some((next_link, compound)) = parts.pop() {
+        ancestors.push((link, compound));
+        link = next_link;
+    }
+    Some(Selector { subject, ancestors })
+}
+
+fn parse_compound(text: &str) -> Option<Compound> {
+    let mut c = Compound::default();
+    let b = text.as_bytes();
+    let mut i = 0;
+    let ident_end = |from: usize| -> usize {
+        let mut j = from;
+        while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'-' || b[j] == b'_' || b[j] == b'\\' || b[j] >= 0x80) {
+            j += if b[j] == b'\\' { 2 } else { 1 };
+        }
+        j.min(b.len())
+    };
+    while i < b.len() {
+        match b[i] {
+            b'*' => i += 1,
+            b'#' => {
+                let e = ident_end(i + 1);
+                c.id = Some(text[i + 1..e].replace('\\', ""));
+                i = e;
+            }
+            b'.' => {
+                let e = ident_end(i + 1);
+                c.classes.push(text[i + 1..e].replace('\\', ""));
+                i = e;
+            }
+            b'[' => {
+                let e = text[i..].find(']')? + i;
+                let inner = &text[i + 1..e];
+                match inner.split_once('=') {
+                    // Only exact `=` is understood; `~=`, `^=` and the like never match.
+                    Some((k, _)) if k.ends_with(|ch| matches!(ch, '~' | '|' | '^' | '$' | '*')) => c.pseudo.push(Pseudo::Never),
+                    Some((k, v)) => c.attrs.push((k.trim().to_ascii_lowercase(), Some(v.trim().trim_matches(|q| q == '"' || q == '\'').to_string()))),
+                    None => c.attrs.push((inner.trim().to_ascii_lowercase(), None)),
+                }
+                i = e + 1;
+            }
+            b':' => {
+                let start = if b.get(i + 1) == Some(&b':') { i + 2 } else { i + 1 };
+                let mut e = ident_end(start);
+                let name = text[start..e].to_ascii_lowercase();
+                if b.get(e) == Some(&b'(') {
+                    e = text[e..].find(')').map_or(b.len(), |j| e + j + 1);
+                }
+                c.pseudo.push(match (start - i, name.as_str()) {
+                    (1, "root") => Pseudo::Root,
+                    (1, "first-child") => Pseudo::FirstChild,
+                    (1, "last-child") => Pseudo::LastChild,
+                    _ => Pseudo::Never,
+                });
+                i = e;
+            }
+            ch if ch.is_ascii_alphabetic() => {
+                let e = ident_end(i);
+                c.tag = Some(text[i..e].to_ascii_lowercase());
+                i = e;
+            }
+            _ => return None,
+        }
+    }
+    Some(c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const VP: Viewport = Viewport { width: 1280.0, height: 800.0 };
+
+    #[test]
+    fn rules_selectors_and_declarations() {
+        let s = parse("/* c */ h1, .a.b > p#x { color: red; margin: 0 auto !important; --Gap: 4px }\n a[href]:hover{x:y}", VP);
+        assert_eq!(s.rules.len(), 2);
+        let r = &s.rules[0];
+        assert_eq!(r.selectors.len(), 2);
+        assert_eq!(r.selectors[0].subject.tag.as_deref(), Some("h1"));
+        let sel = &r.selectors[1];
+        assert_eq!(sel.subject.tag.as_deref(), Some("p"));
+        assert_eq!(sel.subject.id.as_deref(), Some("x"));
+        assert_eq!(sel.ancestors[0].0, Combinator::Child);
+        assert_eq!(sel.ancestors[0].1.classes, vec!["a", "b"]);
+        assert_eq!(sel.specificity(), (1, 2, 1));
+        assert_eq!(r.declarations[1], Declaration { name: "margin".into(), value: "0 auto".into(), important: true });
+        assert_eq!(r.declarations[2].name, "--Gap");
+        assert_eq!(s.rules[1].selectors[0].subject.pseudo, vec![Pseudo::Never]);
+    }
+
+    #[test]
+    fn media_queries_follow_the_viewport() {
+        let css = "@import url(x.css); @media (min-width: 900px) { .w { a: b } } @media (max-width: 600px) { .n { a: b } }
+                   @media print { .p { a: b } } @media screen and (min-width: 40em) { .e { a: b } } @font-face { font-family: X } .z { a: b }";
+        let names = |vp| parse(css, vp).rules.iter().map(|r| r.selectors[0].subject.classes[0].clone()).collect::<Vec<_>>();
+        assert_eq!(names(VP), vec!["w", "e", "z"]);
+        assert_eq!(names(Viewport { width: 400.0, height: 800.0 }), vec!["n", "z"]);
+    }
+
+    #[test]
+    fn values_with_semicolons_and_braces_in_strings() {
+        let s = parse("a { background: url('data:image/png;base64,AA=='); content: \"}\" } b { c: d }", VP);
+        assert_eq!(s.rules.len(), 2);
+        assert_eq!(s.rules[0].declarations[0].value, "url('data:image/png;base64,AA==')");
+        assert_eq!(length_px("1.5em", 20.0), Some(30.0));
+        assert_eq!(length_px("auto", 16.0), None);
+    }
+
+    #[test]
+    fn combinators_read_right_to_left() {
+        let s = parse("nav ul > li + li ~ a { x: y }", VP);
+        let sel = &s.rules[0].selectors[0];
+        assert_eq!(sel.subject.tag.as_deref(), Some("a"));
+        let chain: Vec<_> = sel.ancestors.iter().map(|(c, k)| (*c, k.tag.clone().unwrap())).collect();
+        assert_eq!(chain, vec![(Combinator::LaterSibling, "li".into()), (Combinator::NextSibling, "li".into()), (Combinator::Child, "ul".into()), (Combinator::Descendant, "nav".into())]);
+    }
+}
