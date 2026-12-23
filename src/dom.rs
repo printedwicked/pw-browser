@@ -20,11 +20,13 @@ pub struct Node {
 #[derive(Debug, Clone)]
 pub struct Dom {
     pub nodes: Vec<Node>,
+    /// It opened with a doctype, so lines are laid out by the book.
+    pub strict: bool,
 }
 
 impl Default for Dom {
     fn default() -> Self {
-        Dom { nodes: vec![Node { parent: None, children: vec![], data: NodeData::Document }] }
+        Dom { nodes: vec![Node { parent: None, children: vec![], data: NodeData::Document }], strict: false }
     }
 }
 

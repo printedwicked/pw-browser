@@ -191,7 +191,7 @@ fn attribute_hints(dom: &Dom, id: NodeId) -> Vec<(&'static str, String)> {
     if let Some(v) = get("bgcolor") {
         out.push(("background-color", v.to_string()));
     }
-    if matches!(tag, "table" | "td" | "th" | "img" | "iframe" | "video" | "canvas" | "hr" | "svg") {
+    if matches!(tag, "table" | "td" | "th" | "img" | "iframe" | "video" | "hr" | "svg") {
         if let Some(v) = get("width") {
             out.push(("width", size(v)));
         }
@@ -364,6 +364,22 @@ pub fn substitute_vars(value: &str, style: &Style, depth: u8) -> String {
     substitute_vars(&format!("{}{}{}", &value[..start], replacement, rest), style, depth + 1)
 }
 
+/// `center/cover` as `center / cover`, leaving slashes inside brackets and quotes alone.
+fn spaced(v: &str) -> String {
+    let (mut level, mut quote, mut out) = (0, None, String::new());
+    for c in v.chars() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '(') => level += 1,
+            (None, ')') => level -= 1,
+            _ => {}
+        }
+        if c == '/' && level == 0 && quote.is_none() { out.push_str(" / ") } else { out.push(c) }
+    }
+    out
+}
+
 fn expand_shorthand(name: &str, value: &str, style: &mut Style) {
     match name {
         "margin" | "padding" => {
@@ -378,6 +394,9 @@ fn expand_shorthand(name: &str, value: &str, style: &mut Style) {
             for (side, val) in [("top", t), ("right", r), ("bottom", b), ("left", l)] {
                 style.insert(format!("{name}-{side}"), val.clone());
             }
+        }
+        "inline-size" | "block-size" | "min-inline-size" | "max-inline-size" | "min-block-size" | "max-block-size" => {
+            style.insert(name.replace("inline-size", "width").replace("block-size", "height"), value.to_string());
         }
         "inset" => {
             let mut four = Style::new();
@@ -488,15 +507,35 @@ fn expand_shorthand(name: &str, value: &str, style: &mut Style) {
             }
         }
         "background" => {
-            // Keep the whole value, and pull out a plain colour when there is one.
-            style.remove("background-color");
-            style.remove("background-image");
-            for part in css::split_top(value, ' ') {
-                if part.contains("gradient(") || part.starts_with("url(") {
-                    style.insert("background-image".into(), part.clone());
+            // Layers, front to back; each part is told by its looks.
+            for k in ["background-color", "background-image", "background-size", "background-position", "background-repeat"] {
+                style.remove(k);
+            }
+            let (mut image, mut size, mut at, mut repeat) = (vec![], vec![], vec![], vec![]);
+            for layer in css::split_top(value, ',') {
+                let (mut i, mut s, mut p, mut r, mut slash) = (String::from("none"), vec![], vec![], vec![], false);
+                for part in css::split_top(&spaced(&layer), ' ') {
+                    match part.as_str() {
+                        "/" => slash = true,
+                        "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "round" | "space" => r.push(part),
+                        "scroll" | "fixed" | "local" | "border-box" | "padding-box" | "content-box" | "none" | "" => {}
+                        _ if part.contains("gradient(") || part.starts_with("url(") => i = part,
+                        _ if crate::color::parse(&part).is_some() => {
+                            style.insert("background-color".into(), part);
+                        }
+                        _ if slash => s.push(part),
+                        _ => p.push(part),
+                    }
                 }
-                if crate::color::parse(&part).is_some() {
-                    style.insert("background-color".into(), part);
+                let or = |v: Vec<String>, d: &str| if v.is_empty() { d.to_string() } else { v.join(" ") };
+                image.push(i);
+                size.push(or(s, "auto"));
+                at.push(or(p, "0% 0%"));
+                repeat.push(or(r, "repeat"));
+            }
+            if image.iter().any(|i| i != "none") {
+                for (k, v) in [("background-image", image), ("background-size", size), ("background-position", at), ("background-repeat", repeat)] {
+                    style.insert(k.into(), v.join(", "));
                 }
             }
             style.insert(name.into(), value.into());

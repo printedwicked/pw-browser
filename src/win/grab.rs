@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 pub const ICON: &[u8] = include_bytes!("icon48.png");
 
-fn off(page: &str) -> u32 {
+pub fn off(page: &str) -> u32 {
     if wire::mine(page) { 0 } else { net::NO_COOKIES }
 }
 
@@ -70,7 +70,7 @@ pub fn video_into(address: &str, page: &str, dir: &Path, base: &str, tell: &dyn 
     let part = out.with_extension("part");
     let mut f = std::fs::File::create(&part).map_err(|e| e.to_string())?;
     let (mut size, mut said) = (0u64, 0u64);
-    let r = net::stream("GET", &address, "", b"", Some(page), off(page), &mut String::new(), &mut |status, kind, bytes| {
+    let r = net::stream("GET", &address, "", b"", Some(page), off(page), &mut String::new(), &mut |status, kind, head, bytes| {
         if status >= 400 || kind.contains("html") {
             return Err(format!("The site wouldn't hand over that video (status {status})."));
         }
@@ -80,7 +80,11 @@ pub fn video_into(address: &str, page: &str, dir: &Path, base: &str, tell: &dyn 
         size += bytes.len() as u64;
         if size - said > 4 << 20 {
             said = size;
-            tell(format!("Video: {} MB so far", size >> 20));
+            let all = head.lines().filter_map(|l| l.split_once(':')).find(|l| l.0.trim().eq_ignore_ascii_case("content-length")).and_then(|l| l.1.trim().parse::<u64>().ok()).filter(|a| *a > 0);
+            tell(match all {
+                Some(a) => format!("Video: {} of {} ({}%)", site::weight(size), site::weight(a), size * 100 / a),
+                None => format!("Video: {} so far", site::weight(size)),
+            });
         }
         f.write_all(bytes).map_err(|e| e.to_string())
     });

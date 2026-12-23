@@ -41,6 +41,15 @@ type SetId = unsafe extern "system" fn(H, *const GUID, *const GUID) -> i32;
 
 /// Seconds long, and `n` stills side by side.
 pub fn strip(file: &std::path::Path, n: usize) -> Option<(u64, Bitmap)> {
+    look(&file.display().to_string(), n, 150, None)
+}
+
+/// One frame of a film on a page, `at` of the way in (0 to 1), no higher than `most`.
+pub fn still(film: &str, page: &str, at: f64, most: usize) -> Option<Bitmap> {
+    look(&super::relay::address(film, page)?, 1, most, Some(at)).map(|x| x.1)
+}
+
+fn look(from: &str, n: usize, high: usize, at: Option<f64>) -> Option<(u64, Bitmap)> {
     unsafe {
         CoInitializeEx(null(), 0);
         if MFStartup(0x0002_0070, 1) < 0 {
@@ -50,7 +59,7 @@ pub fn strip(file: &std::path::Path, n: usize) -> Option<(u64, Bitmap)> {
         let mut out = None;
         MFCreateAttributes(&mut a, 1);
         method::<SetNum>(a, 21)(a, &CONVERT, 1);
-        if MFCreateSourceReaderFromURL(wide(&file.display().to_string()).as_ptr(), a, &mut r) >= 0 && MFCreateMediaType(&mut t) >= 0 {
+        if MFCreateSourceReaderFromURL(wide(from).as_ptr(), a, &mut r) >= 0 && MFCreateMediaType(&mut t) >= 0 {
             method::<SetId>(t, 24)(t, &MAJOR, &kind(0x7364_6976));
             method::<SetId>(t, 24)(t, &SUB, &kind(22));
             let set = method::<unsafe extern "system" fn(H, u32, *const u32, H) -> i32>(r, 7)(r, PICTURE, null(), t);
@@ -63,7 +72,7 @@ pub fn strip(file: &std::path::Path, n: usize) -> Option<(u64, Bitmap)> {
                 method::<unsafe extern "system" fn(H, *const GUID, *mut u32) -> i32>(now, 7)(now, &STRIDE, &mut step);
                 let (w, h) = ((size >> 32) as usize, (size & 0xFFFF_FFFF) as usize);
                 if w > 0 && h > 0 && w * h < 60_000_000 {
-                    out = Some((len.v.max(0) as u64 / 10_000_000, stills(r, w, h, step as i32, len.v, n)));
+                    out = Some((len.v.max(0) as u64 / 10_000_000, stills(r, w, h, step as i32, len.v, n, high, at)));
                 }
             }
         }
@@ -74,12 +83,16 @@ pub fn strip(file: &std::path::Path, n: usize) -> Option<(u64, Bitmap)> {
     }
 }
 
-unsafe fn stills(r: H, w: usize, h: usize, step: i32, len: i64, n: usize) -> Bitmap {
-    let (sw, sh) = ((150 * w / h).clamp(60, 270), 150);
+#[allow(clippy::too_many_arguments)]
+unsafe fn stills(r: H, w: usize, h: usize, step: i32, len: i64, n: usize, high: usize, at: Option<f64>) -> Bitmap {
+    let sh = if at.is_some() { high.min(h) } else { high };
+    let sw = if at.is_some() { (sh * w / h).max(1) } else { (sh * w / h).clamp(60, 270) };
     let mut all = Bitmap { w: sw * n + 4 * (n - 1), h: sh, px: vec![0xFF10_1014; (sw * n + 4 * (n - 1)) * sh] };
     for i in 0..n {
-        let to = Variant { vt: 20, pad: [0; 3], v: len / n as i64 * i as i64 + len / (n as i64 * 2), more: 0 };
-        method::<unsafe extern "system" fn(H, *const GUID, *const Variant) -> i32>(r, 8)(r, &NONE, &to);
+        let to = Variant { vt: 20, pad: [0; 3], v: at.map_or(len / n as i64 * i as i64 + len / (n as i64 * 2), |k| (len as f64 * k) as i64), more: 0 };
+        if to.v > 0 {
+            method::<unsafe extern "system" fn(H, *const GUID, *const Variant) -> i32>(r, 8)(r, &NONE, &to);
+        }
         let mut s: H = null_mut();
         // A few empty reads are normal just after a jump.
         for _ in 0..40 {

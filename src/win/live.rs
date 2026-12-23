@@ -67,6 +67,7 @@ impl Outside for Desk {
         Ok(Resp { url: got.url, status: got.status, headers, body: got.body })
     }
     fn picture(&self, bytes: &[u8]) -> Option<Bitmap> { net::decode_image(bytes) }
+    fn still(&self, url: &str, page: &str) -> Option<Bitmap> { if self.private != private::on() { return None; } super::frames::still(url, page, 0.0, 1080) }
     fn tell(&self, t: Tell) {
         if self.tx.lock().map_or(false, |s| s.send(News::Live(self.id, t)).is_ok()) { unsafe { PostMessageW(self.hwnd as H, MSG_READY, 0, 0) }; }
     }
@@ -117,7 +118,7 @@ fn zone_name() -> String {
 }
 
 /// Leaving private mode.
-pub fn drop_secret() { if let Ok(mut b) = BRIEF.lock() { if let Some(m) = b.as_mut() { m.retain(|k, _| !k.starts_with("true")); } } }
+pub fn drop_secret() { super::relay::forget(); if let Ok(mut b) = BRIEF.lock() { if let Some(m) = b.as_mut() { m.retain(|k, _| !k.starts_with("true")); } } }
 
 // ---- scripts off, site by site
 
