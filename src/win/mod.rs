@@ -246,7 +246,9 @@ pub fn run(address: Option<&str>, snap: Option<&str>) {
             hIconSm: icon,
         });
         let k = GetDpiForSystem() as f32 / 96.0;
-        let hwnd = CreateWindowExW(0, class.as_ptr(), wide("pwb").as_ptr(), 0x02CF_0000, i32::MIN, i32::MIN, (1200.0 * k) as i32, (820.0 * k) as i32, null_mut(), null_mut(), inst, null());
+        // A snapshot run stays out of sight and out of the way: past the edge of the screen, off the taskbar, never in front.
+        let (out, at) = if snap.is_some() { (0x0800_0080, -20000) } else { (0, i32::MIN) };
+        let hwnd = CreateWindowExW(out, class.as_ptr(), wide("pwb").as_ptr(), 0x02CF_0000, at, if snap.is_some() { 0 } else { at }, (1200.0 * k) as i32, (820.0 * k) as i32, null_mut(), null_mut(), inst, null());
         if hwnd.is_null() {
             return;
         }
@@ -2443,6 +2445,11 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
         0x0101 => {
             with(|b| b.live_key(w, true, false));
         }
+        // The words to find were changed.
+        0x0111 if w >> 16 == 0x300 && with(|b| b.seek as isize == l) == Some(true) => {
+            with(|b| b.search(true));
+            return 0;
+        }
         // Something was typed in a box over the page
         0x0111 if w >> 16 == 0x300 => {
             with(|b| {
@@ -2454,11 +2461,6 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
             return 0;
         }
         // Colours of the address bar
-        // The words to find were changed.
-        0x0111 if w >> 16 == 0x300 && with(|b| b.seek as isize == l) == Some(true) => {
-            with(|b| b.search(true));
-            return 0;
-        }
         0x0133 => {
             if let Some(brush) = B.with(|b| b.try_borrow().ok().and_then(|b| b.as_ref().map(|b| b.edit_brush))) {
                 SetTextColor(w as H, 0x00CF_DFE9);

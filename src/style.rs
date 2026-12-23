@@ -381,7 +381,11 @@ pub fn substitute_vars(value: &str, style: &Style, depth: u8) -> String {
         None => fallback.map(|f| substitute_vars(f, style, depth + 1)).unwrap_or_default(),
     };
     let rest = if end < value.len() { &value[end + 1..] } else { "" };
-    substitute_vars(&format!("{}{}{}", &value[..start], replacement, rest), style, depth + 1)
+    // What's put in stays a word of its own: `var(--a)20%` is two.
+    let word = |c: char| c.is_alphanumeric() || matches!(c, '%' | '#' | '.' | ')' | '-');
+    let gap = |a: &str, b: &str| if a.ends_with(word) && b.starts_with(|c| word(c) && c != ')') { " " } else { "" };
+    let before = &value[..start];
+    substitute_vars(&format!("{before}{}{replacement}{}{rest}", gap(before, &replacement), gap(&replacement, rest)), style, depth + 1)
 }
 
 /// Whether a custom property's value leads back to itself, which makes it invalid: users get their fallback.
@@ -788,6 +792,9 @@ mod tests {
         let (dom, st) = styled("<style>i { --m: var(--m, 1rem); --a: var(--b); --b: var(--a); width: calc(var(--m, 2rem) + 4px); height: var(--a, 3px) }</style><i>x</i>");
         let i = dom.find_tag("i")[0];
         assert_eq!((st.get(i, "width"), st.get(i, "height")), (Some("calc(2rem + 4px)"), Some("3px")));
+        let (dom, st) = styled("<style>i { --c: #f97316; --n: 4; color: color-mix(in oklab,var(--c)20%,transparent); width: calc(var(--n)*2px) }</style><i>x</i>");
+        let i = dom.find_tag("i")[0];
+        assert_eq!((st.get(i, "color"), st.get(i, "width")), (Some("color-mix(in oklab,#f97316 20%,transparent)"), Some("calc(4*2px)")));
     }
 
     #[test]

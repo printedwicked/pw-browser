@@ -162,7 +162,9 @@ fn mix(args: &str) -> Option<Rgba> {
     let parts = crate::css::split_top(args, ',');
     let [space, a, b] = &parts[..] else { return None };
     let side = |t: &str| -> Option<(Rgba, Option<f32>)> {
-        let words = crate::css::split_top(t, ' ');
+        // `rgb(1 2 3)20%` is squeezed, but right.
+        let t = match t.rfind(')') { Some(i) => format!("{} {}", &t[..=i], &t[i + 1..]), None => t.to_string() };
+        let words = crate::css::split_top(&t, ' ');
         let share = words.iter().find_map(|w| w.strip_suffix('%')?.parse::<f32>().ok());
         Some((words.iter().filter(|w| !w.ends_with('%')).find_map(|w| parse(w))?, share.map(|s| s / 100.0)))
     };
@@ -212,6 +214,7 @@ mod tests {
         near("lab(50% 40 -20)", "rgb(171,90,154)");
         near("lch(60% 50 140)", "rgb(81,162,84)");
         near("color-mix(in oklab, #f00 20%, transparent)", "rgb(255 0 0 / .2)");
+        near("color-mix(in lab,rgb(255 0 0)20%,transparent)", "rgb(255 0 0 / .2)");
         near("color-mix(in srgb, red, blue)", "#800080");
         near("color-mix(in oklab, white, black 50%)", "#636363");
         assert_eq!(parse("solid"), None);
