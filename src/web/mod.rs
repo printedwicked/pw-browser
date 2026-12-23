@@ -64,7 +64,8 @@ pub struct Shot { pub dom: Dom, pub css: Option<String>, pub styles: Arc<Styles>
 #[derive(Debug, Clone, Default)]
 pub struct Ev { pub id: u64, pub kind: &'static str, pub node: NodeId, pub x: f32, pub y: f32, pub key: String, pub code: String, pub button: i32, /// 1 shift, 2 ctrl, 4 alt, 8 repeat
     pub mods: u8, pub value: Option<String> }
-pub enum Ask { Event(Ev), Reply(u32, Result<Resp, String>), Picture(String, Option<Bitmap>), Painted, Size(f32, f32), Scrolled(f32, f32), Shown(bool), Hash(String), Stop }
+pub enum Ask { Event(Ev), Reply(u32, Result<Resp, String>), Picture(String, Option<Bitmap>), /// Shown, and how many milliseconds drawing it took.
+    Painted(u32), Size(f32, f32), Scrolled(f32, f32), Shown(bool), Hash(String), Stop }
 
 /// A running page, as the window holds it. Dropping it stops the page.
 pub struct Handle { pub tx: Sender<Ask>, stop: Arc<AtomicU8> }
@@ -99,7 +100,7 @@ pub fn start(s: Start, out: Arc<dyn Outside>) -> Option<Handle> {
 pub struct Web {
     pub dom: Dom, out: Arc<dyn Outside>, tx: Sender<Ask>, pub url: String, pub base: String, view: Viewport, scroll: (f32, f32),
     dirty: bool, css_dirty: bool, stale: bool, css: String, sheets: HashMap<String, String>, extra: HashMap<NodeId, String>, look: String,
-    styles: Option<Arc<Styles>>, boxes: HashMap<NodeId, Rect>, pinned: std::collections::HashSet<NodeId>, page: Option<layout::Page>, size: (f32, f32), cost: u32, asked: std::collections::HashSet<String>, queue: Arc<std::sync::Mutex<(Vec<String>, u32)>>, sizes: Arc<HashMap<String, (f32, f32)>>, pub pictures: HashMap<String, Arc<Bitmap>>, metrics: Option<Box<dyn Metrics>>,
+    styles: Option<Arc<Styles>>, boxes: HashMap<NodeId, Rect>, pinned: std::collections::HashSet<NodeId>, page: Option<layout::Page>, size: (f32, f32), cost: u32, paint: u32, asked: std::collections::HashSet<String>, queue: Arc<std::sync::Mutex<(Vec<String>, u32)>>, sizes: Arc<HashMap<String, (f32, f32)>>, pub pictures: HashMap<String, Arc<Bitmap>>, metrics: Option<Box<dyn Metrics>>,
     timers: BinaryHeap<std::cmp::Reverse<(Instant, u32)>>, dead: std::collections::HashSet<u32>, frame: bool, next: u32, flying: u32, wanted: bool,
     pads: HashMap<NodeId, Pad>, hook: Val, saved: Option<(String, String)>, modules: HashMap<String, String>, wants: u8, dark: bool,
 }
@@ -558,7 +559,7 @@ impl Page {
         // Scripts run here, so what is written for browsers without them goes.
         for n in dom.find_tag("noscript") { dom.nodes[n].children.clear(); }
         vm.host = Some(Box::new(Web {
-            dom, out, tx, url: s.url, base: s.base, view: s.view, scroll: (0.0, 0.0), dirty: false, css_dirty: true, stale: true, css: String::new(), sheets: s.sheets, extra: HashMap::new(), look: s.look, styles: None, boxes: HashMap::new(), pinned: Default::default(), page: None, size: (0.0, 0.0), cost: 0, asked: Default::default(), queue: Default::default(), sizes: Arc::default(), pictures: HashMap::new(), metrics: None,
+            dom, out, tx, url: s.url, base: s.base, view: s.view, scroll: (0.0, 0.0), dirty: false, css_dirty: true, stale: true, css: String::new(), sheets: s.sheets, extra: HashMap::new(), look: s.look, styles: None, boxes: HashMap::new(), pinned: Default::default(), page: None, size: (0.0, 0.0), cost: 0, paint: 0, asked: Default::default(), queue: Default::default(), sizes: Arc::default(), pictures: HashMap::new(), metrics: None,
             timers: BinaryHeap::new(), dead: Default::default(), frame: false, next: 0, flying: 0, wanted: false, pads: HashMap::new(), hook: Undef, saved: None, modules: HashMap::new(), wants: 0, dark: s.dark,
         }));
         let api = vm.new_obj();
@@ -610,10 +611,10 @@ impl Page {
             }
             let w = web(&mut self.vm);
             // Laying out may take half the time, no more.
-            let gap = Duration::from_millis((w.cost as u64 * 2).clamp(16, 1500));
+            let gap = Duration::from_millis((w.cost.max(w.paint) as u64 * 2).clamp(16, 1500));
             // One frame at a time: the next is only made once the window has shown the last.
             let waiting = w.wanted && self.sent.elapsed() < Duration::from_millis(2000);
-            if w.frame && self.shown && !waiting && self.last.elapsed() >= Duration::from_millis(16) {
+            if w.frame && self.shown && !waiting && self.last.elapsed() >= Duration::from_millis((w.paint as u64 * 2).clamp(16, 250)) {
                 w.frame = false;
                 self.last = Instant::now();
                 let t = self.vm.started.elapsed().as_micros() as f64 / 1000.0;
@@ -662,7 +663,7 @@ impl Page {
                 }
             }
             Ask::Picture(src, p) => { let ok = p.as_ref().map(|p| (p.w, p.h)); if let Some(p) = p { web(&mut self.vm).add_picture(src.clone(), p); } let s = self.vm.text(&src); let ok = match ok { Some((x, y)) => self.vm.array(vec![Num(x as f64), Num(y as f64)]), None => Null }; self.hook("picture", &[s, ok]); }
-            Ask::Painted => { web(&mut self.vm).wanted = false; self.hook("painted", &[]); }
+            Ask::Painted(ms) => { let w = web(&mut self.vm); w.wanted = false; w.paint = (w.paint + ms) / 2; self.hook("painted", &[]); }
             Ask::Size(x, y) => { let w = web(&mut self.vm); w.view = Viewport { width: x, height: y }; w.stale = true; w.dirty = true; w.metrics = None; w.wanted = false; self.hook("resize", &[]); }
             Ask::Scrolled(x, y) => { web(&mut self.vm).scroll = (x, y); self.hook("scroll", &[]); }
             Ask::Shown(b) => { self.shown = b; self.hook("shown", &[Bool(b)]); }

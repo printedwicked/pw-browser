@@ -1268,6 +1268,10 @@ impl Browser {
                     }
                     // A running page fetches its own pictures.
                     self.enliven();
+                    // A page that never settles is pictured anyway.
+                    if self.snap.is_some() && self.live.is_some() {
+                        unsafe { SetTimer(self.hwnd, TIMER_SNAP, 8000, null()) };
+                    }
                     if self.live.is_none() {
                         self.fetch_pictures();
                     }
@@ -1514,6 +1518,7 @@ impl Browser {
         if w <= 0 || h <= 0 {
             return;
         }
+        let clock = std::time::Instant::now();
         unsafe {
             if self.back.map_or(true, |b| (b.3, b.4) != (w, h)) {
                 if let Some(b) = self.back.take() {
@@ -1540,7 +1545,7 @@ impl Browser {
             self.paint_bar(&mut c, dc);
             GdiFlush();
             BitBlt(target, 0, 0, w, h, dc, 0, 0, 0x00CC_0020);
-            self.after_paint();
+            self.after_paint(clock.elapsed().as_millis() as u32);
         }
     }
 
@@ -1577,7 +1582,7 @@ impl Browser {
                     if fw == 0 || fh == 0 || fw * fh > 40_000_000 {
                         continue;
                     }
-                    let img = if (pic.w, pic.h) == (fw, fh) { pic } else { self.scaled.entry((src.clone(), fw, fh)).or_insert_with(|| Arc::new(raster::scale(pic, fw, fh))) };
+                    let img = if (pic.w, pic.h) == (fw, fh) { pic } else { self.scaled.entry((src.clone(), fw, fh)).or_insert_with(|| Arc::new(if src.starts_with("canvas:") { raster::stretch(pic, fw, fh) } else { raster::scale(pic, fw, fh) })) };
                     c.picture(img, f.0, f.1, if *fit == layout::Fit::Contain { f } else { b }, clip, radius * s);
                 }
                 Paint::Text { text, font, color, underline, strike } => {

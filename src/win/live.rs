@@ -166,12 +166,12 @@ impl Browser {
     }
 
     /// After drawing: let the page know it was seen, and where the window now is.
-    pub(super) fn after_paint(&mut self) {
+    pub(super) fn after_paint(&mut self, ms: u32) {
         let (scroll, vp) = (self.scroll, self.viewport());
         if let Some(l) = &mut self.live {
             if l.view != (vp.width, vp.height) { l.view = (vp.width, vp.height); l.page.ask(Ask::Size(vp.width, vp.height)); }
             if l.scroll != scroll { l.scroll = scroll; l.page.ask(Ask::Scrolled(scroll.0, scroll.1)); }
-            if std::mem::take(&mut l.owed) { l.page.ask(Ask::Painted); }
+            if std::mem::take(&mut l.owed) { l.page.ask(Ask::Painted(ms)); }
         }
     }
     pub(super) fn rescale(&mut self) { let s = self.scale(); if let Some(l) = &mut self.live { if l.scale.swap(s.to_bits(), SeqCst) != s.to_bits() { l.view = (0.0, 0.0); } } }
@@ -189,11 +189,11 @@ impl Browser {
                 let vp = self.viewport();
                 if s.for_view == vp { self.styles = Some((vp.width.round() as u32, s.styles)); self.view = Some(s.view); self.clamp(); self.follow_box(); }
                 else { self.styles = None; self.relayout(); }
-                if behind { self.after_paint(); }
+                if behind { self.after_paint(0); }
                 if let Some(g) = self.goto.clone() { self.jump(&g); }
             }
             Tell::Picture(k, p) => { self.scaled.retain(|x, _| x.0 != k); self.pictures.insert(k, p); }
-            Tell::Canvas(n, p) => { l.owed = true; let k = format!("canvas:{n}"); self.scaled.retain(|x, _| x.0 != k); self.pictures.insert(k, p); if behind { self.after_paint(); } }
+            Tell::Canvas(n, p) => { l.owed = true; let k = format!("canvas:{n}"); self.scaled.retain(|x, _| x.0 != k); self.pictures.insert(k, p); if behind { self.after_paint(0); } }
             Tell::Title(t) => { if let Some(p) = &mut self.page { p.title = t; } if !behind { self.show_title(); } }
             Tell::Go(u, replace) => {
                 if self.guarded(&u) { return; }

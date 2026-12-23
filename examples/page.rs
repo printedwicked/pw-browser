@@ -77,8 +77,8 @@ fn main() {
         let Ok(t) = rx.recv_timeout(Duration::from_millis(100)) else { continue };
         let at = t0.elapsed().as_secs_f32();
         match t {
-            Tell::Page(s) => { doms += 1; last = Some(s.dom); h.ask(Ask::Painted); }
-            Tell::Canvas(n, b) => { pads += 1; if pads < 4 { println!("[{at:.2}s] canvas {n}: {}x{}, {} pixels drawn", b.w, b.h, b.px.iter().filter(|p| **p >> 24 > 0).count()); } h.ask(Ask::Painted); }
+            Tell::Page(s) => { doms += 1; last = Some(s.dom); h.ask(Ask::Painted(5)); }
+            Tell::Canvas(n, b) => { pads += 1; if pads < 4 { println!("[{at:.2}s] canvas {n}: {}x{}, {} pixels drawn", b.w, b.h, b.px.iter().filter(|p| **p >> 24 > 0).count()); } h.ask(Ask::Painted(5)); }
             Tell::Log(k, t) => println!("[{at:.2}s] {k}: {}", t.chars().take(600).collect::<String>()),
             Tell::Title(t) => println!("title: {t}"),
             Tell::Ready => println!("[{at:.2}s] settled"),

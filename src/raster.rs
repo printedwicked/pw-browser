@@ -150,6 +150,54 @@ pub fn fitted(b: Px, iw: usize, ih: usize, fit: Fit) -> Px {
     Px(x, y, x + nw, y + nh)
 }
 
+/// Resize quickly, for pictures that change many times a second: blends between neighbours, on several threads.
+pub fn stretch(img: &Bitmap, w: usize, h: usize) -> Bitmap {
+    if w == 0 || h == 0 || img.w == 0 || img.h == 0 || img.w > w * 3 / 2 || img.h > h * 3 / 2 {
+        return scale(img, w, h);
+    }
+    // Where each output pixel sits between two input ones, in 256ths.
+    let spots = |n: usize, m: usize| -> Vec<(usize, usize, u32)> {
+        (0..m)
+            .map(|i| {
+                let c = (((i as f32 + 0.5) * n as f32 / m as f32 - 0.5) * 256.0).max(0.0) as usize;
+                let a = (c >> 8).min(n - 1);
+                (a, (a + 1).min(n - 1), (c & 255) as u32)
+            })
+            .collect()
+    };
+    let (xs, ys) = (spots(img.w, w), spots(img.h, h));
+    // Two channels at a time in one number.
+    let mix = |a: u32, b: u32, k: u32| {
+        let two = |a: u32, b: u32| ((a * (256 - k) + b * k) >> 8) & 0x00FF_00FF;
+        two(a & 0x00FF_00FF, b & 0x00FF_00FF) | two(a >> 8 & 0x00FF_00FF, b >> 8 & 0x00FF_00FF) << 8
+    };
+    let mut px = vec![0u32; w * h];
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(6);
+    let band = h.div_ceil(threads);
+    let empty: Vec<bool> = img.px.chunks(img.w).map(|r| r.iter().all(|p| *p == 0)).collect();
+    std::thread::scope(|s| {
+        for (i, part) in px.chunks_mut(band * w).enumerate() {
+            let (xs, ys, empty) = (&xs, &ys, &empty);
+            s.spawn(move || {
+                for (y, out) in part.chunks_mut(w).enumerate() {
+                    let (a, b, ky) = ys[i * band + y];
+                    if empty[a] && empty[b] {
+                        continue;
+                    }
+                    let (r0, r1) = (&img.px[a * img.w..(a + 1) * img.w], &img.px[b * img.w..(b + 1) * img.w]);
+                    for (o, &(l, r, kx)) in out.iter_mut().zip(xs) {
+                        let (p, q, t, u) = (r0[l], r0[r], r1[l], r1[r]);
+                        if p | q | t | u != 0 {
+                            *o = if p == q && p == t && p == u { p } else { mix(mix(p, q, kx), mix(t, u, kx), ky) };
+                        }
+                    }
+                }
+            });
+        }
+    });
+    Bitmap { w, h, px }
+}
+
 /// Resize: averages the pixels a smaller picture covers, blends between neighbours for a larger one.
 pub fn scale(img: &Bitmap, w: usize, h: usize) -> Bitmap {
     let (w, h) = (w.max(1), h.max(1));
@@ -235,5 +283,15 @@ mod tests {
         assert!(scale(&flat, 7, 5).px.iter().all(|p| *p == 0xFF12_3456));
         assert!(scale(&flat, 2, 1).px.iter().all(|p| *p == 0xFF12_3456));
         assert_eq!(fitted(Px(0, 0, 100, 100), 200, 100, Fit::Contain), Px(0, 25, 100, 75));
+    }
+    #[test]
+    fn stretching_keeps_the_picture() {
+        let img = Bitmap { w: 40, h: 30, px: (0..1200u32).map(|i| if i % 40 < 20 { 0xFF20_4060 } else { 0 }).collect() };
+        let b = stretch(&img, 100, 75);
+        assert_eq!((b.px[10], b.px[90], b.px.len()), (0xFF20_4060, 0, 7500));
+        let big = Bitmap { w: 1280, h: 800, px: vec![0x8010_2030; 1280 * 800] };
+        let t = std::time::Instant::now();
+        assert_eq!(stretch(&big, 2400, 1500).px[5000], 0x8010_2030);
+        eprintln!("stretch took {:?}", t.elapsed());
     }
 }
