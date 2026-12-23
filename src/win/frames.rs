@@ -46,7 +46,36 @@ pub fn strip(file: &std::path::Path, n: usize) -> Option<(u64, Bitmap)> {
 
 /// One frame of a film on a page, `at` of the way in (0 to 1), no higher than `most`.
 pub fn still(film: &str, page: &str, at: f64, most: usize) -> Option<Bitmap> {
+    if film.split(['?', '#']).next()?.to_ascii_lowercase().ends_with(".m3u8") {
+        return piece(film, page, at, most);
+    }
     look(&super::relay::address(film, page)?, 1, most, Some(at)).map(|x| x.1)
+}
+
+/// A stream comes in pieces: fetch the one that far in, and look at its middle.
+fn piece(film: &str, page: &str, at: f64, most: usize) -> Option<Bitmap> {
+    use crate::site::{playlist, Playlist};
+    let get = |u: &str| super::net::exchange("GET", u, "", b"", Some(page), super::grab::off(page), &mut String::new()).ok().filter(|r| r.status < 300);
+    let mut address = film.to_string();
+    for _ in 0..3 {
+        let r = get(&address)?;
+        match playlist(&String::from_utf8_lossy(&r.body), &r.url) {
+            Playlist::Best(u) => address = u,
+            Playlist::No(_) => return None,
+            Playlist::Pieces(p, end) => {
+                let one = &p[((p.len() as f64 * at) as usize).clamp((end == "mp4" && p.len() > 1) as usize, p.len() - 1)];
+                // The first piece of an MP4 stream is what the others are read by.
+                let mut body = if end == "mp4" { get(&p[0])?.body } else { vec![] };
+                body.extend(get(one)?.body);
+                let f = std::env::temp_dir().join(format!("pwb-{}-{:?}.{end}", std::process::id(), std::thread::current().id()).replace(['(', ')'], ""));
+                std::fs::write(&f, body).ok()?;
+                let b = look(&f.display().to_string(), 1, most, Some(0.0));
+                let _ = std::fs::remove_file(f);
+                return b.map(|b| b.1);
+            }
+        }
+    }
+    None
 }
 
 fn look(from: &str, n: usize, high: usize, at: Option<f64>) -> Option<(u64, Bitmap)> {

@@ -13,10 +13,23 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicIsize, Ordering::SeqCst};
 use std::sync::Arc;
 
-#[link(name = "mfplay")]
+#[link(name = "mfplat")]
 extern "system" {
-    fn MFPCreateMediaPlayer(url: *const u16, start: i32, options: u32, back: *const Ear, h: H, out: *mut H) -> i32;
+    fn MFStartup(v: u32, f: u32) -> i32;
+    fn MFCreateAttributes(out: *mut H, n: u32) -> i32;
 }
+#[link(name = "oleaut32")]
+extern "system" {
+    fn SysAllocString(s: *const u16) -> *mut u16;
+    fn SysFreeString(s: *mut u16);
+}
+const ENGINES: GUID = GUID(0xb44392da, 0x499b, 0x446b, [0xa4, 0xcb, 0x00, 0x5f, 0xea, 0xd0, 0xe6, 0xd5]);
+const IENGINES: GUID = GUID(0x4d645ace, 0x26aa, 0x4688, [0x9b, 0xe1, 0xdf, 0x35, 0x16, 0x99, 0x0b, 0x93]);
+const IENGINE_EX: GUID = GUID(0x83015ead, 0xb1e6, 0x40d0, [0xa9, 0x8a, 0x37, 0x14, 0x5f, 0xfe, 0x1a, 0xd1]);
+const INOTIFY: GUID = GUID(0xfee7c112, 0xe776, 0x42b5, [0x9b, 0xbf, 0x00, 0x48, 0x52, 0x4e, 0x2b, 0xd5]);
+const IUNKNOWN: GUID = GUID(0, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+const CALLBACK: GUID = GUID(0xc60381b8, 0x83a4, 0x41f8, [0xa3, 0xd0, 0xde, 0x05, 0x07, 0x68, 0x49, 0xa9]);
+const WINDOW: GUID = GUID(0xd988879b, 0x67c9, 0x4d92, [0xba, 0xa7, 0x6e, 0xad, 0xd4, 0x46, 0x03, 0x9d]);
 
 const EVENT: u32 = 0x8101;
 const BAR: f32 = 92.0;
@@ -24,7 +37,6 @@ const BG: Rgba = Rgba(28, 25, 21, 255);
 const INK: Rgba = Rgba(233, 223, 207, 255);
 const DIM: Rgba = Rgba(150, 140, 126, 255);
 const BRASS: Rgba = Rgba(217, 179, 106, 255);
-const START: GUID = GUID(0, 0, 0, [0; 8]);
 const SPEEDS: [f32; 6] = [1.0, 1.25, 1.5, 2.0, 0.5, 0.75];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -76,36 +88,28 @@ fn st<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
     S.with(|s| s.try_borrow_mut().ok().and_then(|mut s| s.as_mut().map(f)))
 }
 
-#[repr(C)]
-struct Var {
-    vt: u16,
-    pad: [u16; 3],
-    v: i64,
-    more: i64,
-}
-
-// ---- hearing from the player
+// ---- hearing from the engine
 
 #[repr(C)]
 struct Ear(*const [*const c_void; 4]);
-#[repr(C)]
-struct News {
-    kind: i32,
-    result: i32,
-    player: H,
-    state: i32,
+fn is(a: &GUID, b: &GUID) -> bool {
+    (a.0, a.1, a.2, a.3) == (b.0, b.1, b.2, b.3)
 }
-unsafe extern "system" fn same(me: H, _: *const GUID, out: *mut H) -> i32 {
-    *out = me;
-    0
+unsafe extern "system" fn same(me: H, what: *const GUID, out: *mut H) -> i32 {
+    let ok = is(&*what, &INOTIFY) || is(&*what, &IUNKNOWN);
+    *out = if ok { me } else { null_mut() };
+    if ok { 0 } else { 0x8000_4002u32 as i32 }
 }
 unsafe extern "system" fn count(_: H) -> u32 {
     1
 }
-unsafe extern "system" fn heard(_: H, n: *const News) {
-    if !n.is_null() {
-        PostMessageW(OPEN.load(SeqCst) as H, EVENT, (*n).kind as usize, (*n).result as isize);
+/// Comes on threads of the engine's own.
+unsafe extern "system" fn heard(_: H, event: u32, a: usize, b: u32) -> i32 {
+    // Time ticking by isn't news.
+    if event != 18 {
+        PostMessageW(OPEN.load(SeqCst) as H, EVENT, event as usize, if event == 5 { (b as isize) << 8 | a as isize & 255 } else { 0 });
     }
+    0
 }
 struct Table([*const c_void; 4]);
 // SAFETY: four functions that touch nothing but the message queue, and a pointer to them; never freed.
@@ -127,36 +131,47 @@ impl State {
             method::<Plain>(self.player, slot)(self.player);
         }
     }
+    /// A moment in seconds; nothing while it isn't known.
     unsafe fn time(&self, slot: usize) -> f64 {
-        let mut v = Var { vt: 0, pad: [0; 3], v: 0, more: 0 };
+        let t = if self.alive() { method::<unsafe extern "system" fn(H) -> f64>(self.player, slot)(self.player) } else { 0.0 };
+        if t.is_finite() { t.max(0.0) } else { 0.0 }
+    }
+    unsafe fn set(&self, slot: usize, v: f64) {
         if self.alive() {
-            method::<unsafe extern "system" fn(H, *const GUID, *mut Var) -> i32>(self.player, slot)(self.player, &START, &mut v);
+            method::<unsafe extern "system" fn(H, f64) -> i32>(self.player, slot)(self.player, v);
         }
-        v.v.max(0) as f64 / 1e7
+    }
+    /// Fit the picture to its window.
+    unsafe fn fit(&self) {
+        let mut ex = null_mut();
+        if self.alive() && method::<unsafe extern "system" fn(H, *const GUID, *mut H) -> i32>(self.player, 0)(self.player, &IENGINE_EX, &mut ex) >= 0 {
+            let mut r = RECT::default();
+            GetClientRect(self.film, &mut r);
+            let black = 0xFF00_0000u32;
+            method::<unsafe extern "system" fn(H, *const c_void, *const RECT, *const u32) -> i32>(ex, 47)(ex, null(), &r, &black);
+            release(ex);
+        }
     }
     unsafe fn seek(&mut self, to: f64) {
         let to = to.clamp(0.0, (self.len - 0.2).max(0.0));
         self.at = to;
         self.ended = false;
-        if self.alive() {
-            let v = Var { vt: 20, pad: [0; 3], v: (to * 1e7) as i64, more: 0 };
-            method::<unsafe extern "system" fn(H, *const GUID, *const Var) -> i32>(self.player, 7)(self.player, &START, &v);
-        }
+        self.set(17, to);
     }
     unsafe fn sound(&self) {
         if self.alive() {
-            method::<unsafe extern "system" fn(H, f32) -> i32>(self.player, 20)(self.player, self.loud * self.loud);
-            method::<unsafe extern "system" fn(H, i32) -> i32>(self.player, 24)(self.player, self.mute as i32);
+            self.set(37, (self.loud * self.loud) as f64);
+            method::<unsafe extern "system" fn(H, i32) -> i32>(self.player, 35)(self.player, self.mute as i32);
         }
     }
     unsafe fn toggle(&mut self) {
         if self.state == 2 && !self.ended {
-            self.call(4);
+            self.call(33);
         } else {
             if self.ended {
                 self.seek(0.0);
             }
-            self.call(3);
+            self.call(32);
         }
     }
 
@@ -202,8 +217,7 @@ pub fn open(main: H, film: &str, page: &str, title: &str, quiet: bool) {
         let Some((old, area)) = old else { return };
         done(old);
         SetWindowTextW(h, wide(&format!("{title} - pwb player")).as_ptr());
-        let mut p = null_mut();
-        let r = relay::address(film, page).map_or(-1, |u| MFPCreateMediaPlayer(wide(&u).as_ptr(), 1, 0, &EAR, area, &mut p));
+        let (r, p) = relay::address(film, page).map_or((-1, null_mut()), |u| engine(&u, area));
         st(|s| {
             if r < 0 {
                 s.word = failed(r);
@@ -222,6 +236,36 @@ pub fn open(main: H, film: &str, page: &str, title: &str, quiet: bool) {
     }
 }
 
+/// Windows' media engine, drawing in this window, on its way to playing this address.
+unsafe fn engine(address: &str, area: H) -> (i32, H) {
+    let (mut all, mut a, mut p) = (null_mut(), null_mut(), null_mut());
+    let mut r = MFStartup(0x0002_0070, 0);
+    if r >= 0 {
+        r = CoCreateInstance(&ENGINES, null_mut(), 1, &IENGINES, &mut all);
+    }
+    if r >= 0 {
+        r = MFCreateAttributes(&mut a, 2);
+    }
+    if r >= 0 {
+        method::<unsafe extern "system" fn(H, *const GUID, *const Ear) -> i32>(a, 27)(a, &CALLBACK, &EAR);
+        method::<unsafe extern "system" fn(H, *const GUID, u64) -> i32>(a, 22)(a, &WINDOW, area as u64);
+        r = method::<unsafe extern "system" fn(H, u32, H, *mut H) -> i32>(all, 3)(all, 0, a, &mut p);
+    }
+    if r >= 0 {
+        method::<unsafe extern "system" fn(H, i32) -> i32>(p, 29)(p, 1);
+        let s = SysAllocString(wide(address).as_ptr());
+        r = method::<unsafe extern "system" fn(H, *const u16) -> i32>(p, 6)(p, s);
+        SysFreeString(s);
+    }
+    release(a);
+    release(all);
+    if r < 0 {
+        done(p);
+        p = null_mut();
+    }
+    (r, p)
+}
+
 fn failed(r: i32) -> String {
     let why = match r as u32 {
         0xC00D_36C4 | 0xC00D_5212 | 0xC00D_36B4 => "Windows doesn't have what it takes to play this kind of video.",
@@ -233,7 +277,7 @@ fn failed(r: i32) -> String {
 
 unsafe fn done(p: H) {
     if !p.is_null() {
-        method::<Plain>(p, 38)(p);
+        method::<Plain>(p, 42)(p);
         release(p);
     }
 }
@@ -300,6 +344,7 @@ unsafe fn arrange(h: H) {
     GetClientRect(h, &mut r);
     let Some((film, bar)) = st(|s| (s.film, if s.full.is_some() && s.still > 12 { 0 } else { (BAR * s.dpi).round() as i32 })) else { return };
     SetWindowPos(film, null_mut(), 0, 0, r.right, (r.bottom - bar).max(1), 0x14);
+    st(|s| s.fit());
     InvalidateRect(h, null(), 0);
 }
 
@@ -333,7 +378,7 @@ unsafe fn act(h: H, a: Act) {
             let Some((main, url, page, title)) = st(|s| (s.main, s.url.clone(), s.page.clone(), s.title.clone())) else { return };
             super::with(|b| if a == Act::Save { b.take_from(vec![url], page, title) } else { b.show_film(&page, &url) });
             if a == Act::Page {
-                st(|s| if s.state == 2 { s.call(4) });
+                st(|s| if s.state == 2 { s.call(33) });
                 ShowWindow(main, 9);
                 SetForegroundWindow(main);
             }
@@ -349,9 +394,7 @@ unsafe fn act(h: H, a: Act) {
                 }
                 Act::Speed => {
                     s.speed = (s.speed + 1) % SPEEDS.len();
-                    if s.alive() {
-                        method::<unsafe extern "system" fn(H, f32) -> i32>(s.player, 10)(s.player, SPEEDS[s.speed]);
-                    }
+                    s.set(24, SPEEDS[s.speed] as f64);
                 }
                 _ => {}
             });
@@ -512,7 +555,7 @@ unsafe extern "system" fn film_window(h: H, m: u32, w: usize, l: isize) -> isize
             let dc = BeginPaint(h, &mut p);
             let (player, word, dpi) = st(|s| (s.player, s.word.clone(), s.dpi)).unwrap_or((null_mut(), String::new(), 1.0));
             if word.is_empty() && !player.is_null() {
-                method::<Plain>(player, 32)(player);
+                st(|s| s.fit());
             } else {
                 let mut r = RECT::default();
                 GetClientRect(h, &mut r);
@@ -592,15 +635,14 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
             let hide = st(|s| {
                 s.still += 1;
                 if s.alive() {
-                    let mut now = 0;
-                    method::<unsafe extern "system" fn(H, *mut i32) -> i32>(s.player, 13)(s.player, &mut now);
-                    s.state = now;
-                    if s.drag != Act::Seek && now > 1 {
-                        s.at = s.time(8);
+                    let ask = |slot| method::<unsafe extern "system" fn(H) -> i32>(s.player, slot)(s.player) & 0xFFFF;
+                    let (ready, paused, ended) = (ask(14), ask(20), ask(27));
+                    s.state = if ready == 0 { 0 } else if paused != 0 { 3 } else { 2 };
+                    s.ended = ended != 0;
+                    if s.drag != Act::Seek && ready > 0 {
+                        s.at = s.time(16);
                     }
-                    if s.len == 0.0 {
-                        s.len = s.time(9);
-                    }
+                    s.len = s.time(19);
                 }
                 s.full.is_some() && s.still == 13 && s.state == 2
             });
@@ -612,15 +654,19 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
         }
         EVENT => {
             let area = st(|s| {
-                match (w, l as i32) {
-                    // It's set up, or it's playing: show the picture.
-                    (6 | 0, 0..) => s.word.clear(),
-                    (11, _) => s.ended = true,
-                    (_, r) if r < 0 && s.at < 0.5 => s.word = failed(r),
+                match w {
+                    // It knows the film's shape, or has its first picture.
+                    10 | 13 | 1009 => {
+                        s.word.clear();
+                        s.sound();
+                        s.set(24, SPEEDS[s.speed] as f64);
+                        s.fit();
+                    }
+                    5 => {
+                        let (kind, code) = (l & 255, (l >> 8) as i32);
+                        s.word = failed(if code == 0 && kind == 4 { 0xC00D_36C4u32 as i32 } else { code });
+                    }
                     _ => {}
-                }
-                if w == 6 {
-                    s.sound();
                 }
                 s.film
             });
