@@ -146,6 +146,9 @@ pub fn release_all() {
 const FIRST: &str = "printedwicked.com, brasslighter.com, standardcontraband.com";
 
 pub fn path() -> Option<std::path::PathBuf> {
+    if let Some(p) = std::env::var_os("PWB_HOME") {
+        return Some(p.into());
+    }
     Some(std::path::PathBuf::from(std::env::var_os("APPDATA")?).join("pwb"))
 }
 

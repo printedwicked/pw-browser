@@ -12,7 +12,7 @@ mod load;
 mod map;
 mod net;
 mod panel;
-mod private;
+pub mod private;
 mod shelf;
 mod speech;
 mod text;
@@ -117,6 +117,8 @@ struct Browser {
     press: Option<String>,
     drag: Option<(i32, f32)>,
     snap: Option<String>,
+    /// A snapshot run that first does something by hand: `drag`, `mock` or `map`.
+    act: String,
     said: String,
     /// The side panel's conversation: (from the owner, words).
     chat: Vec<(bool, String)>,
@@ -148,6 +150,11 @@ pub fn run(address: Option<&str>, snap: Option<&str>) {
         // `lesson:3` with a snapshot walks the Inspect lesson to that step and pictures it.
         let lesson = address.and_then(|a| a.strip_prefix("lesson:")).and_then(|n| n.parse::<usize>().ok()).filter(|_| snap.is_some());
         wire::load_sites();
+        // `drag:`, `mock:` or `map:` before an address does that to the page before the picture is taken.
+        let (act, address) = match address.and_then(|a| a.split_once(':')).filter(|a| snap.is_some() && ["drag", "mock", "map"].contains(&a.0)) {
+            Some((a, rest)) => (a.to_string(), Some(rest)),
+            None => (String::new(), address),
+        };
         SetProcessDpiAwarenessContext(-4);
         CoInitializeEx(null(), 2);
         let inst = GetModuleHandleW(null());
@@ -207,6 +214,7 @@ pub fn run(address: Option<&str>, snap: Option<&str>) {
                 press: None,
                 drag: None,
                 snap: snap.map(str::to_string),
+                act: act.clone(),
                 said: String::new(),
                 chat: vec![],
                 thinking: false,
@@ -226,7 +234,6 @@ pub fn run(address: Option<&str>, snap: Option<&str>) {
             }
             b.open(&url::from_typed(if lesson.is_some() { "about:home" } else { match address {
                 Some("panel") | None => "about:home",
-                Some("map") => "https://printedwicked.com/projects/",
                 Some(a) => a,
             } }));
         });
@@ -247,7 +254,6 @@ pub fn run(address: Option<&str>, snap: Option<&str>) {
         if snap.is_some() {
             match address {
                 Some("panel") => PostMessageW(hwnd, MSG_PANEL, 0, 0),
-                Some("map") => PostMessageW(hwnd, MSG_MAP, 1, 0),
                 _ => 0,
             };
         }
@@ -469,7 +475,7 @@ impl Browser {
         let Some(d) = self.dock() else { return };
         let all = Px(0, 0, self.size.0, self.size.1);
         let carrying = self.lift.as_ref().map_or(false, |l| l.3);
-        c.fill(d, all, Rgba(28, 25, 21, 245), self.dpi * 8.0);
+        c.fill(d, all, BG, self.dpi * 8.0);
         c.border(d, all, [if carrying { 3.0 } else { 1.0 }; 4], [if carrying { BRASS } else { Rgba(110, 90, 56, 255) }; 4], self.dpi * 8.0);
         let head = d.1 + self.px(28.0);
         let body = Px(d.0 + self.px(8.0), head, d.2 - self.px(8.0), d.3 - self.px(26.0));
@@ -1567,11 +1573,8 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
         MSG_MAP => {
             if let Some(u) = with(|b| b.here()).filter(|u| u.starts_with("http")) {
                 map::open(h, &u, w == 1);
-            } else if w != 1 {
-                with(|b| b.say("Open a site first, then press Map.".into()));
             } else {
-                // A picture run asks before the page is in.
-                map::open(h, "https://printedwicked.com/projects/", true);
+                with(|b| b.say("Open a site first, then press Map.".into()));
             }
             return 0;
         }
@@ -1619,8 +1622,12 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
                     b.redraw()
                 });
             } else if w == TIMER_SNAP {
+                if !rehearse(h) {
+                    return 0;
+                }
                 if let Some(path) = with(|b| b.snap.take()).flatten() {
-                    save(h, &path);
+                    let m = map::OPEN.load(SeqCst) as H;
+                    save(if m.is_null() { h } else { m }, &path);
                     DestroyWindow(h);
                 }
             }
@@ -1635,6 +1642,53 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
         _ => {}
     }
     DefWindowProcW(h, m, w, l)
+}
+
+/// The hand-work of a snapshot run, through the same messages a mouse sends. True when it's time for the picture.
+unsafe fn rehearse(h: H) -> bool {
+    let act = with(|b| b.act.clone()).unwrap_or_default();
+    let wait = |ms: u32, next: &str| {
+        with(|b| b.act = next.into());
+        SetTimer(h, TIMER_SNAP, ms, null());
+        false
+    };
+    // The middle of the first good-sized picture in view.
+    let spot = || {
+        with(|b| {
+            let (s, top) = (b.scale(), b.top());
+            b.view.as_ref()?.items.iter().filter(|i| matches!(i.paint, Paint::Image { .. }) && i.r.w > 90.0 && i.r.h > 90.0).map(|i| ((i.r.x + i.r.w / 2.0) * s, (i.r.y + i.r.h / 2.0 - b.scroll.1) * s + top as f32)).find(|p| p.1 < b.size.1 as f32 * 0.8).map(|p| (p.0 as i32, p.1 as i32))
+        })
+        .flatten()
+    };
+    let at = |x: i32, y: i32| ((y as isize) << 16) | (x as isize & 0xFFFF);
+    match act.as_str() {
+        "drag" => {
+            let (Some((x, y)), Some(Some(d))) = (spot(), with(|b| b.dock())) else { return true };
+            let (dx, dy) = ((d.0 + d.2) / 2, (d.1 + d.3) / 2);
+            for (m, x, y) in [(0x0201, x, y), (0x0200, x + 30, y + 10), (0x0200, dx, dy), (0x0202, dx, dy)] {
+                SendMessageW(h, m, 0, at(x, y));
+            }
+            wait(2000, "relief")
+        }
+        "relief" => with(|b| b.relief.1.is_some() || b.relief.0.starts_with("That")).unwrap_or(true) || wait(2000, "relief"),
+        "mock" => {
+            bench::learn_blanks();
+            if bench::blanks().is_empty() {
+                return wait(1000, "mock");
+            }
+            let Some((x, y)) = spot() else { return true };
+            with(|b| {
+                b.menu = (b.image_at(x, y), None);
+                b.chose(999)
+            });
+            wait(7000, "")
+        }
+        "map" => {
+            PostMessageW(h, MSG_MAP, 1, 0);
+            wait(9000, "")
+        }
+        _ => true,
+    }
 }
 
 /// The right-click menu, or the Video button's.

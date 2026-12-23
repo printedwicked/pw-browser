@@ -258,3 +258,39 @@ pub fn page(arg: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     }
     Some(h + "</main>")
 }
+
+/// `pwb check <video address>`: queue it, wait, and report, in a store of its own. Also tries the reading voice.
+pub fn check(address: &str) -> i32 {
+    let home = std::env::temp_dir().join("pwb-check");
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::create_dir_all(&home);
+    std::env::set_var("PWB_HOME", &home);
+    let wav = home.join("voice.wav");
+    println!("voice: {:?}, {} bytes", super::speech::to_file("Here is your digest. Two pages today.", &wav), std::fs::metadata(&wav).map_or(0, |m| m.len()));
+    ON.store(true, SeqCst);
+    pin("https://example.com/", "Example");
+    visit("https://example.com/", "Example", 0);
+    visit("https://example.com/", "Example", 65);
+    later(address, address, "Test clip");
+    for _ in 0..300 {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        if !BUSY.load(SeqCst) {
+            break;
+        }
+    }
+    // Read it back from the encrypted file, as the next start would.
+    *ALL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    for i in with(|v| v.clone()) {
+        println!("{} n={} secs={} {} {}", i.kind, i.n, i.secs, i.title, i.file);
+    }
+    println!("stills: {} bytes", strip(&memory::id(address)).map_or(0, |b| b.len()));
+    let raw = std::fs::read(dir().join("p.bin")).unwrap_or_default();
+    println!("readable on disk: {}", raw.windows(7).any(|w| w == b"example"));
+    println!("page: {} letters", page(&|_| None).map_or(0, |p| p.len()));
+    if let Some(b) = strip(&memory::id(address)) {
+        let _ = std::fs::write(home.join("strip.bmp"), b);
+    }
+    ON.store(false, SeqCst);
+    println!("page when off: {}", page(&|_| None).is_some());
+    0
+}
