@@ -3,7 +3,7 @@
 //! Pixels are premultiplied `0xAARRGGBB`.
 
 use crate::color::Rgba;
-use crate::layout::{Fit, Rect};
+use crate::layout::{Fit, Lay, Mix, Rect};
 
 #[derive(Debug, Clone)]
 pub struct Bitmap {
@@ -129,15 +129,36 @@ impl Canvas<'_> {
     }
 
     /// Draw a picture already scaled to its box.
-    pub fn picture(&mut self, img: &Bitmap, x: i32, y: i32, shape: Px, clip: Px, r: f32) {
+    pub fn picture(&mut self, img: &Bitmap, x: i32, y: i32, shape: Px, clip: Px, r: f32, lay: &Lay) {
         let b = Px(x, y, x + img.w as i32, y + img.h as i32);
         let w = img.w;
-        self.each(shape, clip.and(b), r, |px, py| img.px[(py - y) as usize * w + (px - x) as usize]);
+        if lay.mix == Mix::Plain && lay.fade.is_none() {
+            return self.each(shape, clip.and(b), r, |px, py| img.px[(py - y) as usize * w + (px - x) as usize]);
+        }
+        let v = shape.and(clip).and(b).and(self.bounds());
+        for py in v.1..v.3.max(v.1) {
+            let k = lay.fade.map_or(255, |[a, ka, b, kb]| {
+                let t = (py - shape.1) as f32 / (shape.3 - shape.1).max(1) as f32;
+                ((ka + (kb - ka) * ((t - a) / (b - a).max(1e-4)).clamp(0.0, 1.0)) * 255.0) as u32
+            });
+            let row = py as usize * self.w as usize;
+            for px in v.0..v.2 {
+                let s = fade(img.px[(py - y) as usize * w + (px - x) as usize], k * cover(px, py, shape, r) / 255);
+                let p = &mut self.px[row + px as usize];
+                let d = *p;
+                *p = match lay.mix {
+                    Mix::Plain => over(d, s),
+                    // The page underneath is always solid, so these two are short.
+                    Mix::Screen => { let f = |n: u32| { let (a, b) = (s >> n & 255, d >> n & 255); (a + b - (a * b + 127) / 255) << n }; f(24) | f(16) | f(8) | f(0) }
+                    Mix::Multiply => { let c = 255 - (s >> 24); let f = |n: u32| { let (a, b) = (s >> n & 255, d >> n & 255); (((a + c).min(255) * b + 127) / 255) << n }; 0xff00_0000 | f(16) | f(8) | f(0) }
+                };
+            }
+        }
     }
 }
 
 /// The box an image fills inside `b`: the whole box, or the largest or smallest one with the image's own shape.
-pub fn fitted(b: Px, iw: usize, ih: usize, fit: Fit) -> Px {
+pub fn fitted(b: Px, iw: usize, ih: usize, fit: Fit, at: (f32, f32)) -> Px {
     let (w, h) = ((b.2 - b.0) as f32, (b.3 - b.1) as f32);
     let (kx, ky) = (w / iw.max(1) as f32, h / ih.max(1) as f32);
     let k = match fit {
@@ -146,7 +167,7 @@ pub fn fitted(b: Px, iw: usize, ih: usize, fit: Fit) -> Px {
         Fit::Contain => kx.min(ky),
     };
     let (nw, nh) = ((iw as f32 * k).round() as i32, (ih as f32 * k).round() as i32);
-    let (x, y) = (b.0 + (b.2 - b.0 - nw) / 2, b.1 + (b.3 - b.1 - nh) / 2);
+    let (x, y) = (b.0 + ((b.2 - b.0 - nw) as f32 * at.0) as i32, b.1 + ((b.3 - b.1 - nh) as f32 * at.1) as i32);
     Px(x, y, x + nw, y + nh)
 }
 
@@ -282,7 +303,15 @@ mod tests {
         let flat = Bitmap { w: 3, h: 3, px: vec![0xFF12_3456; 9] };
         assert!(scale(&flat, 7, 5).px.iter().all(|p| *p == 0xFF12_3456));
         assert!(scale(&flat, 2, 1).px.iter().all(|p| *p == 0xFF12_3456));
-        assert_eq!(fitted(Px(0, 0, 100, 100), 200, 100, Fit::Contain), Px(0, 25, 100, 75));
+        assert_eq!(fitted(Px(0, 0, 100, 100), 200, 100, Fit::Contain, (0.5, 0.5)), Px(0, 25, 100, 75));
+    }
+    #[test]
+    fn light_and_dark_pictures_mix() {
+        let img = Bitmap { w: 1, h: 2, px: vec![0xff00_0000, 0xff80_8080] };
+        let mix = |mix, fade| { let mut px = vec![0xff40_4040u32; 2]; Canvas { w: 1, h: 2, px: &mut px }.picture(&img, 0, 0, Px(0, 0, 1, 2), Px(0, 0, 1, 2), 0.0, &Lay { at: (0.5, 0.5), mix, fade }); px };
+        assert_eq!(mix(Mix::Screen, None), [0xff40_4040, 0xffa0_a0a0]);
+        assert_eq!(mix(Mix::Multiply, None), [0xff00_0000, 0xff20_2020]);
+        assert_eq!(mix(Mix::Plain, Some([0.0, 0.0, 0.5, 1.0])), [0xff40_4040, 0xff80_8080]);
     }
     #[test]
     fn stretching_keeps_the_picture() {

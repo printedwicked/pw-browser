@@ -561,9 +561,9 @@ impl Browser {
         let head = d.1 + self.px(28.0);
         let body = Px(d.0 + self.px(8.0), head, d.2 - self.px(8.0), d.3 - self.px(26.0));
         if let (true, Some(p)) = (self.dock_open, &self.relief.1) {
-            let f = raster::fitted(body, p.w, p.h, layout::Fit::Contain);
+            let f = raster::fitted(body, p.w, p.h, layout::Fit::Contain, (0.5, 0.5));
             let (w, h) = ((f.2 - f.0).max(1) as usize, (f.3 - f.1).max(1) as usize);
-            c.picture(&raster::scale(p, w, h), f.0, f.1, f, all, 0.0);
+            c.picture(&raster::scale(p, w, h), f.0, f.1, f, all, 0.0, &layout::PLAIN);
         }
         unsafe { GdiFlush() };
         let clip = RECT { left: d.0, top: d.1, right: d.2, bottom: d.3 };
@@ -1576,15 +1576,15 @@ impl Browser {
                 Paint::Rect { color, radius } => c.fill(b, clip, *color, radius * s),
                 Paint::Gradient { from, to, across, radius } => c.gradient(b, clip, *from, *to, *across, radius * s),
                 Paint::Border { width, color, radius } => c.border(b, clip, width.map(|v| v * s), *color, radius * s),
-                Paint::Image { src, fit, radius } => {
+                Paint::Image { src, fit, radius, lay } => {
                     let Some(pic) = self.pictures.get(src) else { continue };
-                    let f = raster::fitted(b, pic.w, pic.h, *fit);
+                    let f = raster::fitted(b, pic.w, pic.h, *fit, lay.at);
                     let (fw, fh) = ((f.2 - f.0) as usize, (f.3 - f.1) as usize);
                     if fw == 0 || fh == 0 || fw * fh > 40_000_000 {
                         continue;
                     }
                     let img = if (pic.w, pic.h) == (fw, fh) { pic } else { self.scaled.entry((src.clone(), fw, fh)).or_insert_with(|| Arc::new(if src.starts_with("canvas:") { raster::stretch(pic, fw, fh) } else { raster::scale(pic, fw, fh) })) };
-                    c.picture(img, f.0, f.1, if *fit == layout::Fit::Contain { f } else { b }, clip, radius * s);
+                    c.picture(img, f.0, f.1, if *fit == layout::Fit::Contain { f } else { b }, clip, radius * s, lay);
                 }
                 Paint::Text { text, font, color, underline, strike } => {
                     if color.3 < 20 {

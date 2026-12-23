@@ -58,6 +58,26 @@ pub enum Fit {
     Cover,
 }
 
+/// How a picture meets what is already drawn under it.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Mix {
+    #[default]
+    Plain,
+    Screen,
+    Multiply,
+}
+
+/// Where a picture sits when it doesn't match its box (0 to 1 each way), how it mixes with what's under it, and a
+/// fade from top to bottom: where it starts, how solid there, where it ends, how solid there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Lay {
+    pub at: (f32, f32),
+    pub mix: Mix,
+    pub fade: Option<[f32; 4]>,
+}
+
+pub const PLAIN: Lay = Lay { at: (0.5, 0.5), mix: Mix::Plain, fade: None };
+
 #[derive(Debug, Clone)]
 pub enum Paint {
     Rect { color: Rgba, radius: f32 },
@@ -65,7 +85,7 @@ pub enum Paint {
     /// Border: widths and colours in top, right, bottom, left order.
     Border { width: [f32; 4], color: [Rgba; 4], radius: f32 },
     Text { text: String, font: std::sync::Arc<Font>, color: Rgba, underline: bool, strike: bool },
-    Image { src: String, fit: Fit, radius: f32 },
+    Image { src: String, fit: Fit, radius: f32, lay: Lay },
 }
 
 #[derive(Debug, Clone)]
@@ -278,7 +298,7 @@ enum Tok {
 }
 
 pub fn layout(dom: &Dom, styles: &Styles, vp: Viewport, metrics: &mut dyn Metrics) -> Page {
-    let mut e = Engine { dom, st: styles, vp, m: metrics, widths: HashMap::new(), intr: HashMap::new(), blocky: HashMap::new(), depth: 0, relays: 0 };
+    let mut e = Engine { dom, st: styles, vp, m: metrics, widths: HashMap::new(), intr: HashMap::new(), blocky: HashMap::new(), depth: 0, relays: 0, tall: None };
     let root = dom.nodes[Dom::ROOT].children.iter().copied().find(|&c| dom.tag(c) == Some("html")).unwrap_or(Dom::ROOT);
     let mut floats = Floats::default();
     let mut f = Frag::default();
@@ -325,6 +345,8 @@ struct Engine<'a> {
     intr: HashMap<NodeId, (f32, f32)>,
     blocky: HashMap<NodeId, bool>,
     depth: u32,
+    /// Height that percentages count from, for things standing in the line being laid out.
+    tall: Option<f32>,
     relays: u32,
 }
 
@@ -843,7 +865,7 @@ impl Engine<'_> {
     }
 
     fn place_float(&mut self, n: NodeId, w: f32, y: f32, env: &mut Env, out: &mut Frag) {
-        let f = self.boxed(n, w, Want { shrink: true, ..Want::default() }, None);
+        let f = self.boxed(n, w, Want { shrink: true, cbh: self.tall, ..Want::default() }, None);
         let left = self.get(n, "float") == "left";
         let (fw, fh) = (f.w + f.margin(1) + f.margin(3), f.h + f.margin(0) + f.margin(2));
         let mut fy = env.y + y.max(env.floats.clear(self.get(n, "clear")) - env.y);
@@ -881,7 +903,9 @@ impl Engine<'_> {
             }
             if !run.is_empty() {
                 let run = std::mem::take(&mut run);
+                let was = std::mem::replace(&mut self.tall, cbh);
                 let h = self.lines(block, &run, w, y + gap, env, out);
+                self.tall = was;
                 if h > 0.0 {
                     y += gap + h;
                     gap = 0.0;
@@ -945,7 +969,9 @@ impl Engine<'_> {
             out.take(f, bx + x, at);
         }
         if !run.is_empty() {
-            let h = self.lines(block, &run, w, y + gap, env, out);
+            let was = std::mem::replace(&mut self.tall, cbh);
+                let h = self.lines(block, &run, w, y + gap, env, out);
+                self.tall = was;
             if h > 0.0 {
                 y += gap + h;
                 gap = 0.0;
@@ -974,13 +1000,14 @@ impl Engine<'_> {
     fn natural(&mut self, n: NodeId) -> (f32, f32, bool) {
         let num = |v: Option<&str>| v.and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok());
         match self.dom.tag(n).unwrap_or("") {
-            "img" => {
+            "img" | "video" if self.dom.tag(n) == Some("img") || self.dom.attr(n, "poster").is_some() => {
                 let got = self.source(n).and_then(|s| self.m.image(&s));
                 let (aw, ah) = (num(self.dom.attr(n, "width")), num(self.dom.attr(n, "height")));
                 match (got, aw, ah) {
                     (Some((w, h)), _, _) => (w, h, true),
                     (None, Some(w), Some(h)) => (w, h, true),
                     (None, Some(w), None) => (w, 0.0, false),
+                    _ if self.dom.tag(n) == Some("video") => (300.0, 150.0, false),
                     _ => (0.0, 0.0, false),
                 }
             }
@@ -1517,7 +1544,7 @@ impl Engine<'_> {
                 } else {
                     Fit::Cover
                 };
-                add(Paint::Image { src, fit, radius });
+                add(Paint::Image { src, fit, radius, lay: PLAIN });
             }
         }
         if e.b.iter().any(|b| *b > 0.0) {
@@ -1530,6 +1557,27 @@ impl Engine<'_> {
         }
     }
 
+    fn lay(&self, n: NodeId) -> Lay {
+        let side = |w: &str| match w {
+            "left" | "top" => 0.0,
+            "right" | "bottom" => 1.0,
+            w => w.strip_suffix('%').and_then(|v| v.parse::<f32>().ok()).map_or(0.5, |v| v / 100.0),
+        };
+        let at = self.get(n, "object-position").to_string();
+        let mut two = at.split_whitespace();
+        let (mut x, mut y) = (two.next().unwrap_or(""), two.next().unwrap_or(""));
+        if matches!(x, "top" | "bottom") || matches!(y, "left" | "right") {
+            std::mem::swap(&mut x, &mut y);
+        }
+        let mix = match self.get(n, "mix-blend-mode") {
+            "screen" | "lighten" | "plus-lighter" | "color-dodge" => Mix::Screen,
+            "multiply" | "darken" | "color-burn" => Mix::Multiply,
+            _ => Mix::Plain,
+        };
+        let fade = ["mask-image", "-webkit-mask-image"].iter().find_map(|k| fading(self.get(n, k)));
+        Lay { at: (side(x), side(y)), mix, fade }
+    }
+
     fn draw_replaced(&mut self, n: NodeId, w: f32, h: f32, out: &mut Frag) {
         let r = Rect::new(0.0, 0.0, w, h);
         if self.get(n, "visibility") == "hidden" || w <= 0.0 || h <= 0.0 {
@@ -1537,21 +1585,24 @@ impl Engine<'_> {
         }
         let tag = self.dom.tag(n).unwrap_or("").to_string();
         let grey = Rgba(118, 118, 118, 255);
+        let lay = self.lay(n);
         let mut push = |r, paint| out.items.push(Item { r, fixed: false, clip: Some(Rect::new(-6.0, -4.0, w + 12.0, h + 8.0)), paint });
         let framed = |e: &Self| ["top", "bottom"].iter().any(|s| !e.get(n, &format!("border-{s}-style")).is_empty());
         match tag.as_str() {
             // Whatever a script has drawn; the picture is filed under the element's number.
-            "canvas" => push(r, Paint::Image { src: format!("canvas:{n}"), fit: Fit::Fill, radius: 0.0 }),
-            "img" => {
+            "canvas" => push(r, Paint::Image { src: format!("canvas:{n}"), fit: Fit::Fill, radius: 0.0, lay }),
+            "img" | "video" if tag == "img" || self.dom.attr(n, "poster").is_some() || self.dom.attr(n, "controls").is_none() => {
                 if let Some(src) = self.source(n) {
                     let fit = match self.get(n, "object-fit") {
                         "cover" => Fit::Cover,
                         "contain" | "scale-down" | "none" => Fit::Contain,
+                        _ if tag == "video" => Fit::Contain,
                         _ => Fit::Fill,
                     };
                     let radius = length::resolve(self.get(n, "border-radius"), 16.0, Some(w.min(h)), self.vp).unwrap_or(0.0).min(w.min(h) / 2.0);
-                    if self.m.image(&src).is_some() {
-                        push(r, Paint::Image { src, fit, radius });
+                    // A video's cover is fetched because it shows up here.
+                    if tag == "video" || self.m.image(&src).is_some() {
+                        push(r, Paint::Image { src, fit, radius, lay });
                     } else if let Some(alt) = self.dom.attr(n, "alt").filter(|a| !a.trim().is_empty() && h >= 12.0) {
                         let look = self.look(n, None, None);
                         push(Rect::new(0.0, 0.0, w, h), Paint::Text { text: alt.to_string(), font: look.font, color: look.color, underline: false, strike: false });
@@ -2401,6 +2452,9 @@ impl Engine<'_> {
 
 /// `src`, or the first address of `srcset` or a lazy-loading attribute when `src` is missing or a placeholder.
 pub fn image_source(dom: &Dom, n: NodeId) -> Option<String> {
+    if dom.tag(n) == Some("video") {
+        return dom.attr(n, "poster").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    }
     let src = dom.attr(n, "src").map(str::trim).filter(|s| !s.is_empty() && !s.starts_with("data:image/svg"));
     let lazy = ["data-src", "data-lazy-src", "data-original"].iter().find_map(|a| dom.attr(n, a)).filter(|s| !s.trim().is_empty());
     let set = || dom.attr(n, "srcset").and_then(|s| s.split(',').next()).and_then(|s| s.split_whitespace().next());
@@ -2442,6 +2496,27 @@ fn gradient(v: &str) -> Option<(Rgba, Rgba, bool)> {
     let back = dir == "to top" || dir.starts_with("to left") || deg.map_or(false, |d| (226.0..315.0).contains(&d) || !(46.0..315.0).contains(&d));
     let (a, b) = (*stops.first()?, *stops.last()?);
     Some(if back { (b, a, across) } else { (a, b, across) })
+}
+
+/// A mask that fades a picture out towards its top or bottom.
+fn fading(v: &str) -> Option<[f32; 4]> {
+    let parts = split_top(v.trim().strip_prefix("linear-gradient(")?.strip_suffix(')')?, ',');
+    let up = match parts.first()?.trim() {
+        "to top" | "0deg" => true,
+        d if d.starts_with("to ") && d != "to bottom" || d.ends_with("deg") && d != "180deg" => return None,
+        _ => false,
+    };
+    let stops: Vec<(f32, Option<f32>)> = parts
+        .iter()
+        .filter_map(|p| {
+            let w = split_top(p, ' ');
+            let c = color::parse(w.first()?)?;
+            Some((c.3 as f32 / 255.0, w.get(1).and_then(|s| s.strip_suffix('%')?.parse::<f32>().ok()).map(|s| s / 100.0)))
+        })
+        .collect();
+    let [a, b] = stops[..] else { return None };
+    let (from, to) = ((a.1.unwrap_or(0.0), a.0), (b.1.unwrap_or(1.0), b.0));
+    Some(if up { [1.0 - to.0, to.1, 1.0 - from.0, from.1] } else { [from.0, from.1, to.0, to.1] })
 }
 
 /// Two margins that touch become one.
