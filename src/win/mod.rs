@@ -2850,7 +2850,7 @@ pub fn try_film(address: &str, out: Option<&str>) -> i32 {
         CoInitializeEx(null(), 2);
         player::open(null_mut(), address, address, "Test", true);
         let start = std::time::Instant::now();
-        let steps = [(6.0, ""), (7.0, "Seek"), (13.0, "Play"), (15.0, "Play"), (18.0, "Speed"), (22.0, "")];
+        let steps = [(6.0, ""), (7.0, "Seek"), (13.0, "Play"), (15.0, "Play"), (18.0, "Speed"), (19.0, "Full"), (22.0, "")];
         let (mut n, mut m) = (0, std::mem::zeroed::<MSG>());
         SetTimer(player::OPEN.load(SeqCst) as H, 9, 100, null());
         while n < steps.len() && GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
