@@ -2670,7 +2670,7 @@ unsafe fn rehearse(h: H) -> bool {
         "find" => wait(5000, "find2"),
         "find2" => {
             with(|b| b.look_for(true));
-            let word = with(|b| b.here().split_once('#').map(|x| url::decode(x.1))).flatten().unwrap_or_default();
+            let word = std::env::args().find_map(|a| a.strip_prefix("find:")?.split_once('#').map(|x| url::decode(x.1))).unwrap_or_default();
             let seek = with(|b| b.seek).unwrap_or(null_mut());
             SetWindowTextW(seek, wide(&word).as_ptr());
             SendMessageW(seek, 0x0100, 0x0D, 0);
