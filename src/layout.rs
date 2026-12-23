@@ -86,6 +86,8 @@ pub struct Page {
     pub links: Vec<Link>,
     /// Things that can be typed in, ticked or pressed, in painting order.
     pub controls: Vec<(NodeId, Rect)>,
+    /// Every element's border box, in tree order. Lines of an inline element are joined into one box.
+    pub boxes: Vec<(NodeId, Rect)>,
     /// `id` and `name` targets with their vertical position.
     pub anchors: Vec<(String, f32)>,
     pub width: f32,
@@ -250,6 +252,8 @@ struct Look {
     underline: bool,
     strike: bool,
     link: Option<Rc<str>>,
+    /// The element these words sit in.
+    el: NodeId,
     line: f32,
     raise: f32,
     keep_lines: bool,
@@ -300,9 +304,12 @@ pub fn layout(dom: &Dom, styles: &Styles, vp: Viewport, metrics: &mut dyn Metric
     let bg = |n: Option<NodeId>| n.and_then(|n| styles.get(n, "background-color")).and_then(color::parse).filter(|c| c.3 > 0);
     let height = items.iter().filter(|i| i.clip.is_none()).map(|i| i.r.y + i.r.h).fold(page_h.min(f.h.max(1.0)), f32::max).min(2_000_000.0);
     let width = items.iter().filter(|i| i.clip.is_none()).map(|i| i.r.x + i.r.w).fold(vp.width, f32::max).min(vp.width * 4.0);
-    let (controls, links): (Vec<Link>, Vec<Link>) = f.links.into_iter().partition(|l| l.href.starts_with('\u{1}'));
+    let (marks, links): (Vec<Link>, Vec<Link>) = f.links.into_iter().partition(|l| l.href.starts_with('\u{2}'));
+    let mut boxes: Vec<(NodeId, Rect)> = marks.into_iter().filter_map(|l| Some((l.href[1..].parse().ok()?, l.r))).collect();
+    boxes.sort_by_key(|b| b.0);
+    let (controls, links): (Vec<Link>, Vec<Link>) = links.into_iter().partition(|l| l.href.starts_with('\u{1}'));
     let controls = controls.into_iter().filter_map(|l| Some((l.href[1..].parse().ok()?, l.r))).collect();
-    Page { items, links, controls, anchors: f.anchors, width, height, background: bg(Some(root).filter(|&r| dom.is_element(r))).or(bg(body)).unwrap_or(Rgba(255, 255, 255, 255)) }
+    Page { items, links, controls, boxes, anchors: f.anchors, width, height, background: bg(Some(root).filter(|&r| dom.is_element(r))).or(bg(body)).unwrap_or(Rgba(255, 255, 255, 255)) }
 }
 
 struct Engine<'a> {
@@ -430,6 +437,7 @@ impl Engine<'_> {
             underline: deco.contains("underline") || (up.map_or(false, |u| u.underline) && !deco.contains("none")),
             strike: deco.contains("line-through") || up.map_or(false, |u| u.strike),
             link,
+            el: n,
             line: line.max(0.0),
             raise: match self.get(n, "vertical-align") {
                 "super" => px * 0.45,
@@ -768,6 +776,7 @@ impl Engine<'_> {
             let Some((x, w, text, l)) = r else { return };
             let (a, d) = e.m.vertical(&l.font);
             let r = Rect::new(x + dx, baseline - a - l.raise, w, a + d);
+            links.push(Link { r, href: format!("\u{2}{}", l.el) });
             if let Some(h) = &l.link {
                 links.push(Link { r, href: h.to_string() });
             }
@@ -980,7 +989,8 @@ impl Engine<'_> {
                     _ => (24.0, 24.0, true),
                 }
             }
-            "video" | "canvas" | "iframe" | "object" | "embed" => (300.0, 150.0, false),
+            "canvas" => (num(self.dom.attr(n, "width")).unwrap_or(300.0), num(self.dom.attr(n, "height")).unwrap_or(150.0), true),
+            "video" | "iframe" | "object" | "embed" => (300.0, 150.0, false),
             "textarea" => (num(self.dom.attr(n, "cols")).unwrap_or(20.0) * 8.0, num(self.dom.attr(n, "rows")).unwrap_or(2.0) * 18.0, false),
             "select" => (120.0, 18.0, false),
             "progress" | "meter" => (160.0, 14.0, false),
@@ -1324,6 +1334,7 @@ impl Engine<'_> {
         if let Some(id) = self.dom.attr(n, "id").or_else(|| self.dom.attr(n, "name")) {
             f.anchors.push((id.to_string(), 0.0));
         }
+        f.links.insert(0, Link { r: Rect::new(0.0, 0.0, bw, h), href: format!("\u{2}{n}") });
         if let Some(href) = self.href(n) {
             f.links.insert(0, Link { r: Rect::new(0.0, 0.0, bw, h), href: href.to_string() });
         } else if replaced {
@@ -1511,6 +1522,8 @@ impl Engine<'_> {
         let mut push = |r, paint| out.items.push(Item { r, clip: Some(Rect::new(-6.0, -4.0, w + 12.0, h + 8.0)), paint });
         let framed = |e: &Self| ["top", "bottom"].iter().any(|s| !e.get(n, &format!("border-{s}-style")).is_empty());
         match tag.as_str() {
+            // Whatever a script has drawn; the picture is filed under the element's number.
+            "canvas" => push(r, Paint::Image { src: format!("canvas:{n}"), fit: Fit::Fill, radius: 0.0 }),
             "img" => {
                 if let Some(src) = self.source(n) {
                     let fit = match self.get(n, "object-fit") {

@@ -4,6 +4,7 @@
 //! -> [`layout`] boxes -> [`raster`] pixels. The window, network and text drawing are in `win` (Windows only).
 
 pub mod blank;
+pub mod canvas;
 pub mod color;
 pub mod css;
 pub mod dom;
@@ -22,5 +23,6 @@ pub mod style;
 pub mod talk;
 pub mod url;
 pub mod zim;
+pub mod web;
 #[cfg(windows)]
 pub mod win;

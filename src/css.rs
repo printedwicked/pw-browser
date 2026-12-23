@@ -353,6 +353,16 @@ pub fn length_px(value: &str, font_px: f32) -> Option<f32> {
     }
 }
 
+/// A selector list, or nothing if any part of it can't be read.
+pub fn selectors(text: &str) -> Option<Vec<Selector>> {
+    split_top(text, ',').iter().map(|s| parse_selector(s)).collect()
+}
+
+/// Does a media query hold at this size?
+pub fn media(query: &str, vp: Viewport) -> bool {
+    media_matches(query, vp)
+}
+
 fn parse_selector(text: &str) -> Option<Selector> {
     // Tokenise into compounds and the combinators between them, left to right.
     let mut parts: Vec<(Combinator, Compound)> = vec![];

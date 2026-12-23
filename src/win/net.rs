@@ -29,7 +29,7 @@ pub fn plain(address: &str) -> String {
 fn session() -> H {
     static S: OnceLock<usize> = OnceLock::new();
     *S.get_or_init(|| unsafe {
-        let agent = wide(concat!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) pwb/", env!("CARGO_PKG_VERSION"), " (+https://github.com/printedwicked/pw-browser)"));
+        let agent = wide(crate::web::AGENT);
         let s = WinHttpOpen(agent.as_ptr(), 4, null(), null(), 0);
         WinHttpSetTimeouts(s, 8000, 8000, 15000, 20000);
         // Unpack gzip and deflate; allow HTTP/2.

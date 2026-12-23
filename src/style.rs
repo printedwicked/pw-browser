@@ -86,15 +86,34 @@ pub fn inline_sheets(dom: &Dom) -> String {
 
 thread_local!(static VIEWPORT: std::cell::Cell<Viewport> = const { std::cell::Cell::new(Viewport { width: 1280.0, height: 800.0 }) });
 
+/// The parsed sheets, kept for the next time: scripts change the page far more often than its styles.
+fn sheets(css: &str, viewport: Viewport) -> Rc<(Stylesheet, Stylesheet)> {
+    use std::hash::{Hash, Hasher};
+    type Kept = Vec<(u64, Rc<(Stylesheet, Stylesheet)>)>;
+    thread_local!(static KEPT: std::cell::RefCell<Kept> = const { std::cell::RefCell::new(vec![]) });
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (css, viewport.width.to_bits(), viewport.height.to_bits()).hash(&mut h);
+    let key = h.finish();
+    KEPT.with(|k| {
+        let mut k = k.borrow_mut();
+        if let Some(x) = k.iter().find(|x| x.0 == key) {
+            return x.1.clone();
+        }
+        let s = Rc::new((css::parse(UA_CSS, viewport), css::parse(css, viewport)));
+        k.truncate(3);
+        k.insert(0, (key, s.clone()));
+        s
+    })
+}
+
 pub fn compute(dom: &Dom, author_css: &str, viewport: Viewport) -> Styles {
     VIEWPORT.with(|c| c.set(viewport));
-    let ua = css::parse(UA_CSS, viewport);
-    let author = css::parse(author_css, viewport);
-    let index = [Index::new(&ua), Index::new(&author)];
+    let sheets = sheets(author_css, viewport);
+    let index = [Index::new(&sheets.0), Index::new(&sheets.1)];
     let mut by_node: Vec<Style> = vec![Style::new(); dom.nodes.len()];
     let mut vars: Vec<Rc<Style>> = vec![Rc::new(Style::new()); dom.nodes.len()];
-    // Parents always have a smaller index than their children, so one forward pass is enough.
-    for id in 0..dom.nodes.len() {
+    // From the top down, so a parent's style is ready before its children need it.
+    for id in dom.descendants(Dom::ROOT) {
         if !dom.is_element(id) {
             continue;
         }
