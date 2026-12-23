@@ -698,6 +698,30 @@ pub fn fold(pages: &[Found], films: bool, day: &str, icon: Vec<u8>, out: &Path, 
     Ok(made)
 }
 
+/// Where an MP4's index is: its place and length, as far as the first bytes and the file's length tell.
+pub fn index_at(head: &[u8], total: u64) -> Option<(u64, u64)> {
+    let mut at = 0u64;
+    for _ in 0..16 {
+        let b = head.get(at as usize..at as usize + 8)?;
+        let mut n = u32::from_be_bytes(b[..4].try_into().ok()?) as u64;
+        if n == 1 {
+            n = u64::from_be_bytes(head.get(at as usize + 8..at as usize + 16)?.try_into().ok()?);
+        }
+        if &b[4..] == b"moov" {
+            return Some((at, n));
+        }
+        if n < 8 {
+            return None;
+        }
+        at = at.checked_add(n).filter(|a| *a < total)?;
+        if at + 16 > head.len() as u64 {
+            // Past the film itself: the rest is the index.
+            return Some((at, total - at));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -793,5 +817,17 @@ mod tests {
         assert!(t.contains(r#"src="../../a.com/i/a%2520b.png""#) && t.contains(r#"href="https://b.com/""#));
         assert!(!t.contains("<script") && !t.contains("onclick"));
         assert!(t.contains("@import \"../a.com/more.css\""));
+    }
+
+    #[test]
+    fn finds_the_index() {
+        let b = |n: u32, t: &[u8]| [&n.to_be_bytes()[..], t].concat();
+        let mut late = [b(16, b"ftyp"), vec![0; 8], b(1000, b"mdat")].concat();
+        late.resize(64, 0);
+        assert_eq!(index_at(&late, 1500), Some((1016, 484)));
+        let mut soon = [b(16, b"ftyp"), vec![0; 8], b(40, b"moov")].concat();
+        soon.resize(64, 0);
+        assert_eq!(index_at(&soon, 1500), Some((16, 40)));
+        assert_eq!(index_at(b"not a film at all, but words", 1500), None);
     }
 }

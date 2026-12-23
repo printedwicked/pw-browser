@@ -74,3 +74,83 @@ pub fn put(key: &str, film: &str, page: &str, title: &str) -> Result<String, No>
 pub fn drop(id: &str) -> bool {
     matches!(call("DELETE", &format!("/api/locker/{id}"), ""), Ok(_) | Err(No::Old))
 }
+
+// ---- the opening of each film, kept here encrypted, so it plays at once
+
+/// The first bytes, and the index when it stands at the end: what a player reads before it can show anything.
+pub struct Opening {
+    pub total: u64,
+    pub head: Vec<u8>,
+    pub from: u64,
+    pub tail: Vec<u8>,
+}
+const HEAD: u64 = 3 << 20;
+
+fn opening_file(id: &str) -> std::path::PathBuf {
+    super::private::dir().join(format!("{id}.open"))
+}
+
+pub fn has_opening(id: &str) -> bool {
+    opening_file(id).is_file()
+}
+
+pub fn drop_opening(id: &str) {
+    let _ = std::fs::remove_file(opening_file(id));
+}
+
+fn part(id: &str, a: u64, z: u64) -> Option<(u64, Vec<u8>)> {
+    let film = address(id);
+    let mut total = 0;
+    let mut body = vec![];
+    net::stream("GET", &film, &format!("Accept-Encoding: identity\r\nRange: bytes={a}-{z}\r\n{}", sign(&film)), b"", None, OFF, &mut String::new(), &mut |status, _, head, b| {
+        if status != 206 {
+            return Err("refused".into());
+        }
+        if total == 0 {
+            let l = head.lines().filter_map(|l| l.split_once(':')).find(|l| l.0.eq_ignore_ascii_case("content-range"));
+            total = l.and_then(|l| l.1.rsplit('/').next()?.trim().parse().ok()).ok_or("no length")?;
+        }
+        body.extend_from_slice(b);
+        Ok(())
+    })
+    .ok()?;
+    Some((total, body))
+}
+
+/// Fetch and keep a film's opening.
+pub fn keep_opening(id: &str) -> bool {
+    let kept = (|| {
+        let (total, mut head) = part(id, 0, HEAD - 1)?;
+        let (mut from, mut tail) = (total, vec![]);
+        match crate::site::index_at(&head, total) {
+            Some((at, _)) if at >= head.len() as u64 && total - at < 24 << 20 => (from, tail) = (at, part(id, at, total - 1)?.1),
+            // A long index in front: all of it, and a little of the film.
+            Some((at, n)) if at + n > head.len() as u64 && at < head.len() as u64 && n < 24 << 20 => {
+                let more = part(id, head.len() as u64, (at + n + HEAD / 2).min(total) - 1)?.1;
+                head.extend(more);
+            }
+            _ => {}
+        }
+        let mut b = vec![];
+        for n in [total, head.len() as u64, from] {
+            b.extend(n.to_le_bytes());
+        }
+        b.extend(head);
+        b.extend(tail);
+        std::fs::write(opening_file(id), archive::sealed(&b, false)?).ok()
+    })();
+    kept.is_some()
+}
+
+/// The kept opening of the film at this address.
+pub fn opening(film: &str) -> Option<Opening> {
+    let id = film.strip_prefix(&address(""))?;
+    if !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let b = archive::sealed(&std::fs::read(opening_file(id)).ok()?, true)?;
+    let n = |i: usize| b.get(i * 8..i * 8 + 8).and_then(|x| x.try_into().ok()).map(u64::from_le_bytes);
+    let (total, len, from) = (n(0)?, n(1)? as usize, n(2)?);
+    let o = Opening { total, head: b.get(24..24 + len)?.to_vec(), from, tail: b[24 + len..].to_vec() };
+    (o.from + o.tail.len() as u64 == total && o.head.len() as u64 <= o.from).then_some(o)
+}

@@ -88,8 +88,33 @@ fn serve(mut s: TcpStream) -> std::io::Result<()> {
         write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())?;
         return if method == "GET" { s.write_all(body.as_bytes()) } else { Ok(()) };
     }
+    let mut wanted = header(&head, "range").filter(|r| r.len() < 100).map(str::to_string);
+    let mut answered = false;
+    // The start and the index of a film in the locker are here already. Only what lies between has to come.
+    if let Some(o) = super::locker::opening(&film) {
+        let asked = wanted.as_deref().and_then(|r| r.strip_prefix("bytes=")?.split_once('-'));
+        let a: u64 = asked.map_or(Some(0), |x| x.0.parse().ok()).unwrap_or(o.total);
+        let z = asked.and_then(|x| x.1.parse().ok()).unwrap_or(o.total - 1).min(o.total - 1);
+        let (len, late) = (o.head.len() as u64, a >= o.from);
+        if a <= z && (a < len || late || method == "HEAD") {
+            let range = if wanted.is_some() { format!("Content-Range: bytes {a}-{z}/{}\r\n", o.total) } else { String::new() };
+            write!(s, "HTTP/1.1 {}\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nConnection: close\r\nContent-Length: {}\r\n{range}\r\n", if wanted.is_some() { "206 Partial Content" } else { "200 OK" }, z - a + 1)?;
+            if method == "HEAD" {
+                return Ok(());
+            }
+            if late {
+                return s.write_all(&o.tail[(a - o.from) as usize..=(z - o.from) as usize]);
+            }
+            s.write_all(&o.head[a as usize..(z + 1).min(len) as usize])?;
+            if z < len {
+                return Ok(());
+            }
+            answered = true;
+            wanted = Some(format!("bytes={len}-{z}"));
+        }
+    }
     let mut ask = String::from("Accept: */*\r\nAccept-Encoding: identity\r\n");
-    match header(&head, "range").filter(|r| r.len() < 100) {
+    match wanted {
         Some(r) => ask.push_str(&format!("Range: {r}\r\n")),
         None if method == "HEAD" => ask.push_str("Range: bytes=0-0\r\n"),
         None => {}
@@ -100,8 +125,10 @@ fn serve(mut s: TcpStream) -> std::io::Result<()> {
         if status >= 300 || kind.contains("html") {
             return Err("refused".into());
         }
-        if !begun {
-            begun = true;
+        if answered && status != 206 {
+            return Err("refused".into());
+        }
+        if !begun && !answered {
             let kind = match bare.rsplit('.').next().unwrap_or("") {
                 _ if kind.starts_with("video/") || kind.starts_with("audio/") => kind,
                 "webm" => "video/webm",
@@ -117,6 +144,7 @@ fn serve(mut s: TcpStream) -> std::io::Result<()> {
                     say.push_str(&format!("Content-Length: {t}\r\n"));
                 }
                 let _ = write!(s, "HTTP/1.1 200 OK\r\n{say}\r\n");
+                begun = true;
                 return Err("that's all".into());
             }
             for k in ["Content-Length", "Content-Range"] {
@@ -126,9 +154,10 @@ fn serve(mut s: TcpStream) -> std::io::Result<()> {
             }
             write!(s, "HTTP/1.1 {}\r\n{say}\r\n", if status == 206 { "206 Partial Content" } else { "200 OK" }).map_err(|e| e.to_string())?;
         }
+        begun = true;
         s.write_all(bytes).map_err(|e| e.to_string())
     });
-    if !begun && r.is_err() {
+    if !begun && !answered && r.is_err() {
         return say(&mut s, "502 Bad Gateway");
     }
     Ok(())

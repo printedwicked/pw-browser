@@ -42,7 +42,7 @@ struct Item {
     file: String,
 }
 
-fn dir() -> PathBuf {
+pub fn dir() -> PathBuf {
     wire::path().unwrap_or_else(std::env::temp_dir).join("p")
 }
 
@@ -170,7 +170,7 @@ pub fn work() {
             });
             let away = !here();
             // With nothing to do it still asks once, so the page can say how the archive stands.
-            if next.is_none() && !(away && (going || LET_IN.load(SeqCst) == 0)) {
+            if next.is_none() && !(away && (going || LET_IN.load(SeqCst) == 0 || unopened().is_some())) {
                 break;
             }
             let ok = !away || match locker::list() {
@@ -178,6 +178,7 @@ pub fn work() {
                     set_trouble(String::new());
                     LET_IN.store(shelf::now(), SeqCst);
                     arrived(l);
+                    open_one();
                     true
                 }
                 Err(n) => {
@@ -190,6 +191,7 @@ pub fn work() {
                 Some(i) if away => send(&i),
                 Some(i) => take(&i),
                 // The server is at it, or can't be reached: look again in a while.
+                None if ok && unopened().is_some() => {}
                 None => (0..20).take_while(|_| on()).for_each(|_| std::thread::sleep(std::time::Duration::from_millis(500))),
             }
         }
@@ -198,6 +200,25 @@ pub fn work() {
             n.clear();
         }
     });
+}
+
+/// Films in the locker whose opening couldn't be fetched this time round.
+static HARD: Mutex<Vec<String>> = Mutex::new(vec![]);
+
+fn unopened() -> Option<String> {
+    let hard = HARD.lock().ok()?;
+    with(|v| v.iter().find(|i| i.kind == "c" && i.secs > 0 && !locker::has_opening(&i.file) && !hard.contains(&i.file)).map(|i| i.file.clone()))
+}
+
+/// Get the opening of one film that came before openings were kept.
+fn open_one() {
+    if let Some(id) = unopened() {
+        if !locker::keep_opening(&id) {
+            if let Ok(mut h) = HARD.lock() {
+                h.push(id);
+            }
+        }
+    }
 }
 
 /// Change an item still in line.
@@ -252,6 +273,7 @@ fn arrived(l: Vec<locker::Kept>) {
         let change = |f: &dyn Fn(&mut Item)| with(|v| if let Some(x) = v.iter_mut().find(|x| x.kind == i.kind && x.url == i.url) { f(x) });
         match k.status.as_str() {
             "done" if k.bytes > 0 => {
+                locker::keep_opening(id);
                 let old = PathBuf::from(&i.file);
                 let _ = std::fs::remove_file(picture(&i.url));
                 let (secs, strip) = relay::address(&locker::address(id), "about:private").and_then(|a| frames::strip(std::path::Path::new(&a), 6)).map_or((i.secs.max(1), None), |(s, b)| (s.max(1), Some(b)));
@@ -370,6 +392,7 @@ pub fn page(arg: &dyn Fn(&str) -> Option<String>) -> Option<String> {
             });
             for i in gone.iter().filter(|i| i.kind == "c" || i.kind == "m") {
                 let _ = std::fs::remove_file(picture(&i.url));
+                locker::drop_opening(if i.kind == "c" { &i.file } else { &i.from });
                 if !locker::drop(if i.kind == "c" { &i.file } else { &i.from }) {
                     // Still there: it stays on the list, so it can be deleted when the archive can be reached.
                     with(|v| v.push(i.clone()));
@@ -547,6 +570,21 @@ pub fn check(address: &str) -> i32 {
         if let Some(i) = with(|v| v.iter().find(|i| i.kind == "c").cloned()) {
             let film = locker::address(&i.file);
             println!("   title: {:?}; frame through the player's door: {:?}", title(&film), frames::still(&film, "about:private", 0.5, 360).map(|b| (b.w, b.h)));
+            // The kept opening and what comes after it must join without a seam.
+            let whole = super::net::exchange("GET", &film, &locker::sign(&film), b"", None, archive::OFF, &mut String::new()).map(|r| r.body).unwrap_or_default();
+            let o = locker::opening(&film);
+            println!("   opening kept: {:?}", o.as_ref().map(|o| (o.total, o.head.len(), o.from, o.tail.len())));
+            let (n, h, f) = o.map_or((1, 1, 1), |o| (o.total, o.head.len() as u64, o.from));
+            let door = relay::address(&film, "about:private").unwrap_or_default();
+            for (a, z) in [(0, n - 1), (0, 99), (h - 5, h + 5), (h, h + 9), (h + 1000, h + 2000), (f, n - 1), (f - 3, f + 3), (n - 7, n - 1)] {
+                let z = z.min(n - 1);
+                if a > z { continue }
+                let r = super::net::exchange("GET", &door, &format!("Range: bytes={a}-{z}\r\n"), b"", None, archive::OFF, &mut String::new());
+                println!("   {a}-{z}: {}", r.is_ok_and(|r| r.status == 206 && r.body == whole[a as usize..=z as usize]));
+            }
+            let clock = std::time::Instant::now();
+            let _ = frames::still(&film, "about:private", 0.0, 360);
+            println!("   first picture after {} ms", clock.elapsed().as_millis());
             let bare = super::net::exchange("GET", &film, "", b"", None, archive::OFF, &mut String::new()).map(|r| r.status);
             println!("   without the sign-in: {bare:?}");
         }
