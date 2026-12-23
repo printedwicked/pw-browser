@@ -21,7 +21,7 @@ fn main() {
     let p = layout(&dom, &st, vp, &mut M);
     for b in &p.boxes {
         if let Some(id) = dom.attr(b.0, "id") {
-            println!("{id} {:.0} {:.0}", b.1.w, b.1.h);
+            println!("{id} {:.0} {:.0} {:.0} {:.0}", b.1.w, b.1.h, b.1.x, b.1.y);
         }
     }
 }

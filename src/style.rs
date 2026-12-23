@@ -111,14 +111,16 @@ pub fn compute(dom: &Dom, author_css: &str, viewport: Viewport) -> Styles {
     let sheets = sheets(author_css, viewport);
     let index = [Index::new(&sheets.0), Index::new(&sheets.1)];
     let mut by_node: Vec<Style> = vec![Style::new(); dom.nodes.len()];
-    let mut vars: Vec<Rc<Style>> = vec![Rc::new(Style::new()); dom.nodes.len()];
+    // What registered properties are until something sets them.
+    let first = Rc::new(sheets.1.initial.iter().cloned().collect::<Style>());
+    let mut vars: Vec<Rc<Style>> = vec![first.clone(); dom.nodes.len()];
     // From the top down, so a parent's style is ready before its children need it.
     for id in dom.descendants(Dom::ROOT) {
         if !dom.is_element(id) {
             continue;
         }
         let parent = dom.nodes[id].parent.filter(|&p| dom.is_element(p));
-        let inherited = parent.map_or_else(|| Rc::new(Style::new()), |p| vars[p].clone());
+        let inherited = parent.map_or_else(|| first.clone(), |p| vars[p].clone());
         let (style, own) = compute_one(dom, id, parent.map(|p| &by_node[p]), inherited, &index);
         by_node[id] = style;
         vars[id] = own;
@@ -187,6 +189,7 @@ fn attribute_hints(dom: &Dom, id: NodeId) -> Vec<(&'static str, String)> {
     let mut out = vec![];
     let tag = dom.tag(id).unwrap_or("");
     let size = |v: &str| if v.trim().ends_with('%') { v.trim().to_string() } else { format!("{}px", v.trim().trim_end_matches("px")) };
+    let size = |v: &str| if v.trim().ends_with("em") { v.trim().to_string() } else { size(v) };
     let get = |n: &str| dom.attr(id, n).filter(|v| !v.trim().is_empty());
     if let Some(v) = get("bgcolor") {
         out.push(("background-color", v.to_string()));
@@ -243,24 +246,26 @@ fn attribute_hints(dom: &Dom, id: NodeId) -> Vec<(&'static str, String)> {
 }
 
 fn compute_one(dom: &Dom, id: NodeId, parent: Option<&Style>, mut vars: Rc<Style>, index: &[Index; 2]) -> (Style, Rc<Style>) {
-    // (important, origin, specificity, source order, name, value)
-    let mut found: Vec<(bool, u8, (u32, u32, u32), usize, &str, &str)> = vec![];
+    // (important, origin, layer, specificity, source order, name, value)
+    let mut found: Vec<(bool, u8, i64, (u32, u32, u32), usize, &str, &str)> = vec![];
     for (origin, ix) in index.iter().enumerate() {
         for (r, spec) in ix.matching(dom, id) {
+            let layer = ix.sheet.rules[r].layer as i64;
             for (k, d) in ix.sheet.rules[r].declarations.iter().enumerate() {
-                found.push((d.important, origin as u8 * 2, spec, (r + 1) * 4096 + k.min(4095), &d.name, &d.value));
+                // Among important ones the first layer wins.
+                found.push((d.important, origin as u8 * 2, if d.important { -layer } else { layer }, spec, (r + 1) * 4096 + k.min(4095), &d.name, &d.value));
             }
         }
     }
     let hints = attribute_hints(dom, id);
     for (k, (name, value)) in hints.iter().enumerate() {
-        found.push((false, 1, (0, 0, 0), k, name, value));
+        found.push((false, 1, 0, (0, 0, 0), k, name, value));
     }
     let inline = dom.attr(id, "style").map(css::parse_declarations).unwrap_or_default();
     for (k, d) in inline.iter().enumerate() {
-        found.push((d.important, 3, (0, 0, 0), k, &d.name, &d.value));
+        found.push((d.important, 3, 0, (0, 0, 0), k, &d.name, &d.value));
     }
-    found.sort_by_key(|f| (f.0, f.1, f.2, f.3));
+    found.sort_by_key(|f| (f.0, f.1, f.2, f.3, f.4));
 
     let mut style = Style::new();
     if let Some(p) = parent {
@@ -272,15 +277,30 @@ fn compute_one(dom: &Dom, id: NodeId, parent: Option<&Style>, mut vars: Rc<Style
     }
     let parent_font = parent.and_then(|p| p.get("font-size")).and_then(|v| v.strip_suffix("px")).and_then(|v| v.parse::<f32>().ok()).unwrap_or(16.0);
     let mut declared: Vec<(&str, &str)> = vec![];
-    for (_, _, _, _, name, value) in found {
+    // Registered properties may keep to the element that sets them; the rest reach its children.
+    let mut alone: Vec<(&str, &str)> = vec![];
+    for (_, _, _, _, _, name, value) in found {
         if name.starts_with("--") {
-            Rc::make_mut(&mut vars).insert(name.to_string(), value.to_string());
+            if index[1].sheet.alone.contains(name) {
+                alone.push((name, value));
+                continue;
+            }
+            let vars = Rc::make_mut(&mut vars);
+            match value {
+                "initial" => { vars.remove(name); }
+                "inherit" | "unset" => {}
+                _ => { vars.insert(name.to_string(), value.to_string()); }
+            }
         } else {
             declared.push((name, value));
         }
     }
+    let mut own = vars.clone();
+    for (name, value) in alone {
+        Rc::make_mut(&mut own).insert(name.to_string(), value.to_string());
+    }
     for (name, value) in declared {
-        let value = substitute_vars(value, &vars, 0);
+        let value = substitute_vars(value, &own, 0);
         match value.as_str() {
             "inherit" if name == "font" => {
                 for k in ["font-style", "font-weight", "font-size", "line-height", "font-family"] {
@@ -432,6 +452,38 @@ fn expand_shorthand(name: &str, value: &str, style: &mut Style) {
             let (s1, s2) = if axis == "inline" { ("left", "right") } else { ("top", "bottom") };
             style.insert(format!("{base}-{s1}"), a.clone());
             style.insert(format!("{base}-{s2}"), b.clone());
+        }
+        // Lines run left to right and down here, so start is left or top.
+        "margin-block-start" | "margin-block-end" | "padding-block-start" | "padding-block-end" => {
+            let side = if name.ends_with("start") { "top" } else { "bottom" };
+            style.insert(format!("{}-{side}", &name[..name.find('-').unwrap()]), value.into());
+        }
+        "inset-inline" | "inset-block" => {
+            let v = css::split_top(value, ' ');
+            let (Some(a), Some(b)) = (v.first(), v.last()) else { return };
+            let (s1, s2) = if name == "inset-inline" { ("left", "right") } else { ("top", "bottom") };
+            style.insert(s1.into(), a.clone());
+            style.insert(s2.into(), b.clone());
+        }
+        "inset-inline-start" | "inset-inline-end" | "inset-block-start" | "inset-block-end" => {
+            let side = match &name[6..] { "inline-start" => "left", "inline-end" => "right", "block-start" => "top", _ => "bottom" };
+            style.insert(side.into(), value.into());
+        }
+        _ if name.starts_with("border-inline") || name.starts_with("border-block") => {
+            let (sides, rest) = match name.strip_prefix("border-inline") {
+                Some(rest) => (["left", "right"], rest),
+                None => (["top", "bottom"], &name["border-block".len()..]),
+            };
+            let (sides, what) = if let Some(what) = rest.strip_prefix("-start") {
+                (&sides[..1], what)
+            } else if let Some(what) = rest.strip_prefix("-end") {
+                (&sides[1..], what)
+            } else {
+                (&sides[..], rest)
+            };
+            for side in sides {
+                expand_shorthand(&format!("border-{side}{what}"), value, style);
+            }
         }
         "margin-inline-start" | "padding-inline-start" => {
             style.insert(format!("{}-left", &name[..name.find('-').unwrap()]), value.into());
@@ -628,7 +680,7 @@ fn matches_compound(dom: &Dom, node: NodeId, c: &Compound) -> bool {
         Pseudo::Never => false,
         Pseudo::Root => dom.nodes[node].parent == Some(Dom::ROOT),
         Pseudo::Not(list) => !list.iter().any(|s| matches(dom, node, s)),
-        Pseudo::Is(list) => list.iter().any(|s| matches(dom, node, s)),
+        Pseudo::Is(list) | Pseudo::Where(list) => list.iter().any(|s| matches(dom, node, s)),
         Pseudo::Link => dom.tag(node) == Some("a") && dom.attr(node, "href").is_some(),
         Pseudo::Empty => dom.nodes[node].children.is_empty(),
         Pseudo::Attr(op, k, want) => dom.attr(node, k).map_or(false, |have| {
@@ -713,6 +765,22 @@ mod tests {
         assert_eq!(st.get(span, "border"), None);
         assert_eq!(st.font_px(span), 30.0);
         assert_eq!(st.font_px(em), 15.0);
+    }
+
+    #[test]
+    fn layers_registered_properties_and_plain_sides() {
+        let (dom, st) = styled(
+            "<style>@layer low, high; @layer high { b { width: 2px; height: 2px !important } } @layer low { #x { width: 1px; height: 1px !important; top: 1px } } b { top: 5px }
+             @property --line { syntax: '*'; inherits: false; initial-value: solid }
+             b { --line: dashed; border-top-style: var(--line); margin-block-start: 7px; inset-inline: 1px 2px; border-inline-start-width: 3px }
+             i { border-top-style: var(--line) } :where(b > i, #x > i) { width: 4px } i { width: 6px }
+             @media (width >= 48rem) { i { height: 8px } } @media (width < 48rem) { i { height: 9px } }
+             @supports not (color: red) { i { top: 1px } } .\\32xl\\:a { left: 3px }</style><b id=x><i class='2xl:a'>x</i></b>",
+        );
+        let (b, i) = (dom.find_tag("b")[0], dom.find_tag("i")[0]);
+        let all = |n, k: &[&str]| k.iter().map(|k| st.get(n, k).unwrap_or("-").to_string()).collect::<Vec<_>>().join(" ");
+        assert_eq!(all(b, &["width", "height", "top", "border-top-style", "margin-top", "left", "right", "border-left-width"]), "2px 1px 5px dashed 7px 1px 2px 3px");
+        assert_eq!(all(i, &["border-top-style", "width", "height", "top", "left"]), "solid 6px 8px - 3px");
     }
 
     #[test]

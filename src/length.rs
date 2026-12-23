@@ -11,7 +11,7 @@ pub fn resolve(value: &str, font: f32, base: Option<f32>, vp: Viewport) -> Optio
     let mut p = Parser { b: v.as_bytes(), i: 0, font, base, vp, depth: 0 };
     let n = p.sum()?;
     p.space();
-    (p.i == p.b.len() && n.is_finite()).then_some(n)
+    (p.i == p.b.len() && !n.is_nan()).then(|| n.clamp(-1e7, 1e7))
 }
 
 struct Parser<'a> {
@@ -83,6 +83,16 @@ impl Parser<'_> {
         while self.b.get(self.i).map_or(false, |c| c.is_ascii_digit() || *c == b'.' || (self.i == start && (*c == b'-' || *c == b'+'))) {
             self.i += 1;
         }
+        // 3.4e38px, for as round as can be.
+        if self.i > start && matches!(self.b.get(self.i), Some(b'e' | b'E')) {
+            let sign = matches!(self.b.get(self.i + 1), Some(b'+' | b'-')) as usize;
+            if self.b.get(self.i + 1 + sign).map_or(false, u8::is_ascii_digit) {
+                self.i += 1 + sign;
+                while self.b.get(self.i).map_or(false, u8::is_ascii_digit) {
+                    self.i += 1;
+                }
+            }
+        }
         let num = std::str::from_utf8(&self.b[start..self.i]).ok()?;
         let word = self.i;
         while self.b.get(self.i).map_or(false, |c| c.is_ascii_alphabetic() || *c == b'%' || (num.is_empty() && *c == b'-')) {
@@ -90,6 +100,9 @@ impl Parser<'_> {
         }
         let unit = std::str::from_utf8(&self.b[word..self.i]).ok()?.to_ascii_lowercase();
         if num.is_empty() || num == "-" {
+            if unit.trim_start_matches('-') == "infinity" {
+                return Some(if num == "-" || unit.starts_with('-') { -1e30 } else { 1e30 });
+            }
             if self.b.get(self.i) != Some(&b'(') {
                 return None;
             }
@@ -177,6 +190,7 @@ mod tests {
         assert_eq!(r("min(100%, 40rem)"), Some(200.0));
         assert_eq!(r("calc((1px + 2px) * 3)"), Some(9.0));
         assert_eq!((r("round(224px * 1.1, 10px)"), r("round(down, 19px, 10px)"), r("round(1px, 0px)")), (Some(250.0), Some(10.0), None));
+        assert_eq!((r("calc(infinity * 1px)"), r("3.40282e38px"), r("2em")), (Some(1e7), Some(1e7), Some(40.0)));
         assert_eq!(r("-5px"), Some(-5.0));
         assert_eq!((r("auto"), r("red"), r("calc(1px")), (None, None, None));
     }

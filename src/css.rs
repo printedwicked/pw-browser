@@ -29,6 +29,8 @@ pub enum Pseudo {
     NthOfType(i32, i32),
     Not(Vec<Selector>),
     Is(Vec<Selector>),
+    /// The same, adding nothing to how much a rule counts.
+    Where(Vec<Selector>),
     /// `~=`, `|=`, `^=`, `$=`, `*=`: (operator, name, value)
     Attr(u8, String, String),
     /// `:hover`, `::before` and anything else this engine does not act on: never matches.
@@ -57,7 +59,16 @@ impl Selector {
         let mut s = (0, 0, 0);
         for c in std::iter::once(&self.subject).chain(self.ancestors.iter().map(|(_, c)| c)) {
             s.0 += c.id.is_some() as u32;
-            s.1 += (c.classes.len() + c.attrs.len() + c.pseudo.len()) as u32;
+            s.1 += (c.classes.len() + c.attrs.len()) as u32;
+            for p in &c.pseudo {
+                // `:is()` and `:not()` count as the best of what's inside, `:where()` as nothing.
+                let t = match p {
+                    Pseudo::Where(_) => (0, 0, 0),
+                    Pseudo::Is(l) | Pseudo::Not(l) => l.iter().map(|x| x.specificity()).max().unwrap_or_default(),
+                    _ => (0, 1, 0),
+                };
+                s = (s.0 + t.0, s.1 + t.1, s.2 + t.2);
+            }
             s.2 += c.tag.is_some() as u32;
         }
         s
@@ -73,6 +84,8 @@ pub struct Declaration {
 
 #[derive(Debug, Clone)]
 pub struct Rule {
+    /// Later layers win over earlier ones, and what's in none wins over all.
+    pub layer: u32,
     pub selectors: Vec<Selector>,
     pub declarations: Vec<Declaration>,
 }
@@ -80,6 +93,50 @@ pub struct Rule {
 #[derive(Debug, Clone, Default)]
 pub struct Stylesheet {
     pub rules: Vec<Rule>,
+    /// `@property`: the value before anything sets it, and those that aren't handed down.
+    pub initial: Vec<(String, String)>,
+    pub alone: std::collections::HashSet<String>,
+}
+
+/// A sheet while it's being read.
+#[derive(Default)]
+struct Build {
+    sheet: Stylesheet,
+    /// Every layer in the order they're first named, each by its full path; and the one being read.
+    layers: Vec<Vec<String>>,
+    layer: Vec<String>,
+}
+
+impl Build {
+    /// Name a layer, and those it's inside.
+    fn name(&mut self, path: Vec<String>) -> u32 {
+        for n in 1..=path.len() {
+            if !self.layers.iter().any(|l| l[..] == path[..n]) {
+                self.layers.push(path[..n].to_vec());
+            }
+        }
+        self.layers.iter().position(|l| *l == path).map_or(u32::MAX, |i| i as u32)
+    }
+
+    fn inside(&mut self, name: &str, body: &str, vp: Viewport) {
+        let was = self.layer.clone();
+        let name = if name.is_empty() { format!("({})", self.layers.len()) } else { name.to_string() };
+        self.layer.extend(name.split('.').map(|n| n.trim().to_string()));
+        self.name(self.layer.clone());
+        parse_rules(body, vp, self);
+        self.layer = was;
+    }
+
+    fn done(mut self) -> Stylesheet {
+        // A layer's place: where each part of its path was first named, and what's directly in it after what's in layers inside it.
+        let place = |path: &[String]| -> Vec<usize> { (1..=path.len()).map(|n| self.layers.iter().position(|l| l[..] == path[..n]).unwrap_or(0)).chain([usize::MAX]).collect() };
+        let places: Vec<Vec<usize>> = self.layers.iter().map(|l| place(l)).collect();
+        let ranks: Vec<u32> = places.iter().map(|p| places.iter().filter(|q| *q < p).count() as u32).collect();
+        for r in &mut self.sheet.rules {
+            r.layer = ranks.get(r.layer as usize).copied().unwrap_or(ranks.len() as u32);
+        }
+        self.sheet
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -90,9 +147,9 @@ pub struct Viewport {
 
 pub fn parse(css: &str, viewport: Viewport) -> Stylesheet {
     let clean = strip_comments(css);
-    let mut sheet = Stylesheet::default();
-    parse_rules(&clean, viewport, &mut sheet.rules);
-    sheet
+    let mut b = Build::default();
+    parse_rules(&clean, viewport, &mut b);
+    b.done()
 }
 
 fn strip_comments(css: &str) -> String {
@@ -138,7 +195,7 @@ fn block_end(s: &str) -> usize {
     s.len()
 }
 
-fn parse_rules(mut s: &str, vp: Viewport, out: &mut Vec<Rule>) {
+fn parse_rules(mut s: &str, vp: Viewport, out: &mut Build) {
     loop {
         s = s.trim_start();
         if s.is_empty() {
@@ -150,6 +207,11 @@ fn parse_rules(mut s: &str, vp: Viewport, out: &mut Vec<Rule>) {
             // `@import x;` and `@charset` end at a semicolon and have no block.
             if let Some(sc) = semi {
                 if brace.map_or(true, |b| sc < b) {
+                    // `@layer base, utilities;` only says which comes first.
+                    for name in s[..sc].strip_prefix("@layer").into_iter().flat_map(|l| l.split(',')) {
+                        let path = out.layer.iter().cloned().chain(name.split('.').map(|n| n.trim().to_string())).collect();
+                        out.name(path);
+                    }
                     s = &s[sc + 1..];
                     continue;
                 }
@@ -163,8 +225,19 @@ fn parse_rules(mut s: &str, vp: Viewport, out: &mut Vec<Rule>) {
                     parse_rules(&body[..end], vp, out);
                 }
             }
-            if prelude.starts_with("supports") && !prelude.contains("not ") || prelude.starts_with("layer") {
+            if prelude.strip_prefix("supports").is_some_and(supported) {
                 parse_rules(&body[..end], vp, out);
+            } else if let Some(name) = prelude.strip_prefix("layer") {
+                out.inside(name.trim(), &body[..end], vp);
+            } else if let Some(name) = prelude.strip_prefix("property") {
+                let d = parse_declarations(&body[..end]);
+                let get = |k: &str| d.iter().find(|d| d.name == k).map(|d| d.value.as_str());
+                if get("inherits") == Some("false") {
+                    out.sheet.alone.insert(name.trim().to_string());
+                }
+                if let Some(v) = get("initial-value") {
+                    out.sheet.initial.push((name.trim().to_string(), v.to_string()));
+                }
             }
             s = &body[(end + 1).min(body.len())..];
             continue;
@@ -177,7 +250,8 @@ fn parse_rules(mut s: &str, vp: Viewport, out: &mut Vec<Rule>) {
         let block = &body[..end];
         let declarations = if block.contains('{') { nested(block, prelude, vp, out) } else { parse_declarations(block) };
         if !selectors.is_empty() && !declarations.is_empty() {
-            out.push(Rule { selectors, declarations });
+            let layer = if out.layer.is_empty() { u32::MAX } else { out.name(out.layer.clone()) };
+            out.sheet.rules.push(Rule { layer, selectors, declarations });
         }
         s = &body[(end + 1).min(body.len())..];
     }
@@ -185,7 +259,7 @@ fn parse_rules(mut s: &str, vp: Viewport, out: &mut Vec<Rule>) {
 
 /// A block with rules inside it (CSS nesting). Pushes the inner rules with their parent written in and returns the
 /// block's own declarations.
-fn nested(block: &str, parent: &str, vp: Viewport, out: &mut Vec<Rule>) -> Vec<Declaration> {
+fn nested(block: &str, parent: &str, vp: Viewport, out: &mut Build) -> Vec<Declaration> {
     let (mut own, mut rest) = (String::new(), block);
     while let Some(b) = rest.find('{') {
         let start = rest[..b].rfind(';').map_or(0, |i| i + 1);
@@ -194,7 +268,7 @@ fn nested(block: &str, parent: &str, vp: Viewport, out: &mut Vec<Rule>) -> Vec<D
         let body = &rest[b + 1..];
         let end = block_end(body);
         if head.starts_with('@') {
-            if head.strip_prefix("@media").map_or(false, |q| media_matches(q, vp)) {
+            if head.strip_prefix("@media").map_or(false, |q| media_matches(q, vp)) || head.strip_prefix("@supports").is_some_and(supported) {
                 parse_rules(&format!("{parent} {{ {} }}", &body[..end]), vp, out);
             }
         } else {
@@ -208,6 +282,40 @@ fn nested(block: &str, parent: &str, vp: Viewport, out: &mut Vec<Rule>) -> Vec<D
     }
     own.push_str(rest);
     parse_declarations(&own)
+}
+
+/// `@supports`: only what's known to be missing here is answered no.
+fn supported(q: &str) -> bool {
+    let q = q.trim();
+    let terms = |word: &str| -> Option<Vec<String>> {
+        let (mut depth, mut from, mut out) = (0, 0, vec![]);
+        for (i, c) in q.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                ' ' if depth == 0 && q[i..].to_ascii_lowercase().starts_with(word) => {
+                    out.push(q[from..i].to_string());
+                    from = i + word.len();
+                }
+                _ => {}
+            }
+        }
+        (from > 0).then(|| { out.push(q.get(from..).unwrap_or("").to_string()); out })
+    };
+    if let Some(t) = terms(" or ") {
+        return t.iter().any(|t| supported(t));
+    }
+    if let Some(t) = terms(" and ") {
+        return t.iter().all(|t| supported(t));
+    }
+    if let Some(t) = q.strip_prefix("not") {
+        return !supported(t);
+    }
+    match q.strip_prefix('(').filter(|_| close_paren(q, 0) == q.len()).and_then(|t| t.strip_suffix(')')) {
+        Some(t) if t.trim_start().starts_with('(') || t.trim_start().starts_with("not") => supported(t),
+        Some(t) => !["-moz-", "-ms-", "-webkit-hyphens", "margin-trim", "rgb(from", "-apple-", "hanging-punctuation"].iter().any(|x| t.contains(x)),
+        None => true,
+    }
 }
 
 /// `odd`, `even`, `3`, `2n+1`, `-n+3` -> (a, b)
@@ -315,9 +423,15 @@ fn media_matches(query: &str, vp: Viewport) -> bool {
                 "all" | "screen" | "" => true,
                 "print" | "speech" => false,
                 _ if term.starts_with('(') => {
-                    let inner = term.trim_matches(|c| c == '(' || c == ')');
+                    let inner = term.strip_prefix('(').and_then(|t| t.strip_suffix(')')).unwrap_or(term);
+                    if inner.contains(['<', '>']) {
+                        if !in_range(inner, vp) {
+                            ok = false;
+                        }
+                        continue;
+                    }
                     let (name, value) = inner.split_once(':').map_or((inner.trim(), ""), |(a, b)| (a.trim(), b.trim()));
-                    let px = length_px(value, 16.0);
+                    let px = crate::length::resolve(value, 16.0, None, vp);
                     match (name, px) {
                         ("min-width", Some(v)) => vp.width >= v,
                         ("max-width", Some(v)) => vp.width <= v,
@@ -326,7 +440,8 @@ fn media_matches(query: &str, vp: Viewport) -> bool {
                         ("orientation", _) => (value == "landscape") == (vp.width >= vp.height),
                         ("prefers-color-scheme", _) => value == "light",
                         ("prefers-reduced-motion", _) => value == "no-preference",
-                        ("hover", _) => value == "hover",
+                        ("hover" | "any-hover", _) => value == "hover",
+                        ("pointer" | "any-pointer", _) => value == "fine",
                         _ => false,
                     }
                 }
@@ -336,6 +451,34 @@ fn media_matches(query: &str, vp: Viewport) -> bool {
         }
         ok != negate
     })
+}
+
+/// `width >= 48rem`, or `30em < width <= 60em`.
+fn in_range(q: &str, vp: Viewport) -> bool {
+    let (mut sides, mut signs, mut cur) = (vec![], vec![], String::new());
+    for c in q.chars() {
+        match c {
+            '<' | '>' => {
+                sides.push(std::mem::take(&mut cur));
+                signs.push(c.to_string());
+            }
+            '=' if cur.is_empty() && !signs.is_empty() => signs.last_mut().unwrap().push('='),
+            _ => cur.push(c),
+        }
+    }
+    sides.push(cur);
+    let value = |t: &str| match t.trim() {
+        "width" => Some(vp.width),
+        "height" => Some(vp.height),
+        t => crate::length::resolve(t, 16.0, None, vp),
+    };
+    let v: Option<Vec<f32>> = sides.iter().map(|s| value(s)).collect();
+    v.is_some_and(|v| signs.iter().enumerate().all(|(i, s)| match s.as_str() {
+        "<" => v[i] < v[i + 1],
+        "<=" => v[i] <= v[i + 1],
+        ">" => v[i] > v[i + 1],
+        _ => v[i] >= v[i + 1],
+    }))
 }
 
 /// `12px`, `1.5em`, `2rem`, `0` -> pixels. `em` is relative to `font_px`; `rem` to 16.
@@ -377,7 +520,21 @@ fn parse_selector(text: &str) -> Option<Selector> {
         }
         Some(())
     };
-    for c in text.trim().chars() {
+    let mut chars = text.trim().chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            // What follows a backslash is part of a name; a code (`\32 `) takes the space after it along.
+            cur.push(c);
+            let mut n = 0;
+            while n < 6 && chars.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
+                cur.extend(chars.next());
+                n += 1;
+            }
+            if n == 0 || chars.peek() == Some(&' ') {
+                cur.extend(chars.next());
+            }
+            continue;
+        }
         match c {
             '(' | '[' => depth += 1,
             ')' | ']' => depth -= 1,
@@ -406,6 +563,27 @@ fn parse_selector(text: &str) -> Option<Selector> {
     Some(Selector { subject, ancestors })
 }
 
+/// A name with its backslashes worked out.
+fn plain(name: &str) -> String {
+    let mut out = String::new();
+    let mut parts = name.split('\\');
+    out.push_str(parts.next().unwrap_or(""));
+    let mut raw = false;
+    for p in parts {
+        if raw || p.is_empty() {
+            // A backslash after a backslash is a backslash.
+            if raw { out.push_str(p); raw = false; } else { out.push('\\'); raw = true; }
+            continue;
+        }
+        let n = p.bytes().take(6).take_while(u8::is_ascii_hexdigit).count();
+        if n > 0 {
+            out.push(u32::from_str_radix(&p[..n], 16).ok().and_then(char::from_u32).unwrap_or('\u{FFFD}'));
+        }
+        out.push_str(p[n..].strip_prefix(' ').filter(|_| n > 0).unwrap_or(&p[n..]));
+    }
+    out
+}
+
 fn parse_compound(text: &str) -> Option<Compound> {
     let mut c = Compound::default();
     let b = text.as_bytes();
@@ -413,7 +591,12 @@ fn parse_compound(text: &str) -> Option<Compound> {
     let ident_end = |from: usize| -> usize {
         let mut j = from;
         while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'-' || b[j] == b'_' || b[j] == b'\\' || b[j] >= 0x80) {
-            j += if b[j] == b'\\' { 2 } else { 1 };
+            if b[j] == b'\\' {
+                let n = b[j + 1..].iter().take(6).take_while(|c| c.is_ascii_hexdigit()).count();
+                j += 1 + n.max(1) + (n > 0 && b.get(j + 1 + n) == Some(&b' ')) as usize;
+            } else {
+                j += 1;
+            }
         }
         let mut j = j.min(b.len());
         while !text.is_char_boundary(j) {
@@ -426,12 +609,12 @@ fn parse_compound(text: &str) -> Option<Compound> {
             b'*' => i += 1,
             b'#' => {
                 let e = ident_end(i + 1);
-                c.id = Some(text[i + 1..e].replace('\\', ""));
+                c.id = Some(plain(&text[i + 1..e]));
                 i = e;
             }
             b'.' => {
                 let e = ident_end(i + 1);
-                c.classes.push(text[i + 1..e].replace('\\', ""));
+                c.classes.push(plain(&text[i + 1..e]));
                 i = e;
             }
             b'[' => {
@@ -475,7 +658,8 @@ fn parse_compound(text: &str) -> Option<Compound> {
                     (1, "nth-last-child") => nth(arg).map_or(Pseudo::Never, |(a, b)| Pseudo::NthLastChild(a, b)),
                     (1, "nth-of-type") => nth(arg).map_or(Pseudo::Never, |(a, b)| Pseudo::NthOfType(a, b)),
                     (1, "not") => Pseudo::Not(list()),
-                    (1, "is") | (1, "where") => Pseudo::Is(list()),
+                    (1, "is" | "-webkit-any" | "matches") => Pseudo::Is(list()),
+                    (1, "where") => Pseudo::Where(list()),
                     _ => Pseudo::Never,
                 });
                 i = e;

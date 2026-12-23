@@ -482,6 +482,7 @@ impl Engine<'_> {
         match self.get(n, prop) {
             "" => None,
             "currentcolor" | "currentColor" => color::parse(self.get(n, "color")),
+            v if v.contains('(') && v.to_ascii_lowercase().contains("currentcolor") => color::parse(&v.to_ascii_lowercase().replace("currentcolor", self.get(n, "color"))),
             v => color::parse(v),
         }
     }
@@ -2747,7 +2748,8 @@ fn gradient(v: &str) -> Option<(Rgba, Rgba, bool)> {
     }
     let parts = split_top(args, ',');
     let stops: Vec<Rgba> = parts.iter().filter_map(|p| split_top(p, ' ').first().and_then(|c| color::parse(c))).collect();
-    let dir = parts.first().map(String::as_str).unwrap_or("");
+    // `to right in oklab`: which way, then how the colours are mixed.
+    let dir = parts.first().and_then(|d| d.split(" in ").next()).unwrap_or("").trim();
     let deg = dir.strip_suffix("deg").and_then(|d| d.trim().parse::<f32>().ok()).map(|d| d.rem_euclid(360.0));
     let across = dir.contains("left") || dir.contains("right") || deg.map_or(false, |d| (46.0..135.0).contains(&d) || (226.0..315.0).contains(&d));
     let back = dir == "to top" || dir.starts_with("to left") || deg.map_or(false, |d| (226.0..315.0).contains(&d) || !(46.0..315.0).contains(&d));
