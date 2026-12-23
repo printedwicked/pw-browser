@@ -17,7 +17,7 @@ pub struct Got {
 
 pub type Fetch<'a> = &'a (dyn Fn(&str) -> Option<Got> + Sync);
 
-fn host(u: &str) -> String {
+pub(crate) fn host(u: &str) -> String {
     url::split(u).map_or(String::new(), |x| x.1.rsplit('@').next().unwrap_or("").trim_start_matches("www.").to_ascii_lowercase())
 }
 
@@ -25,7 +25,7 @@ fn bare(u: &str) -> &str {
     url::split(u).map_or("", |x| x.2).split(['?', '#']).next().unwrap_or("")
 }
 
-fn is_file(u: &str) -> bool {
+pub(crate) fn is_file(u: &str) -> bool {
     let p = bare(u).to_ascii_lowercase();
     let ext = p.rsplit('/').next().unwrap_or("").rsplit_once('.').map_or("", |x| x.1);
     ["jpg", "jpeg", "png", "gif", "webp", "avif", "svg", "ico", "css", "js", "json", "xml", "rss", "zip", "gz", "7z", "rar", "exe", "msi", "dmg", "apk", "iso", "mp4", "webm", "mov", "m4v", "mkv", "mp3", "wav", "ogg", "m4a", "m3u8", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "woff", "woff2", "ttf", "stl", "step"].contains(&ext)
@@ -57,7 +57,7 @@ pub struct Found {
 }
 
 /// Paths a site asks robots to stay out of.
-fn closed(robots: &str) -> Vec<String> {
+pub(crate) fn closed(robots: &str) -> Vec<String> {
     let (mut on, mut naming, mut out) = (false, false, vec![]);
     for l in robots.lines() {
         let Some((k, v)) = l.split('#').next().unwrap_or("").split_once(':') else { continue };
