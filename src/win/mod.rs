@@ -1657,13 +1657,14 @@ impl Browser {
                         continue;
                     }
                     let same = (pic.w, pic.h) == (fw, fh);
-                    let img = if same && lay.filter.is_none() {
+                    let img = if same && lay.filter.is_none() && lay.blur == 0.0 {
                         pic
                     } else {
-                        let tint = lay.filter.map_or(0, |m| m.iter().flatten().fold(1u64, |h, v| (h ^ v.to_bits() as u64).wrapping_mul(0x100_0000_01b3)));
+                        let tint = lay.filter.map_or(0, |m| m.iter().flatten().fold(1u64, |h, v| (h ^ v.to_bits() as u64).wrapping_mul(0x100_0000_01b3))) ^ (lay.blur.to_bits() as u64) << 20;
                         self.scaled.entry((src.clone(), fw, fh, tint)).or_insert_with(|| {
                             let p = if same { Bitmap::clone(pic) } else if src.starts_with("canvas:") { raster::stretch(pic, fw, fh) } else { raster::scale(pic, fw, fh) };
-                            Arc::new(match &lay.filter { Some(m) => raster::filtered(&p, m), None => p })
+                            let p = match &lay.filter { Some(m) => raster::filtered(&p, m), None => p };
+                            Arc::new(if lay.blur > 0.0 { raster::blurred(&p, lay.blur * s) } else { p })
                         })
                     };
                     let layout::Fit::Size(_, _, rx, ry) = *fit else {

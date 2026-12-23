@@ -506,7 +506,9 @@ fn develop(feed: &Arc<Mutex<Feed>>) {
                 }
             };
             // A little way in: many open on black.
-            let pic = std::panic::catch_unwind(|| frames::still(&f.url, &f.page, 0.12, KEEP)).ok().flatten();
+            let take = |at: f64| std::panic::catch_unwind(|| frames::still(&f.url, &f.page, at, KEEP)).ok().flatten();
+            let light = |b: &Bitmap| b.px.iter().step_by(37).map(|p| (p >> 8 & 255) as usize).sum::<usize>() / (b.px.len() / 37).max(1);
+            let pic = take(0.12).map(|b| if light(&b) < 14 { take(0.4).unwrap_or(b) } else { b });
             if let Ok(mut d) = feed.lock() {
                 d.stills.push((i, pic));
             }
