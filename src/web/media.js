@@ -74,6 +74,8 @@ const HTMLMediaElement = make('HTMLMediaElement', '', class extends HTMLElement 
   }
   // Something new to play. Pages set several things in a row, so it waits for the end of their turn.
   _new() { this._close(); this._nth = 0; this._want = true; queueMicrotask(() => { if (!this._want) return; this._want = false; if (this.preload !== 'none' || this.autoplay || this._plays.length) this._open(); if (this._plays.length || this.autoplay && (this.muted || acted)) $.film(this[ID], 'play'); }); }
+  // Its place on the page says to start by itself; only a silent one may.
+  _auto() { if (this.autoplay && !this._want && (this.muted || acted) && this.paused && this._pick()) { if (this._open() && this._on) $.film(this[ID], 'play'); } }
   _news(what, x) {
     if (what >= 3000) { this._ms?.sourceBuffers._l.find((b) => b._i === ((what - 3000) / 10 | 0))?._news(what % 10, x); return; }
     if (what > 2000) { this._ms?._news(what - 2000); return; }

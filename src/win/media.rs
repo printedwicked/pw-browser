@@ -165,6 +165,11 @@ pub fn playable(kind: &str) -> bool {
         let f = *feed.get_or_insert_with(|| {
             let (all, mut a, mut feed) = (factory(), null_mut(), null_mut());
             if !all.is_null() && MFCreateAttributes(&mut a, 1) >= 0 {
+                // It is only made for someone who listens, so nobody does.
+                let (tx, _) = std::sync::mpsc::channel();
+                let t = Box::into_raw(Box::new(Told { table: FED.0.as_ptr(), refs: AtomicU32::new(1), kind: IFEED_NOTIFY, tx, node: 0, serial: 0, base: 2000, turn: Arc::default(), feed: 0 }));
+                method::<SetObject>(a, 27)(a, &FEED_CALLBACK, t);
+                let_go(t as H);
                 method::<unsafe extern "system" fn(H, u32, H, *mut H) -> i32>(all, 6)(all, 0, a, &mut feed);
             }
             release(a);

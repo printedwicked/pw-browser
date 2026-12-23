@@ -201,6 +201,7 @@ const start = async () => {
   ready = 'interactive'; fire(document, new Event('readystatechange'));
   for (const s of after) await run(s);
   fire(document, new Event('DOMContentLoaded', { bubbles: true }));
+  for (const e of document.querySelectorAll('video[autoplay],audio[autoplay]')) guard(() => e._auto());
   await Promise.all(loose);
   const pics = [...pictures.values()].flat().filter((e) => e.isConnected && e.loading !== 'lazy');
   if (pics.length) await Promise.race([Promise.allSettled(pics.map((e) => e.decode())), new Promise((r) => setTimeout(r, 8000))]);

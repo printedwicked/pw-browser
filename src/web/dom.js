@@ -124,12 +124,13 @@ const came = (n) => {
   if (n instanceof CharacterData) return;
   each(n, (e) => {
     const t = $.tag(e[ID]);
-    if (t === 'script') runScript(e); else if (t === 'link') loadSheet(e); else if (t === 'img') loadPicture(e); else if (t === 'style') soon(e, 'load');
+    if (t === 'script') runScript(e); else if (t === 'link') loadSheet(e); else if (t === 'img') loadPicture(e); else if (t === 'style') soon(e, 'load'); else if (t === 'video' || t === 'audio') e._auto();
     if (e._ce) call(e, 'connectedCallback');
   });
 };
 const left = (n) => {
-  if (custom.size && !(n instanceof CharacterData)) each(n, (e) => { if (e._ce) call(e, 'disconnectedCallback'); });
+  if (custom.size && !(n instanceof CharacterData)) each(n, (e) => { if (e._ce) call(e, 'disconnectedCallback');
+    if (e._on) queueMicrotask(() => { if (!e.isConnected) e.pause(); }); });
   if (focused && n.contains(focused)) { focused = null; $.tell('blur', 0); }
 };
 const call = (e, k, ...a) => { if (typeof e[k] === 'function') guard(() => e[k](...a)); };
