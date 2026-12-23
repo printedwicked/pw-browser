@@ -2374,10 +2374,12 @@ impl Engine<'_> {
         }
         // Column widths: fixed, then auto by content, then fr share what is left.
         let total_gap = cg * (nc as f32 - 1.0);
-        let mut width: Vec<f32> = cols.iter().map(|c| if c.2 > 0.0 { c.0 } else { c.1 }).collect();
+        let mut width: Vec<f32> = cols.iter().map(|c| c.0).collect();
         let mut grow: Vec<f32> = vec![0.0; nc];
         for (i, c) in cols.iter().enumerate() {
             if c.2 > 0.0 || c.1 > 0.0 {
+                // minmax(0, 60rem) takes up to that much of what is left.
+                grow[i] = if c.2 > 0.0 { 0.0 } else { c.1 - c.0 };
                 continue;
             }
             let (mut lo, mut hi) = (0.0f32, 0.0f32);
@@ -2389,13 +2391,19 @@ impl Engine<'_> {
             grow[i] = hi - lo;
         }
         let mut left = w - total_gap - width.iter().sum::<f32>();
-        let want: f32 = grow.iter().sum();
-        if want > 0.0 && left > 0.0 {
-            let k = (left / want).min(1.0);
-            for i in 0..nc {
-                width[i] += grow[i] * k;
+        // Every column that may grow gets the same, until it has all it can use.
+        loop {
+            let open = grow.iter().filter(|g| **g > 0.01).count() as f32;
+            if open == 0.0 || left <= 0.01 {
+                break;
             }
-            left -= want * k;
+            let share = left / open;
+            for i in (0..nc).filter(|&i| grow[i] > 0.01).collect::<Vec<_>>() {
+                let more = share.min(grow[i]);
+                width[i] += more;
+                grow[i] -= more;
+                left -= more;
+            }
         }
         let fr: f32 = cols.iter().map(|c| c.2).sum();
         if fr > 0.0 {

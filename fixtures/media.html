@@ -63,3 +63,9 @@
 <section><img id=q3 src=400x200.png style="width:min(100%,250px)"></section>
 <section><img id=q4 src=400x200.png style="inline-size:120px;block-size:auto"></section>
 <section><img id=q5 src=1600x800.png style="width:auto;height:50vh;max-width:100%"></section>
+<style>.mm{display:grid;width:500px}.mm p{margin:0;height:9px}</style>
+<div class=mm style="grid-template-columns:minmax(0,800px) min-content"><p id=mm1></p><p id=mm2><img src=60x9.png></p></div>
+<div class=mm style="grid-template-columns:minmax(100px,200px) 1fr"><p id=mm3></p><p id=mm4></p></div>
+<div class=mm style="grid-template-columns:minmax(100px,600px) minmax(100px,300px)"><p id=mm5></p><p id=mm6></p></div>
+<div class=mm style="grid-template-columns:minmax(0,80px) 100px"><p id=mm7></p><p id=mm8></p></div>
+<div class=mm style="--m:var(--m,30px)"><p id=mm9 style="width:round(var(--m,224px) * 1.1,10px)"></p></div>

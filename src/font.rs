@@ -341,12 +341,12 @@ fn place(t: &Tables, weight: f32) -> Option<Vec<f32>> {
 /// One plain face at this weight, under a name of its own.
 pub fn plain(b: &[u8], weight: u16, name: &str) -> Option<Vec<u8>> {
     let mut t = tables(b)?;
-    if let (Some(coords), true) = (place(&t, weight as f32), get(&t, b"gvar").is_some()) {
-        let made = still(&t, &coords)?;
-        // What's left would only describe the shapes it no longer has; the small-size instructions too.
-        t.retain(|x| !matches!(&x.0, b"glyf" | b"loca" | b"hmtx" | b"head" | b"hhea" | b"fvar" | b"gvar" | b"avar" | b"cvar" | b"HVAR" | b"VVAR" | b"MVAR" | b"STAT" | b"DSIG" | b"fpgm" | b"prep" | b"cvt " | b"hdmx" | b"LTSH" | b"VDMX"));
-        t.extend(made);
-    }
+    // Any site can send a font, and Windows runs what's inside. So the shapes are written out afresh, and nothing else goes
+    // along but what drawing needs: no small programs, no tables nobody reads.
+    let coords = place(&t, weight as f32).filter(|_| get(&t, b"gvar").is_some());
+    let made = if get(&t, b"glyf").is_some() { still(&t, coords.as_deref())? } else { get(&t, b"CFF ").map(|_| vec![])? };
+    t.retain(|x| matches!(&x.0, b"head" | b"hhea" | b"hmtx" | b"maxp" | b"OS/2" | b"cmap" | b"post" | b"CFF ") && !made.iter().any(|m| m.0 == x.0));
+    t.extend(made);
     let mut names = vec![];
     let mut words = vec![];
     for (id, s) in [(1u16, name), (2, "Regular"), (3, name), (4, name), (6, name)] {
@@ -364,6 +364,13 @@ pub fn plain(b: &[u8], weight: u16, name: &str) -> Option<Vec<u8>> {
     for (n, d) in &mut t {
         let d = match &*n {
             b"OS/2" | b"head" => d.to_mut(),
+            // Glyph names aren't used: version 3 has none.
+            b"post" if d.len() >= 32 => {
+                let d = d.to_mut();
+                d.truncate(32);
+                d[..4].copy_from_slice(&[0, 3, 0, 0]);
+                continue;
+            }
             _ => continue,
         };
         // Weight and slant are chosen by picking the face, so each calls itself plain: nothing gets thickened twice.
@@ -412,9 +419,9 @@ fn file(kind: &[u8], mut t: Tables) -> Vec<u8> {
     out
 }
 
-/// Every glyph of a variable font at one place on its axes: the tables that change.
-fn still(t: &Tables, coords: &[f32]) -> Option<Tables<'static>> {
-    let (glyf, loca, gvar, hmtx) = (get(t, b"glyf")?, get(t, b"loca")?, get(t, b"gvar")?, get(t, b"hmtx")?);
+/// Every glyph written out again, for a variable font at one place on its axes: the tables that change.
+fn still(t: &Tables, coords: Option<&[f32]>) -> Option<Tables<'static>> {
+    let (glyf, loca, hmtx) = (get(t, b"glyf")?, get(t, b"loca")?, get(t, b"hmtx")?);
     let (mut head, mut hhea) = (get(t, b"head")?.to_vec(), get(t, b"hhea")?.to_vec());
     let count = u16_at(get(t, b"maxp")?, 4)? as usize;
     let (long, metrics) = (u16_at(&head, 50)? != 0, u16_at(&hhea, 34)? as usize);
@@ -428,7 +435,9 @@ fn still(t: &Tables, coords: &[f32]) -> Option<Tables<'static>> {
         let left = if raw.is_empty() { 0.0 } else { i16_at(raw, 2)? as f32 } - side;
         let mut p: Vec<(f32, f32)> = g.points.iter().map(|p| (p.0, p.1)).collect();
         p.extend([(left, 0.0), (left + adv, 0.0), (0.0, 0.0), (0.0, 0.0)]);
-        vary(gvar, id, coords, &g, &mut p)?;
+        if let Some(coords) = coords {
+            vary(get(t, b"gvar")?, id, coords, &g, &mut p)?;
+        }
         let n = g.points.len();
         for (o, p) in g.points.iter_mut().zip(&p) {
             (o.0, o.1) = ((p.0 + 0.5).floor(), (p.1 + 0.5).floor());

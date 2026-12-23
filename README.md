@@ -13,7 +13,7 @@ First target: draw the printedwicked.com home page the way Chrome does. No JavaS
 | 3. Layout | block, inline, floats, flex, grid, tables, positioning (`src/layout.rs`) | working, tested |
 | 4. Paint | boxes, pictures and text into a window (`src/raster.rs`, `src/win/`) | working on Windows |
 
-Not there yet: attaching files to forms, SVG pictures and masks, web fonts, `<picture>` choices, turning things on the flat (`rotate`), video that a page feeds in through scripts. Films play in a window of their own.
+Not there yet: attaching files to forms, words and masks inside SVG drawings, `<picture>` choices, turning things on the flat (`rotate`), video that a page feeds in through scripts. Films play in a window of their own.
 
 `fixtures/media.html` holds 87 pictures, films and frames in every common arrangement; a test keeps their sizes the same as Chrome's (`fixtures/media.txt`).
 
@@ -28,6 +28,7 @@ Not there yet: attaching files to forms, SVG pictures and masks, web fonts, `<pi
 | Video | a player with buttons (`src/win/player.rs`) for plain files and HLS; copies plain video files and unlocked HLS; anything copy-protected is left alone |
 | Rate meter | bytes down and up a second, at the bottom of the window, in the map and in the player |
 | Relief dock, `bench`, `pins` | pictures to MeshSmith for depth maps, or mocked up on the shop's live list of blanks |
+| Find (Ctrl+F) | words on the page, with a count; Enter or F3 for the next, Shift for the one before, Esc to close |
 | Private (Ctrl+Shift+H) | its own encrypted history, pins and watch-later queue |
 | `work` | workspaces, opened in the everyday browser |
 | Tabs and forms | sign-ins to the owner's own sites are kept encrypted, behind Windows Hello; other sites get no cookies |

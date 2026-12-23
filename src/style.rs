@@ -356,12 +356,30 @@ pub fn substitute_vars(value: &str, style: &Style, depth: u8) -> String {
     }
     let inner = &value[inner_start..end];
     let (name, fallback) = inner.split_once(',').map_or((inner.trim(), None), |(n, f)| (n.trim(), Some(f.trim())));
-    let replacement = match style.get(name) {
+    let replacement = match style.get(name).filter(|_| !circular(name, style)) {
         Some(v) => substitute_vars(v, style, depth + 1),
         None => fallback.map(|f| substitute_vars(f, style, depth + 1)).unwrap_or_default(),
     };
     let rest = if end < value.len() { &value[end + 1..] } else { "" };
     substitute_vars(&format!("{}{}{}", &value[..start], replacement, rest), style, depth + 1)
+}
+
+/// Whether a custom property's value leads back to itself, which makes it invalid: users get their fallback.
+fn circular(name: &str, style: &Style) -> bool {
+    let (mut todo, mut seen) = (vec![name], vec![]);
+    while let Some(at) = todo.pop() {
+        for used in style.get(at).map_or("", |v| v.as_str()).split("var(").skip(1) {
+            let used = used.split([',', ')']).next().unwrap_or("").trim();
+            if used == name {
+                return true;
+            }
+            if seen.len() < 64 && !seen.contains(&used) {
+                seen.push(used);
+                todo.push(used);
+            }
+        }
+    }
+    false
 }
 
 /// `center/cover` as `center / cover`, leaving slashes inside brackets and quotes alone.
@@ -695,6 +713,13 @@ mod tests {
         assert_eq!(st.get(span, "border"), None);
         assert_eq!(st.font_px(span), 30.0);
         assert_eq!(st.font_px(em), 15.0);
+    }
+
+    #[test]
+    fn a_circular_custom_property_gives_way_to_the_fallback() {
+        let (dom, st) = styled("<style>i { --m: var(--m, 1rem); --a: var(--b); --b: var(--a); width: calc(var(--m, 2rem) + 4px); height: var(--a, 3px) }</style><i>x</i>");
+        let i = dom.find_tag("i")[0];
+        assert_eq!((st.get(i, "width"), st.get(i, "height")), (Some("calc(2rem + 4px)"), Some("3px")));
     }
 
     #[test]

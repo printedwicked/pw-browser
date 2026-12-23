@@ -94,6 +94,14 @@ impl Parser<'_> {
                 return None;
             }
             self.i += 1;
+            // round(up, a, b): the way to round comes first, and may be left out.
+            let way = ["nearest", "up", "down", "to-zero"].into_iter().find(|w| unit == "round" && self.b[self.i..].trim_ascii_start().starts_with(w.as_bytes()));
+            if let Some(w) = way {
+                self.space();
+                self.i += w.len();
+                self.space();
+                self.i += (self.b.get(self.i) == Some(&b',')) as usize;
+            }
             let mut args = vec![self.sum()?];
             loop {
                 self.space();
@@ -108,6 +116,16 @@ impl Parser<'_> {
                 "min" => args.iter().copied().fold(f32::MAX, f32::min),
                 "max" => args.iter().copied().fold(f32::MIN, f32::max),
                 "clamp" if args.len() == 3 => args[1].min(args[2]).max(args[0]),
+                "round" if args.len() < 3 => {
+                    let step = args.get(1).copied().unwrap_or(1.0).abs();
+                    let n = args[0] / step;
+                    step * match way {
+                        Some("up") => n.ceil(),
+                        Some("down") => n.floor(),
+                        Some("to-zero") => n.trunc(),
+                        _ => (n + 0.5).floor(),
+                    }
+                }
                 _ => return None,
             };
             return self.close(if num == "-" { -n } else { n });
@@ -158,6 +176,7 @@ mod tests {
         assert_eq!(r("clamp(1rem, 5vw, 3rem)"), Some(48.0));
         assert_eq!(r("min(100%, 40rem)"), Some(200.0));
         assert_eq!(r("calc((1px + 2px) * 3)"), Some(9.0));
+        assert_eq!((r("round(224px * 1.1, 10px)"), r("round(down, 19px, 10px)"), r("round(1px, 0px)")), (Some(250.0), Some(10.0), None));
         assert_eq!(r("-5px"), Some(-5.0));
         assert_eq!((r("auto"), r("red"), r("calc(1px")), (None, None, None));
     }
