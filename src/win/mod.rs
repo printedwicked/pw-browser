@@ -2272,7 +2272,8 @@ unsafe fn rehearse(h: H) -> bool {
         }
         // Click every button in view, turn the wheel, and picture what that did.
         "press" => {
-            let spots = with(|b| b.view.as_ref().map(|v| v.controls.iter().filter(|c| b.page.as_ref().map_or(false, |p| p.dom.tag(c.0) == Some("button"))).filter_map(|c| b.control_box(c.0)).collect::<Vec<_>>())).flatten().unwrap_or_default();
+            let mut done = std::collections::HashSet::new();
+            let spots = with(|b| b.view.as_ref().map(|v| v.controls.iter().filter(|c| done.insert(c.0)).filter(|c| b.page.as_ref().map_or(false, |p| p.dom.tag(c.0) == Some("button"))).filter_map(|c| b.control_box(c.0)).collect::<Vec<_>>())).flatten().unwrap_or_default();
             for p in spots {
                 let l = at((p.0 + p.2) / 2, (p.1 + p.3) / 2);
                 for m in [0x0200, 0x0201, 0x0202] {

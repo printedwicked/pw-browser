@@ -755,4 +755,44 @@ mod tests {
         assert_eq!(sha256(b"")[..4], [0xe3, 0xb0, 0xc4, 0x42]);
         assert!(noise(40) != noise(40) && noise(40).len() == 40);
     }
+    struct Plain(std::sync::Mutex<Sender<Tell>>);
+    struct Even;
+    impl Metrics for Even {
+        fn width(&mut self, t: &str, _: &layout::Font) -> f32 { t.len() as f32 * 8.0 }
+        fn vertical(&mut self, _: &layout::Font) -> (f32, f32) { (12.0, 4.0) }
+        fn image(&self, _: &str) -> Option<(f32, f32)> { None }
+    }
+    impl Outside for Plain {
+        fn metrics(&self, _: Arc<HashMap<String, (f32, f32)>>) -> Box<dyn Metrics> { Box::new(Even) }
+        fn fetch(&self, r: &Req) -> Result<Resp, String> { if r.url.ends_with("/data") { Ok(Resp { url: r.url.clone(), status: 200, headers: vec![], body: b"{\"n\":7}".to_vec() }) } else { Err("no such place".into()) } }
+        fn picture(&self, _: &[u8]) -> Option<Bitmap> { None }
+        fn tell(&self, t: Tell) { let _ = self.0.lock().unwrap().send(t); }
+    }
+    /// What the page logs, until it says `end` or an event is done.
+    fn logs(rx: &Receiver<Tell>) -> String {
+        let mut l = vec![];
+        while let Ok(t) = rx.recv_timeout(Duration::from_secs(10)) { match t { Tell::Log(_, t) if t == "end" => break, Tell::Log(_, t) => l.push(t), Tell::Done(..) => break, _ => {} } }
+        l.join("|")
+    }
+    #[test]
+    fn a_page_runs() {
+        let page = "<title>T</title><div id=d><b>x</b></div><button id=b>go</button><button id=stuck>s</button><script>const $=i=>document.getElementById(i),say=console.log;$('d').innerHTML='<i class=k>1</i><i>2</i>';say(document.querySelectorAll('i').length,$('d').firstChild.className);$('b').onclick=e=>say('hit',e.isTrusted);$('stuck').onclick=()=>{for(;;);};$('d').append('!');say($('d').textContent);fetch('/data').then(r=>r.json()).then(j=>say(j.n)).then(()=>fetch('http://192.168.1.1/')).catch(e=>say('kept out')).then(()=>say('end'))</script>";
+        let dom = html::parse_document(page);
+        let id = |s: &str| (0..dom.nodes.len()).find(|&n| dom.attr(n, "id") == Some(s)).unwrap();
+        let (b, stuck) = (id("b"), id("stuck"));
+        let (tx, rx) = channel();
+        let u = "https://a.com/".to_string();
+        let h = start(Start { url: u.clone(), base: u, dom, sheets: HashMap::new(), look: String::new(), view: Viewport { width: 800.0, height: 600.0 }, dark: false }, Arc::new(Plain(std::sync::Mutex::new(tx)))).unwrap();
+        assert_eq!(logs(&rx), "2 k|12!|7|kept out");
+        let click = |id, node| h.ask(Ask::Event(Ev { id, kind: "click", node, ..Ev::default() }));
+        click(1, b);
+        assert_eq!(logs(&rx), "hit true");
+        // A script that never ends can be stopped, and the page goes on.
+        click(2, stuck);
+        std::thread::sleep(Duration::from_millis(200));
+        h.interrupt();
+        logs(&rx);
+        click(3, b);
+        assert_eq!(logs(&rx), "hit true");
+    }
 }

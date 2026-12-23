@@ -1559,6 +1559,16 @@ impl Engine<'_> {
                 }
             }
             "video" | "iframe" | "object" | "embed" => push(r, Paint::Rect { color: Rgba(225, 225, 228, 255), radius: 0.0 }),
+            "input" if self.dom.attr(n, "type").is_some_and(|t| t.eq_ignore_ascii_case("range")) => {
+                let v = |k: &str| self.dom.attr(n, k).and_then(|v| v.trim().parse::<f32>().ok());
+                let (lo, hi) = (v("min").unwrap_or(0.0), v("max").unwrap_or(100.0));
+                let k = ((v("value").unwrap_or((lo + hi) / 2.0) - lo) / (hi - lo).max(1e-6)).clamp(0.0, 1.0);
+                let color = self.color(n, "accent-color").unwrap_or(Rgba(0, 117, 255, 255));
+                let (y, x) = (h / 2.0, 8.0 + (w - 16.0).max(0.0) * k);
+                push(Rect::new(0.0, y - 2.5, w, 5.0), Paint::Rect { color: Rgba(200, 200, 200, 255), radius: 2.5 });
+                push(Rect::new(0.0, y - 2.5, x, 5.0), Paint::Rect { color, radius: 2.5 });
+                push(Rect::new(x - 8.0, y - 8.0, 16.0, 16.0), Paint::Rect { color, radius: 8.0 });
+            }
             "input" | "textarea" | "select" => {
                 let kind = self.dom.attr(n, "type").unwrap_or("text").to_string();
                 if kind == "hidden" {
