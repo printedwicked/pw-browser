@@ -413,18 +413,26 @@ impl Pane {
         }
         let note = if self.title.is_empty() { "Open a web page".to_string() } else { format!("{} of {} marked", self.done.0, self.done.1) };
         say(&note, &small, soft, self.k(254.0), self.k(54.0), all);
-        // The key doubles as a count.
-        let mut x = self.k(12.0);
+        // The key doubles as a count. What does not fit on its line starts another; the last sits under the brain.
+        let mut key: Vec<(Part, String, i32, i32)> = Vec::new();
+        let (mut x, mut row) = (self.k(12.0), 0);
         for part in PARTS {
             let n = self.brain.count(part);
             if n == 0 {
                 continue;
             }
-            let c = part.color();
             let t = format!("{} {n}", part.name());
-            say("\u{25CF}", &small, Rgba(c.0, c.1, c.2, 255), x, b.3 + self.k(6.0), all);
-            say(&t, &small, soft, x + self.k(12.0), b.3 + self.k(6.0), all);
-            x += self.k(22.0) + (Metrics::width(&mut Gdi::new(self.dpi, Arc::default()), &t, &small) * self.dpi) as i32;
+            let wide = self.k(12.0) + (Metrics::width(&mut Gdi::new(self.dpi, Arc::default()), &t, &small) * self.dpi) as i32;
+            if x + wide > w - self.k(8.0) && !key.is_empty() {
+                (x, row) = (self.k(12.0), row + 1);
+            }
+            key.push((part, t, x, row));
+            x += wide + self.k(10.0);
+        }
+        for (part, t, x, line) in key {
+            let (c, y) = (part.color(), b.3 + self.k(6.0) - (row - line) * self.k(18.0));
+            say("\u{25CF}", &small, Rgba(c.0, c.1, c.2, 255), x, y, all);
+            say(&t, &small, soft, x + self.k(12.0), y, all);
         }
         let about = self.brain.chosen.or(self.over).and_then(|i| Some((self.brain.nodes.get(i)?, self.brain.tied(i))));
         let line = match about {
