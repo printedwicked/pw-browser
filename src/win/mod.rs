@@ -18,6 +18,7 @@ mod map;
 mod net;
 mod panel;
 mod player;
+pub mod copies;
 pub mod locker;
 pub mod private;
 mod relay;
@@ -493,6 +494,7 @@ impl Browser {
         let on = !private::on();
         private::ON.store(on, SeqCst);
         private::LET_IN.store(0, SeqCst);
+        private::COPYING.store(false, SeqCst);
         self.driven_here = false;
         panel::label_drive(self.may_drive());
         // The spider stops at once; its pane goes with the next message.
