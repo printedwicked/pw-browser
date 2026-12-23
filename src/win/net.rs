@@ -7,7 +7,7 @@ use crate::url;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 
-const MAX_BODY: usize = 40 << 20;
+const MAX_BODY: usize = 90 << 20;
 
 pub struct Reply {
     pub url: String,
@@ -18,7 +18,7 @@ pub struct Reply {
     pub head: String,
 }
 
-const ACCEPT: &str = "Accept: text/html,application/xhtml+xml,text/css,image/webp,image/*,*/*;q=0.8\r\nAccept-Language: en-US,en;q=0.9\r\n";
+pub const ACCEPT: &str = "Accept: text/html,application/xhtml+xml,text/css,image/webp,image/*,*/*;q=0.8\r\nAccept-Language: en-US,en;q=0.9\r\n";
 
 /// The plain request for a page, as text that can be edited before it goes.
 pub fn plain(address: &str) -> String {
@@ -52,6 +52,13 @@ pub fn fetch(address: &str, referrer: Option<&str>) -> Result<Reply, String> {
     let address = url::without_fragment(address);
     if address.starts_with("data:") {
         return data_url(address).ok_or_else(|| "This data address is damaged.".into());
+    }
+    // Pictures the browser itself holds, for its own pages.
+    if referrer.map_or(false, |r| r.starts_with("about:")) {
+        let own = address.strip_prefix("about:pic/").and_then(super::bench::pic).or_else(|| address.strip_prefix("about:strip/").and_then(super::private::strip));
+        if let Some(body) = own {
+            return Ok(Reply { url: address.into(), status: 200, kind: "image/any".into(), body, head: String::new() });
+        }
     }
     if let Some(path) = address.strip_prefix("file:///") {
         // A page from the web may not read files on this computer.
@@ -98,12 +105,26 @@ pub fn send(method: &str, address: &str, headers: &str, body: &[u8], referrer: O
         }
         Err(e) => t.answer = e.clone(),
     }
-    wire::record(t);
+    if !super::private::on() {
+        wire::record(t);
+    }
     out
 }
 
 /// One request over the network, written down nowhere.
 pub fn exchange(method: &str, address: &str, headers: &str, data: &[u8], referrer: Option<&str>, off: u32, sent: &mut String) -> Result<Reply, String> {
+    let mut body = vec![];
+    let mut r = stream(method, address, headers, data, referrer, off, sent, &mut |_, _, b| {
+        body.extend_from_slice(b);
+        if body.len() > MAX_BODY { Err("That file is too large to show.".into()) } else { Ok(()) }
+    })?;
+    r.body = body;
+    Ok(r)
+}
+
+/// The same, handing over the body as it arrives: `take` gets the status, the kind and the next bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn stream(method: &str, address: &str, headers: &str, data: &[u8], referrer: Option<&str>, off: u32, sent: &mut String, take: &mut dyn FnMut(u32, &str, &[u8]) -> Result<(), String>) -> Result<Reply, String> {
     let (scheme, host, path) = url::split(address).ok_or("That isn't a web address.")?;
     let secure = match scheme {
         "https" => true,
@@ -173,12 +194,13 @@ pub fn exchange(method: &str, address: &str, headers: &str, data: &[u8], referre
         } else {
             address.to_string()
         };
-        let mut body = vec![];
+        let mut size = 0u64;
         let mut chunk = vec![0u8; 65536];
         loop {
             let mut got = 0u32;
             if WinHttpReadData(req.0, chunk.as_mut_ptr() as _, chunk.len() as u32, &mut got) == 0 {
-                if body.is_empty() {
+                // Better part of a picture than none, but a cut-off download is a failure.
+                if size == 0 || size > MAX_BODY as u64 {
                     return Err(why(GetLastError(), name));
                 }
                 break;
@@ -186,12 +208,10 @@ pub fn exchange(method: &str, address: &str, headers: &str, data: &[u8], referre
             if got == 0 {
                 break;
             }
-            body.extend_from_slice(&chunk[..got as usize]);
-            if body.len() > MAX_BODY {
-                return Err("That file is too large to show.".into());
-            }
+            size += got as u64;
+            take(status, &kind, &chunk[..got as usize])?;
         }
-        Ok(Reply { url: last, status, kind, body, head })
+        Ok(Reply { url: last, status, kind, body: vec![], head })
     }
 }
 

@@ -30,7 +30,7 @@ pub fn want(url: String, title: String) {
 }
 
 /// Ask the archive for a copy of this page. With a passphrase, sign in first.
-pub fn save(url: &str, title: &str, key: Option<&str>) -> Outcome {
+pub fn save(url: &str, title: &str, mode: &str, key: Option<&str>) -> Outcome {
     if let Some(k) = key {
         match sign_in(k) {
             Ok(true) => {}
@@ -39,10 +39,10 @@ pub fn save(url: &str, title: &str, key: Option<&str>) -> Outcome {
         }
     }
     let Some(session) = kept() else { return Outcome::NeedKey };
-    let body = format!("{{\"url\":{},\"title\":{},\"mode\":\"page\"}}", quote(url), quote(title));
+    let body = format!("{{\"url\":{},\"title\":{},\"mode\":{}}}", quote(url), quote(title), quote(mode));
     let head = format!("Content-Type: application/json\r\nX-PW-Archive: 1\r\nCookie: pwa={session}\r\n");
     match net::exchange("POST", &format!("{ARCHIVE}/api/fold"), &head, body.as_bytes(), None, OFF, &mut String::new()) {
-        Ok(r) if r.status == 200 && !String::from_utf8_lossy(&r.body).contains("\"refused\"") => Outcome::Said("Saved. PW Archive is making its copy now; look under Captures.".into()),
+        Ok(r) if r.status == 200 && !String::from_utf8_lossy(&r.body).contains("\"refused\"") => Outcome::Said("PW Archive has it and is making its copy now.".into()),
         Ok(r) if r.status == 401 && key.is_none() => Outcome::NeedKey,
         Ok(r) if r.status == 403 || r.status == 200 => Outcome::Said("PW Archive won't save that address.".into()),
         Ok(r) => Outcome::Said(format!("PW Archive couldn't save it (status {}).", r.status)),
@@ -91,7 +91,7 @@ fn file() -> Option<std::path::PathBuf> {
     Some(wire::path()?.join("archive-session"))
 }
 
-fn sealed(data: &[u8], open: bool) -> Option<Vec<u8>> {
+pub fn sealed(data: &[u8], open: bool) -> Option<Vec<u8>> {
     let input = BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
     let mut out = BLOB { cbData: 0, pbData: null_mut() };
     unsafe {
@@ -195,7 +195,7 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
                     if let Some((url, title)) = WANTED.lock().ok().and_then(|mut w| w.take()) {
                         with(|b| {
                             b.say("Saving to PW Archive...".into());
-                            b.archive_as(url, title, Some(key))
+                            b.archive_as(url, title, Some(key), "page")
                         });
                     }
                 }

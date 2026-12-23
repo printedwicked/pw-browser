@@ -85,6 +85,12 @@ extern "system" {
     pub fn PrintWindow(h: H, dc: H, f: u32) -> i32;
     pub fn DestroyWindow(h: H) -> i32;
     pub fn GetForegroundWindow() -> H;
+    pub fn GetCursorPos(p: *mut POINT) -> i32;
+    pub fn GetWindowRect(h: H, r: *mut RECT) -> i32;
+    pub fn CreatePopupMenu() -> H;
+    pub fn AppendMenuW(m: H, f: u32, id: usize, t: *const u16) -> i32;
+    pub fn TrackPopupMenu(m: H, f: u32, x: i32, y: i32, z: i32, h: H, r: *const RECT) -> i32;
+    pub fn DestroyMenu(m: H) -> i32;
     pub fn SystemParametersInfoW(a: u32, n: u32, p: *mut c_void, f: u32) -> i32;
     pub fn FindWindowW(class: *const u16, title: *const u16) -> H;
     pub fn SendMessageTimeoutW(h: H, m: u32, w: usize, l: isize, f: u32, ms: u32, out: *mut usize) -> isize;
@@ -192,6 +198,47 @@ extern "system" {
 extern "system" {
     pub fn LocalFree(p: *mut c_void) -> *mut c_void;
     pub fn GetLocalTime(t: *mut u16);
+}
+
+#[link(name = "comctl32")]
+extern "system" {
+    pub fn InitCommonControls();
+}
+
+#[repr(C)]
+pub struct TVITEM {
+    pub mask: u32,
+    pub item: H,
+    pub state: u32,
+    pub state_mask: u32,
+    pub text: *mut u16,
+    pub text_max: i32,
+    pub image: i32,
+    pub image_on: i32,
+    pub kids: i32,
+    pub param: isize,
+}
+impl Default for TVITEM {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+#[repr(C)]
+pub struct TVINSERT {
+    pub parent: H,
+    pub after: H,
+    pub item: TVITEM,
+}
+/// A tree's notification.
+#[repr(C)]
+pub struct NMTREE {
+    pub hwnd: H,
+    pub from: usize,
+    pub code: u32,
+    pub action: u32,
+    pub old: TVITEM,
+    pub new: TVITEM,
+    pub at: POINT,
 }
 
 #[link(name = "shell32")]

@@ -114,6 +114,9 @@ unsafe fn obey(h: H, line: &str) -> Option<Result<String, String>> {
     if !with(|b| b.driven)? {
         return Some(Err("Claude mode is off. The person at the computer ticks 'Let Claude drive' in the browser's Claude panel.".into()));
     }
+    if super::private::on() {
+        return Some(Err("The browser is in private mode.".into()));
+    }
     let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
     let rest = rest.trim();
     let going = |ok: bool, why: &str| if ok { Ok("going".to_string()) } else { Err(why.to_string()) };

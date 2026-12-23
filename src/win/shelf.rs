@@ -33,6 +33,10 @@ pub fn page(address: &str) -> Option<String> {
             }
             Some(shelf(&arg("q").unwrap_or_default()))
         }
+        "about:bench" => Some(super::bench::page()),
+        "about:pins" => Some(super::bench::pins(arg("u"))),
+        "about:work" => Some(super::work::page(arg("open"))),
+        "about:private" => super::private::page(&arg),
         "about:digest" => Some(digest(arg("listen").is_some())),
         _ => None,
     }
@@ -66,7 +70,7 @@ fn shelf(q: &str) -> String {
     h + "</main>"
 }
 
-fn today() -> String {
+pub fn today() -> String {
     let t = unsafe {
         let mut t = [0u16; 8];
         super::ffi::GetLocalTime(t.as_mut_ptr());
@@ -117,7 +121,7 @@ fn digest(listen: bool) -> String {
         let words: String = std::iter::once("Here is your digest.\r\n".to_string()).chain(items.iter().map(|i| format!("{}.\r\n{}\r\n\r\n", i[1].trim_end_matches('.'), i[2]))).collect();
         let music = std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Music")).filter(|m| m.is_dir()).unwrap_or_else(dir);
         let wav = music.join(format!("Digest {day}.wav"));
-        note = match brain::speak(&words, &wav) {
+        note = match super::speech::to_file(&words, &wav) {
             Ok(()) => {
                 if !QUIET.load(SeqCst) {
                     brain::play(&wav);

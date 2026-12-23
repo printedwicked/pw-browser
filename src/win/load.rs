@@ -12,6 +12,8 @@ pub struct Loaded {
     pub title: String,
     pub dom: Dom,
     pub css: String,
+    /// Video files the page names.
+    pub videos: Vec<String>,
 }
 
 const HOME: &str = include_str!("home.html");
@@ -34,7 +36,9 @@ pub fn load(address: &str) -> Loaded {
         if text.trim().is_empty() {
             return problem(&r.url, "Nothing to show", &format!("The site answered with an empty page (status {}).", r.status));
         }
+        let videos = crate::site::videos(&text, &r.url);
         let mut l = parse(&r.url, text);
+        l.videos = videos;
         // A saved redesign goes in last, before anything is drawn.
         l.css.push_str(&shelf::look(&r.url));
         match refresh(&l.dom).map(|u| url::join(&l.base, &u)).filter(|u| *u != l.url && u.starts_with("http") && hop < 3) {
@@ -68,7 +72,7 @@ fn page(address: &str) -> Result<Reply, String> {
     Ok(r)
 }
 
-fn to_html(r: &Reply) -> Option<String> {
+pub fn to_html(r: &Reply) -> Option<String> {
     let k = r.kind.as_str();
     let head = String::from_utf8_lossy(&r.body[..r.body.len().min(2048)]).to_ascii_lowercase();
     let looks = head.contains("<html") || head.contains("<!doctype") || head.contains("<body") || head.contains("<head");
@@ -137,7 +141,7 @@ fn parse(address: &str, text: String) -> Loaded {
     });
     let title = dom.find_tag("title").first().map(|&t| dom.text_content(t).split_whitespace().collect::<Vec<_>>().join(" ")).filter(|t| !t.is_empty());
     let title = title.unwrap_or_else(|| address.to_string());
-    Loaded { url: address.into(), base, title, dom, css: css.join("\n") }
+    Loaded { url: address.into(), base, title, dom, css: css.join("\n"), videos: vec![] }
 }
 
 /// A stylesheet with its `@import`s written in, two levels deep.

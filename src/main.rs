@@ -12,6 +12,10 @@ fn main() {
         return;
     }
     #[cfg(windows)]
+    if args.get(1).map_or(false, |a| a == "zim") {
+        std::process::exit(pwb::win::grab::command(&args[2..]));
+    }
+    #[cfg(windows)]
     if args.get(1).map_or(false, |a| a == "drive") {
         std::process::exit(pwb::win::drive::command(&args[2..].join(" ")));
     }

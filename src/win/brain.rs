@@ -12,7 +12,7 @@ pub const NOT_SET_UP: &str = "Claude isn't set up on this computer yet. Press \"
 
 fn program() -> Option<PathBuf> {
     let home = PathBuf::from(std::env::var_os("USERPROFILE")?);
-    let mut places = vec![home.join(".local\\bin\\claude.exe")];
+    let mut places = vec![home.join(".local\\bin\\claude.exe"), home.join("AppData\\Local\\Microsoft\\WinGet\\Links\\claude.exe")];
     if let Some(p) = std::env::var_os("PATH") {
         places.extend(std::env::split_paths(&p).map(|d| d.join("claude.exe")));
     }
@@ -81,25 +81,20 @@ pub fn ask(role: &str, input: &str) -> Result<String, String> {
     Ok(out)
 }
 
-/// Open a terminal that installs Claude Code with its official installer, if it's missing, and signs in. Only ever run by
-/// the person pressing the button.
+/// Open a terminal that installs Claude Code through Windows' own package manager, if it's missing, and signs in. Only
+/// ever run by the person pressing the button.
 pub fn set_up() -> Result<(), String> {
-    let steps = "$c = \"$HOME\\.local\\bin\\claude.exe\"; $f = Get-Command claude.exe -ErrorAction SilentlyContinue; if ($f) { $c = $f.Source } elseif (!(Test-Path $c)) { irm https://claude.ai/install.ps1 | iex }; & $c auth login; Write-Host ''; Write-Host 'All set. You can close this window and go back to the browser.'";
-    Command::new("powershell.exe").args(["-NoProfile", "-NoExit", "-Command", steps]).creation_flags(0x10).spawn().map(|_| ()).map_err(|e| format!("Couldn't open a terminal: {e}"))
+    let steps = match program() {
+        Some(p) => format!("/k \"\"{}\" auth login\"", p.display()),
+        None => "/k \"winget install --id Anthropic.ClaudeCode --exact --source winget && \"%LOCALAPPDATA%\\Microsoft\\WinGet\\Links\\claude.exe\" auth login\"".to_string(),
+    };
+    Command::new("cmd.exe").raw_arg(steps).creation_flags(0x10).spawn().map(|_| ()).map_err(|e| format!("Couldn't open a terminal: {e}"))
 }
 
-/// Read text aloud into a sound file with a Windows voice, then play it.
-pub fn speak(text: &str, wav: &std::path::Path) -> Result<(), String> {
-    let txt = wav.with_extension("txt");
-    std::fs::write(&txt, format!("\u{feff}{text}")).map_err(|e| e.to_string())?;
-    let q = |p: &std::path::Path| format!("'{}'", p.display().to_string().replace('\'', "''"));
-    let steps = format!("Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.SetOutputToWaveFile({}); $s.Speak([IO.File]::ReadAllText({})); $s.Dispose()", q(wav), q(&txt));
-    let r = Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &steps]).creation_flags(0x0800_0000).output();
-    let _ = std::fs::remove_file(&txt);
-    match r {
-        Ok(o) if o.status.success() && wav.is_file() => Ok(()),
-        Ok(o) => Err(String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("The Windows voice didn't work.").to_string()),
-        Err(e) => Err(e.to_string()),
+/// Open an address in the everyday browser.
+pub fn browse(u: &str) {
+    if u.starts_with("http://") || u.starts_with("https://") {
+        unsafe { super::ffi::ShellExecuteW(std::ptr::null_mut(), wide("open").as_ptr(), wide(u).as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
     }
 }
 

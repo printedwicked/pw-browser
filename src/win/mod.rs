@@ -1,16 +1,23 @@
 //! The browser window: toolbar, address bar, page, scrolling, links and history.
 
 mod archive;
+mod bench;
 mod brain;
 pub mod drive;
 mod ffi;
+mod frames;
+pub mod grab;
 mod inspect;
 mod load;
+mod map;
 mod net;
 mod panel;
+mod private;
 mod shelf;
+mod speech;
 mod text;
 mod wire;
+mod work;
 
 use crate::color::Rgba;
 use crate::css::Viewport;
@@ -33,6 +40,9 @@ const MSG_READY: u32 = 0x8001;
 const MSG_INSPECT: u32 = 0x8004;
 const MSG_ASK: u32 = 0x8005;
 const MSG_PANEL: u32 = 0x8006;
+const MSG_MAP: u32 = 0x8007;
+const MSG_MENU: u32 = 0x8008;
+const MSG_VIDEO: u32 = 0x8009;
 const TIMER_SAID: usize = 4;
 const TIMER_READING: usize = 5;
 /// Seconds with a page in front of someone before it is remembered.
@@ -51,6 +61,9 @@ enum News {
     AskKey(String, String),
     /// Claude's answer, and the page it was asked about.
     Heard(String, Result<String, String>),
+    Go(String),
+    /// The relief dock's news: words, and the depth map once there is one.
+    Relief(String, Option<Bitmap>),
 }
 
 struct Entry {
@@ -66,6 +79,8 @@ enum Hot {
     Reload,
     Home,
     Save,
+    Video,
+    Map,
     Claude,
     Inspect,
     Thumb,
@@ -110,6 +125,12 @@ struct Browser {
     reading: (u64, u64),
     /// Claude mode: `pwb drive` commands are obeyed only while this is on. Off at every start.
     driven: bool,
+    dock_open: bool,
+    relief: (String, Option<Arc<Bitmap>>),
+    /// A picture pressed on, where, and whether it's being carried.
+    lift: Option<(String, i32, i32, bool)>,
+    /// What was under a right-click: a picture, a link.
+    menu: (Option<String>, Option<String>),
     /// Inspect has opened by itself once this run.
     inspected: bool,
 }
@@ -191,6 +212,10 @@ pub fn run(address: Option<&str>, snap: Option<&str>) {
                 thinking: false,
                 reading: (0, 0),
                 driven: false,
+                dock_open: true,
+                relief: (String::new(), None),
+                lift: None,
+                menu: (None, None),
                 inspected: snap.is_some(),
             })
         });
@@ -199,7 +224,11 @@ pub fn run(address: Option<&str>, snap: Option<&str>) {
             if lesson.is_some() {
                 b.snap = None;
             }
-            b.open(&url::from_typed(if lesson.is_some() { "about:home" } else { address.filter(|a| *a != "panel").unwrap_or("about:home") }));
+            b.open(&url::from_typed(if lesson.is_some() { "about:home" } else { match address {
+                Some("panel") | None => "about:home",
+                Some("map") => "https://printedwicked.com/projects/",
+                Some(a) => a,
+            } }));
         });
         if let (Some(n), Some(path)) = (lesson, snap) {
             inspect::rehearse(n, path);
@@ -215,8 +244,12 @@ pub fn run(address: Option<&str>, snap: Option<&str>) {
         } else {
             shelf::QUIET.store(true, SeqCst);
         }
-        if snap.is_some() && address == Some("panel") {
-            PostMessageW(hwnd, MSG_PANEL, 0, 0);
+        if snap.is_some() {
+            match address {
+                Some("panel") => PostMessageW(hwnd, MSG_PANEL, 0, 0),
+                Some("map") => PostMessageW(hwnd, MSG_MAP, 1, 0),
+                _ => 0,
+            };
         }
         ShowWindow(hwnd, if snap.is_some() { 4 } else { 1 });
         let mut m: MSG = std::mem::zeroed();
@@ -224,7 +257,7 @@ pub fn run(address: Option<&str>, snap: Option<&str>) {
             if panel::takes(&m) {
                 continue;
             }
-            let boxes = [wire::WATCHER.load(SeqCst) as H, archive::ASKING.load(SeqCst) as H];
+            let boxes = [wire::WATCHER.load(SeqCst) as H, archive::ASKING.load(SeqCst) as H, map::OPEN.load(SeqCst) as H];
             if boxes.into_iter().any(|w| !w.is_null() && IsDialogMessageW(w, &mut m) != 0) {
                 continue;
             }
@@ -287,6 +320,12 @@ impl Browser {
             return;
         }
         self.reading.0 += 5;
+        if private::on() {
+            if let Some(p) = self.page.as_ref().filter(|p| p.url.starts_with("http")) {
+                private::visit(url::without_fragment(&p.url), &p.title, 5);
+            }
+            return;
+        }
         // Written at half a minute, then once a minute.
         if self.reading.0 == READ || (self.reading.0 > READ && self.reading.0 - self.reading.1 >= 60) {
             if let Some(e) = self.entry() {
@@ -298,19 +337,225 @@ impl Browser {
 
     /// Put this page on the shelf.
     fn keep(&mut self, note: &str) -> bool {
+        if private::on() {
+            return false;
+        }
         let Some(e) = self.entry() else { return false };
         memory::add(&shelf::dir(), memory::Entry { kept: true, note: note.to_string(), ..e }).is_ok()
     }
 
     /// The Save button: on the shelf at once, and a full copy in PW Archive, which fetches the page itself.
     fn keep_and_archive(&mut self) {
+        if private::on() {
+            let page = self.page.as_ref().filter(|p| p.url.starts_with("http")).map(|p| (p.url.clone(), p.title.clone()));
+            return self.say(page.map_or("Open a page first, then press Pin.", |(u, t)| {
+                private::pin(&u, &t);
+                "Pinned."
+            }).into());
+        }
         if !self.keep("") {
             return self.say("Open a web page first, then press Save.".into());
         }
         let Some(p) = &self.page else { return };
         let (url, title) = (p.url.clone(), p.title.clone());
         self.say("Kept on your shelf. Sending a full copy to PW Archive...".into());
-        self.archive_as(url, title, None);
+        self.archive_as(url, title, None, "page");
+    }
+
+    // ---- private mode
+
+    fn flip_private(&mut self) {
+        let on = !private::on();
+        private::ON.store(on, SeqCst);
+        // Neither side's pages stay behind in the other's back button.
+        self.history.clear();
+        self.at = 0;
+        self.pictures.clear();
+        self.scaled.clear();
+        self.page = None;
+        self.view = None;
+        self.styles = None;
+        self.said.clear();
+        self.open(if on { "about:private" } else { "about:home" });
+        if on {
+            private::work();
+        }
+    }
+
+    // ---- pictures and videos
+
+    fn image_at(&self, x: i32, y: i32) -> Option<String> {
+        if y < self.top() || x >= self.size.0 - self.px(12.0) {
+            return None;
+        }
+        let s = self.scale();
+        let (px, py) = (x as f32 / s + self.scroll.0, (y - self.top()) as f32 / s + self.scroll.1);
+        let p = self.page.as_ref()?;
+        let hit = |i: &&layout::Item| i.r.contains(px, py) && i.clip.map_or(true, |c| c.contains(px, py)) && i.r.w > 24.0 && i.r.h > 24.0;
+        self.view.as_ref()?.items.iter().rev().filter(hit).find_map(|i| if let Paint::Image { src, .. } = &i.paint { Some(url::join(&p.base, src)) } else { None })
+    }
+
+    /// Do something slow off the window's thread. What it returns is said at the bottom of the window.
+    fn away(&self, f: impl FnOnce(&dyn Fn(News)) -> String + Send + 'static) {
+        let (tx, hwnd) = (self.tx.clone(), self.hwnd as usize);
+        std::thread::spawn(move || {
+            let send = |n: News| {
+                let _ = tx.send(n);
+                unsafe { PostMessageW(hwnd as H, MSG_READY, 0, 0) };
+            };
+            let last = f(&send);
+            if !last.is_empty() {
+                send(News::Said(last));
+            }
+        });
+    }
+
+    fn take_videos(&mut self, list: Vec<String>) {
+        let (page, title) = self.page.as_ref().map_or(Default::default(), |p| (p.url.clone(), p.title.clone()));
+        if private::on() {
+            for v in &list {
+                private::later(v, &page, &title);
+            }
+            return self.say(format!("{} in line. It'll be ready on your private page.", list.len()));
+        }
+        self.say("Getting the video...".into());
+        self.away(move |send| {
+            let mut last = String::new();
+            for v in &list {
+                last = grab::video(v, &page, &|s| send(News::Said(s))).unwrap_or_else(|e| e);
+                send(News::Said(last.clone()));
+            }
+            last
+        });
+    }
+
+    fn relieve(&mut self, src: String) {
+        if private::on() {
+            return self.say("The relief dock is off in private mode.".into());
+        }
+        let from = self.here();
+        self.relief = ("Starting".into(), None);
+        self.dock_open = true;
+        self.redraw();
+        self.away(move |send| {
+            match bench::relief(&src, &from, &|s| send(News::Relief(s.into(), None))) {
+                Ok(p) => {
+                    send(News::Relief("Done. Click to see it.".into(), Some(p)));
+                    "Depth map ready. It's on the bench, and the 16-bit file is in Pictures.".into()
+                }
+                Err(e) => {
+                    send(News::Relief("That didn't work".into(), None));
+                    e
+                }
+            }
+        });
+    }
+
+    /// The relief dock: bottom right of the page, or folded to a tab.
+    fn dock(&self) -> Option<Px> {
+        if private::on() || self.size.0 < self.px(500.0) {
+            return None;
+        }
+        let (w, h) = if self.dock_open { (self.px(200.0), self.px(172.0)) } else { (self.px(92.0), self.px(28.0)) };
+        let (r, b) = (self.size.0 - self.px(24.0), self.size.1 - self.px(14.0));
+        Some(Px(r - w, b - h, r, b))
+    }
+
+    fn in_dock(&self, x: i32, y: i32) -> bool {
+        self.dock().map_or(false, |d| x >= d.0 && x < d.2 && y >= d.1 && y < d.3)
+    }
+
+    fn paint_dock(&self, c: &mut Canvas, dc: H, gdi: &mut Gdi) {
+        let Some(d) = self.dock() else { return };
+        let all = Px(0, 0, self.size.0, self.size.1);
+        let carrying = self.lift.as_ref().map_or(false, |l| l.3);
+        c.fill(d, all, Rgba(28, 25, 21, 245), self.dpi * 8.0);
+        c.border(d, all, [if carrying { 3.0 } else { 1.0 }; 4], [if carrying { BRASS } else { Rgba(110, 90, 56, 255) }; 4], self.dpi * 8.0);
+        let head = d.1 + self.px(28.0);
+        let body = Px(d.0 + self.px(8.0), head, d.2 - self.px(8.0), d.3 - self.px(26.0));
+        if let (true, Some(p)) = (self.dock_open, &self.relief.1) {
+            let f = raster::fitted(body, p.w, p.h, layout::Fit::Contain);
+            let (w, h) = ((f.2 - f.0).max(1) as usize, (f.3 - f.1).max(1) as usize);
+            c.picture(&raster::scale(p, w, h), f.0, f.1, f, all, 0.0);
+        }
+        unsafe { GdiFlush() };
+        let clip = RECT { left: d.0, top: d.1, right: d.2, bottom: d.3 };
+        let bold = Font { family: "Segoe UI".into(), size10: 130, weight: 600, italic: false };
+        let small = Font { family: "Segoe UI".into(), size10: 120, weight: 400, italic: false };
+        gdi.draw(dc, if self.dock_open { "Relief" } else { "Relief  +" }, &bold, BRASS, d.0 + self.px(12.0), d.1 + self.px(5.0), clip);
+        if self.dock_open {
+            gdi.draw(dc, "\u{2013}", &bold, BRASS, d.2 - self.px(22.0), d.1 + self.px(4.0), clip);
+            if self.relief.0.is_empty() {
+                gdi.draw(dc, "Drop a picture here", &small, Rgba(200, 188, 168, 255), d.0 + self.px(44.0), d.1 + self.px(72.0), clip);
+                gdi.draw(dc, "for its depth map", &small, Rgba(200, 188, 168, 255), d.0 + self.px(50.0), d.1 + self.px(90.0), clip);
+            } else {
+                gdi.draw(dc, &self.relief.0, &small, Rgba(200, 188, 168, 255), d.0 + self.px(12.0), d.3 - self.px(23.0), clip);
+            }
+        }
+    }
+
+    /// Follow a choice from a menu. The numbers are the menu's own.
+    fn chose(&mut self, n: usize) {
+        let from = self.here();
+        let (img, link) = std::mem::take(&mut self.menu);
+        let title = self.page.as_ref().map_or(String::new(), |p| p.title.clone());
+        match n {
+            1 => {
+                if let Some(i) = img {
+                    self.relieve(i)
+                }
+            }
+            2 => {
+                if let Some(i) = img {
+                    self.away(move |_| bench::save_picture(&i, &from).unwrap_or_else(|e| e))
+                }
+            }
+            3 => brain::browse(&link.unwrap_or(from)),
+            4 => {
+                if let Some(l) = link {
+                    private::later(&l, &from, "");
+                    self.say("In line. It'll be ready on your private page.".into());
+                }
+            }
+            5 => {
+                if let Some((scheme, host, _)) = url::split(&from) {
+                    private::pin(&format!("{scheme}://{host}/"), host);
+                    self.say("Site pinned.".into());
+                }
+            }
+            6 => {
+                let list = self.page.as_ref().map_or(vec![], |p| p.videos.clone());
+                self.take_videos(list);
+            }
+            7 => {
+                if private::on() {
+                    private::later(&from, &from, &title);
+                    return self.say("In line. It'll be ready on your private page.".into());
+                }
+                self.say("Asking PW Archive for the video...".into());
+                self.archive_as(from, title, None, "media");
+            }
+            100.. if n < 1000 => {
+                let all = bench::blanks();
+                let on: Vec<_> = if n == 999 { all } else { all.get(n - 100).cloned().into_iter().collect() };
+                if let Some(i) = img.filter(|_| !on.is_empty()) {
+                    self.say("Making the mock-up...".into());
+                    self.away(move |send| match bench::mock(&i, &from, &on) {
+                        Ok(()) => {
+                            send(News::Go("about:bench".into()));
+                            String::new()
+                        }
+                        Err(e) => e,
+                    });
+                }
+            }
+            1000.. => {
+                if let Some(v) = self.page.as_ref().and_then(|p| p.videos.get(n - 1000).cloned()) {
+                    self.take_videos(vec![v]);
+                }
+            }
+            _ => {}
+        }
     }
 
     // ---- looks
@@ -362,6 +607,10 @@ impl Browser {
 
     /// Something the owner typed in the panel.
     fn tell(&mut self, said: &str) {
+        if private::on() {
+            self.chat.push((false, "I'm switched off in private mode. I can't see the page.".into()));
+            return self.reply("Press Ctrl+Shift+H to come back.".into());
+        }
         self.chat.push((true, said.to_string()));
         let low = said.to_lowercase();
         let low = low.trim_end_matches(['.', '!']);
@@ -453,10 +702,10 @@ impl Browser {
         self.reply(say);
     }
 
-    fn archive_as(&self, url: String, title: String, key: Option<String>) {
+    fn archive_as(&self, url: String, title: String, key: Option<String>, mode: &'static str) {
         let (tx, hwnd) = (self.tx.clone(), self.hwnd as usize);
         std::thread::spawn(move || {
-            let _ = tx.send(match archive::save(&url, &title, key.as_deref()) {
+            let _ = tx.send(match archive::save(&url, &title, mode, key.as_deref()) {
                 archive::Outcome::Said(s) => News::Said(s),
                 archive::Outcome::NeedKey => News::AskKey(url, title),
             });
@@ -559,7 +808,10 @@ impl Browser {
                     self.pictures.clear();
                     self.scaled.clear();
                     self.styles = None;
-                    let title = if p.url == "about:home" { "pwb".to_string() } else { format!("{} - pwb", p.title) };
+                    if private::on() && p.url.starts_with("http") {
+                        private::visit(url::without_fragment(&p.url), &p.title, 0);
+                    }
+                    let title = if p.url == "about:home" || private::on() { "pwb".to_string() } else { format!("{} - pwb", p.title) };
                     unsafe { SetWindowTextW(self.hwnd, wide(&title).as_ptr()) };
                     self.page = Some(p);
                     self.scroll = (0.0, self.history[self.at].scroll);
@@ -574,12 +826,17 @@ impl Browser {
                     self.show_address();
                     self.label_look();
                     // The owner's own sites open with Inspect showing.
-                    if !self.inspected && self.is_mine() {
+                    if !self.inspected && !private::on() && self.is_mine() {
                         self.inspected = true;
                         unsafe { PostMessageW(self.hwnd, MSG_INSPECT, 1, 0) };
                     }
                 }
                 News::Said(s) => self.say(s),
+                News::Go(a) => self.open(&a),
+                News::Relief(s, p) => {
+                    self.relief = (s, p.map(Arc::new).or(self.relief.1.take()));
+                    self.redraw();
+                }
                 News::Heard(page, r) => self.heard(&page, r),
                 News::AskKey(..) if archive::DECLINED.load(SeqCst) => self.say("Kept on your shelf.".into()),
                 News::AskKey(url, title) => {
@@ -718,7 +975,9 @@ impl Browser {
             Hot::Back => (self.px(8.0), s),
             Hot::Forward => (self.px(46.0), s),
             Hot::Reload => (self.px(84.0), s),
-            Hot::Save => right(240.0, 62.0),
+            Hot::Save => right(368.0, 58.0),
+            Hot::Video => right(304.0, 62.0),
+            Hot::Map => right(236.0, 58.0),
             Hot::Claude => right(172.0, 74.0),
             Hot::Inspect => right(92.0, 80.0),
             _ => (self.px(122.0), s),
@@ -729,7 +988,7 @@ impl Browser {
 
     fn field(&self) -> Px {
         let y = self.px(7.0);
-        Px(self.px(168.0), y, (self.size.0 - self.px(250.0)).max(self.px(220.0)), self.top() - y)
+        Px(self.px(168.0), y, (self.size.0 - self.px(378.0)).max(self.px(220.0)), self.top() - y)
     }
 
     fn thumb(&self) -> Option<Px> {
@@ -915,10 +1174,12 @@ impl Browser {
             gdi.draw(dc, g, &glyphs, color, (r.0 + r.2 - s) / 2, (r.1 + r.3 - s) / 2, k);
         }
         // Brass edge: one of the owner's sites. Any other site is locked down.
-        if self.is_mine() {
+        if private::on() {
+            c.border(f, all, [1.0; 4], [Rgba(150, 110, 170, 255); 4], (f.3 - f.1) as f32 / 2.0);
+        } else if self.is_mine() {
             c.border(f, all, [1.0; 4], [BRASS; 4], (f.3 - f.1) as f32 / 2.0);
         }
-        for (b, word, on) in [(Hot::Save, "Save", false), (Hot::Claude, if self.driven { "Driving" } else { "Claude" }, self.driven || !panel::hwnd().is_null()), (Hot::Inspect, "Inspect", false)] {
+        for (b, word, on) in [(Hot::Save, if private::on() { "Pin" } else { "Save" }, false), (Hot::Video, "Video", self.page.as_ref().map_or(false, |p| !p.videos.is_empty())), (Hot::Map, "Map", false), (Hot::Claude, if self.driven { "Driving" } else { "Claude" }, self.driven || !panel::hwnd().is_null()), (Hot::Inspect, "Inspect", false)] {
             let r = self.button(b);
             if on {
                 c.fill(r, all, BRASS, self.dpi * 6.0);
@@ -933,6 +1194,8 @@ impl Browser {
             let tw = (crate::layout::Metrics::width(&mut gdi, word, &f) * self.dpi) as i32;
             gdi.draw(dc, word, &f, if on { BG } else { BRASS }, (r.0 + r.2 - tw) / 2, r.1 + self.px(8.0), RECT { left: r.0, top: r.1, right: r.2, bottom: r.3 });
         }
+        unsafe { GdiFlush() };
+        self.paint_dock(c, dc, &mut gdi);
         let note = match (&self.link, self.loading) {
             (Some(l), _) => l.clone(),
             (None, true) => "Loading...".into(),
@@ -975,10 +1238,23 @@ impl Browser {
             self.clamp();
             return self.redraw();
         }
+        if let Some(l) = &mut self.lift {
+            if !l.3 && (x - l.1).abs().max((y - l.2).abs()) > 8 {
+                l.3 = true;
+                self.press = None;
+                self.dock_open = true;
+                unsafe { SetCapture(self.hwnd) };
+                self.redraw();
+            }
+            if self.lift.as_ref().map_or(false, |l| l.3) {
+                unsafe { SetCursor(LoadCursorW(null_mut(), if self.in_dock(x, y) { 32649 } else { 32646 } as *const u16)) };
+                return;
+            }
+        }
         let hit = |b: Px| x >= b.0 && x < b.2 && y >= b.1 && y < b.3;
-        let hot = [Hot::Back, Hot::Forward, Hot::Reload, Hot::Home, Hot::Save, Hot::Claude, Hot::Inspect].into_iter().find(|b| hit(self.button(*b)));
+        let hot = [Hot::Back, Hot::Forward, Hot::Reload, Hot::Home, Hot::Save, Hot::Video, Hot::Map, Hot::Claude, Hot::Inspect].into_iter().find(|b| hit(self.button(*b)));
         let hot = hot.or(self.thumb().filter(|t| hit(*t)).map(|_| Hot::Thumb)).unwrap_or(Hot::None);
-        let link = self.link_at(x, y);
+        let link = self.link_at(x, y).filter(|_| !self.in_dock(x, y));
         unsafe { SetCursor(LoadCursorW(null_mut(), if link.is_some() { 32649 } else { 32512 } as *const u16)) };
         if hot != self.hot || link != self.link {
             self.hot = hot;
@@ -1003,7 +1279,13 @@ impl Browser {
                 self.remember();
                 self.start();
             }
-            Hot::Home => self.open("about:home"),
+            Hot::Home => self.open(if private::on() { "about:private" } else { "about:home" }),
+            Hot::Map => unsafe {
+                PostMessageW(self.hwnd, MSG_MAP, 0, 0);
+            },
+            Hot::Video => unsafe {
+                PostMessageW(self.hwnd, MSG_VIDEO, 0, 0);
+            },
             Hot::Save => self.keep_and_archive(),
             Hot::Claude => unsafe {
                 PostMessageW(self.hwnd, MSG_PANEL, 1, 0);
@@ -1016,7 +1298,16 @@ impl Browser {
                 self.drag = Some((y, self.scroll.1));
                 unsafe { SetCapture(self.hwnd) };
             }
+            Hot::None if self.in_dock(x, y) => {
+                if y < self.dock().map_or(0, |d| d.1) + self.px(28.0) || !self.dock_open {
+                    self.dock_open = !self.dock_open;
+                    self.redraw();
+                } else if self.relief.1.is_some() {
+                    self.open("about:bench");
+                }
+            }
             Hot::None => {
+                self.lift = self.image_at(x, y).map(|i| (i, x, y, false));
                 if x >= self.size.0 - self.px(12.0) && y > self.top() {
                     let page = self.viewport().height * 0.9;
                     let up = self.thumb().map_or(false, |t| y < t.1);
@@ -1030,6 +1321,13 @@ impl Browser {
     fn up(&mut self, x: i32, y: i32) {
         if self.drag.take().is_some() {
             unsafe { ReleaseCapture() };
+            return self.redraw();
+        }
+        if let Some((src, _, _, true)) = self.lift.take() {
+            unsafe { ReleaseCapture() };
+            if self.in_dock(x, y) {
+                self.relieve(src);
+            }
             return self.redraw();
         }
         let link = self.link_at(x, y);
@@ -1054,6 +1352,10 @@ impl Browser {
             },
             (0x7B, ..) => unsafe {
                 PostMessageW(self.hwnd, MSG_INSPECT, 0, 0);
+            },
+            (0x48, true, _) if shift => self.flip_private(),
+            (0x4D, true, _) => unsafe {
+                PostMessageW(self.hwnd, MSG_MAP, 0, 0);
             },
             (0x53, true, _) => self.keep_and_archive(),
             (0x71, ..) => unsafe {
@@ -1181,7 +1483,7 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
         // Smallest window
         0x24 => {
             let p = l as *mut POINT;
-            *p.add(3) = POINT { x: 760, y: 420 };
+            *p.add(3) = POINT { x: 860, y: 460 };
             return 0;
         }
         0x0200 => {
@@ -1262,6 +1564,35 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
             panel::toggle(h, w == 1);
             return 0;
         }
+        MSG_MAP => {
+            if let Some(u) = with(|b| b.here()).filter(|u| u.starts_with("http")) {
+                map::open(h, &u, w == 1);
+            } else if w != 1 {
+                with(|b| b.say("Open a site first, then press Map.".into()));
+            } else {
+                // A picture run asks before the page is in.
+                map::open(h, "https://printedwicked.com/projects/", true);
+            }
+            return 0;
+        }
+        0x0205 => {
+            let (x, y) = point(l);
+            with(|b| {
+                b.lift = None;
+                b.menu = (b.image_at(x, y), b.link_at(x, y).filter(|l| l.starts_with("http")));
+            });
+            bench::learn_blanks();
+            PostMessageW(h, MSG_MENU, 0, 0);
+            return 0;
+        }
+        MSG_MENU => {
+            menu(h, false);
+            return 0;
+        }
+        MSG_VIDEO => {
+            menu(h, true);
+            return 0;
+        }
         MSG_ASK => {
             archive::ask(h);
             return 0;
@@ -1304,6 +1635,68 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
         _ => {}
     }
     DefWindowProcW(h, m, w, l)
+}
+
+/// The right-click menu, or the Video button's.
+unsafe fn menu(h: H, videos: bool) {
+    let Some((img, link, films, web)) = with(|b| (b.menu.0.is_some(), b.menu.1.is_some(), b.page.as_ref().map_or(vec![], |p| p.videos.clone()), b.here().starts_with("http"))) else { return };
+    let m = CreatePopupMenu();
+    let add = |id: usize, t: &str| {
+        // Ampersands would underline the next letter.
+        AppendMenuW(m, if id == 0 { 0x0800 } else { 0 }, id, if t.is_empty() { null() } else { wide(&t.replace('&', "&&")).as_ptr() });
+    };
+    let line = || AppendMenuW(m, 0x0800, 0, null());
+    let secret = private::on();
+    if videos {
+        for (i, v) in films.iter().take(20).enumerate() {
+            add(1000 + i, &format!("{}   ({})", bench::tidy_name(v), url::split(v).map_or("", |x| x.1)));
+        }
+        if films.len() > 1 {
+            add(6, &format!("All {} of them", films.len()));
+        }
+        if !films.is_empty() {
+            line();
+        }
+        if web {
+            add(7, if secret { "Watch this page later" } else { "Send this page to the Vault (YouTube and most others)" });
+        }
+    } else {
+        if img && !secret {
+            add(1, "Make a relief from this picture");
+            let blanks = bench::blanks();
+            for (i, b) in blanks.iter().take(80).enumerate() {
+                add(100 + i, &format!("Put it on: {}", b.label));
+            }
+            if blanks.len() > 1 {
+                add(999, "Put it on all of them");
+            }
+            if blanks.is_empty() {
+                AppendMenuW(m, 0x0003, 0, wide("Loading your blanks. Right-click again in a moment.").as_ptr());
+            }
+            line();
+        }
+        if img {
+            add(2, "Save picture");
+        }
+        if secret {
+            if link {
+                add(4, "Watch later");
+            }
+            if web {
+                add(5, "Pin this site");
+            }
+        }
+        if link || web {
+            add(3, if link { "Open link in my other browser" } else { "Open page in my other browser" });
+        }
+    }
+    let mut p = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut p);
+    let n = TrackPopupMenu(m, 0x0100, p.x, p.y, 0, h, null());
+    DestroyMenu(m);
+    if n > 0 {
+        with(|b| b.chose(n as usize));
+    }
 }
 
 unsafe extern "system" fn edit_box(h: H, m: u32, w: usize, l: isize) -> isize {
