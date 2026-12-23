@@ -55,6 +55,7 @@ extern "system" {
     pub fn CreateWindowExW(ex: u32, class: *const u16, name: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: H, menu: H, inst: H, param: *const c_void) -> H;
     pub fn DefWindowProcW(h: H, m: u32, w: usize, l: isize) -> isize;
     pub fn CallWindowProcW(p: isize, h: H, m: u32, w: usize, l: isize) -> isize;
+    pub fn GetWindowLongPtrW(h: H, i: i32) -> isize;
     pub fn SetWindowLongPtrW(h: H, i: i32, v: isize) -> isize;
     pub fn GetMessageW(m: *mut MSG, h: H, a: u32, b: u32) -> i32;
     pub fn TranslateMessage(m: *const MSG) -> i32;
@@ -85,6 +86,8 @@ extern "system" {
     pub fn PrintWindow(h: H, dc: H, f: u32) -> i32;
     pub fn DestroyWindow(h: H) -> i32;
     pub fn GetForegroundWindow() -> H;
+    pub fn ClientToScreen(h: H, p: *mut POINT) -> i32;
+    pub fn GetParent(h: H) -> H;
     pub fn GetCursorPos(p: *mut POINT) -> i32;
     pub fn GetWindowRect(h: H, r: *mut RECT) -> i32;
     pub fn CreatePopupMenu() -> H;

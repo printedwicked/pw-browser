@@ -37,6 +37,10 @@ pub fn page(address: &str) -> Option<String> {
         "about:pins" => Some(super::bench::pins(arg("u"))),
         "about:work" => Some(super::work::page(arg("open"))),
         "about:private" => super::private::page(&arg),
+        "about:signout" => {
+            super::cookies::clear();
+            Some(format!("<!doctype html><title>Signed out</title>{STYLE}<main><h1>Signed out</h1><p>Every saved sign-in for your own sites is gone from this browser.</p></main>"))
+        }
         "about:digest" => Some(digest(arg("listen").is_some())),
         _ => None,
     }

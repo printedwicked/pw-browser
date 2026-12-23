@@ -267,6 +267,7 @@ pub fn check(address: &str) -> i32 {
     std::env::set_var("PWB_HOME", &home);
     let wav = home.join("voice.wav");
     println!("voice: {:?}, {} bytes", super::speech::to_file("Here is your digest. Two pages today.", &wav), std::fs::metadata(&wav).map_or(0, |m| m.len()));
+    println!("hello ready: {}", super::hello::ready());
     ON.store(true, SeqCst);
     pin("https://example.com/", "Example");
     visit("https://example.com/", "Example", 0);

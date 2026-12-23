@@ -4,6 +4,7 @@ use super::net::{self, Reply};
 use super::{shelf, wire};
 use crate::dom::{Dom, NodeId};
 use crate::{html, url};
+use std::ops::Add;
 
 pub struct Loaded {
     pub url: String,
@@ -16,9 +17,12 @@ pub struct Loaded {
     pub videos: Vec<String>,
 }
 
+/// A form on its way: the kind of body, the body, and the page it was on.
+pub type Form = (String, Vec<u8>, String);
+
 const HOME: &str = include_str!("home.html");
 
-pub fn load(address: &str) -> Loaded {
+pub fn load(address: &str, mut form: Option<Form>) -> Loaded {
     let mut address = address.to_string();
     for hop in 0..4 {
         if address == "about:home" {
@@ -27,7 +31,7 @@ pub fn load(address: &str) -> Loaded {
         if let Some(html) = shelf::page(&address) {
             return parse(&address, html);
         }
-        let r = match page(&address) {
+        let r = match page(&address, form.take()) {
             Ok(r) => r,
             Err(e) => return problem(&address, "This page didn't load", &e),
         };
@@ -50,16 +54,23 @@ pub fn load(address: &str) -> Loaded {
 }
 
 /// Fetch a page. In hold mode, pages on the owner's own sites wait in the Inspect window on the way out and on the way in.
-fn page(address: &str) -> Result<Reply, String> {
+fn page(address: &str, form: Option<Form>) -> Result<Reply, String> {
     if !wire::HOLD.load(std::sync::atomic::Ordering::SeqCst) || !wire::mine(address) {
-        return net::fetch(address, None);
+        return match form {
+            Some((kind, body, from)) => net::post(address, &kind, &body, &from),
+            None => net::fetch(address, None),
+        };
     }
-    let text = wire::hold(false, net::plain(address)).ok_or("You dropped this request, so it was never sent.")?;
+    let plain = match &form {
+        Some((kind, body, _)) => format!("POST {}Content-Type: {kind}\n\n{}", &net::plain(address)[4..].trim_end_matches('\n').to_string().add("\n"), String::from_utf8_lossy(body)),
+        None => net::plain(address),
+    };
+    let text = wire::hold(false, plain).ok_or("You dropped this request, so it was never sent.")?;
     let raw = wire::read_request(&text)?;
     if !wire::mine(&raw.url) {
         return Err("The held request was pointed at a site that isn't on your My sites list, so it wasn't sent.".into());
     }
-    let mut r = net::send(&raw.method, &raw.url, &raw.headers, raw.body.as_bytes(), None, 0)?;
+    let mut r = net::send(&raw.method, &raw.url, &raw.headers, raw.body.as_bytes(), form.as_ref().map(|f| f.2.as_str()), form.as_ref().map_or(true, |f| crate::jar::same_site(&f.2, &raw.url)), false)?;
     if r.kind.contains("text") {
         let shown = format!("{}\r\n\r\n{}", r.head.trim_end(), String::from_utf8_lossy(&r.body));
         let back = wire::hold(true, shown.clone()).ok_or("You dropped this answer, so the page isn't shown.")?;

@@ -399,7 +399,7 @@ unsafe fn send(h: H) {
     EnableWindow(GetDlgItem(h, SEND), 0);
     put(h, ANSWER, "Waiting for the answer...");
     std::thread::spawn(move || {
-        let _ = net::send(&raw.method, &raw.url, &raw.headers, raw.body.as_bytes(), None, net::NO_REDIRECTS);
+        let _ = net::send(&raw.method, &raw.url, &raw.headers, raw.body.as_bytes(), None, true, true);
     });
 }
 

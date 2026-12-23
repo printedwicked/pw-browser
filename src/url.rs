@@ -67,6 +67,9 @@ pub fn from_typed(text: &str) -> String {
     if t == "shelf" || t == "digest" {
         return format!("about:{t}");
     }
+    if t.eq_ignore_ascii_case("sign out") {
+        return "about:signout".into();
+    }
     if t == "bench" || t == "pins" || t == "work" {
         return format!("about:{t}");
     }

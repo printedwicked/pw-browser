@@ -3,10 +3,12 @@
 mod archive;
 mod bench;
 mod brain;
+mod cookies;
 pub mod drive;
 mod ffi;
 mod frames;
 pub mod grab;
+mod hello;
 mod inspect;
 mod load;
 mod map;
@@ -24,7 +26,7 @@ use crate::css::Viewport;
 use crate::layout::{self, Font, Item, Page, Paint, Rect};
 use crate::raster::{self, Bitmap, Canvas, Px};
 use crate::style::{self, Styles};
-use crate::{memory, reader, talk, url};
+use crate::{form, memory, reader, talk, url};
 use ffi::*;
 use load::Loaded;
 use std::cell::RefCell;
@@ -36,6 +38,7 @@ use std::sync::{Arc, Mutex};
 use text::Gdi;
 
 const BAR: f32 = 48.0;
+const TABS: f32 = 36.0;
 const MSG_READY: u32 = 0x8001;
 const MSG_INSPECT: u32 = 0x8004;
 const MSG_ASK: u32 = 0x8005;
@@ -43,6 +46,9 @@ const MSG_PANEL: u32 = 0x8006;
 const MSG_MAP: u32 = 0x8007;
 const MSG_MENU: u32 = 0x8008;
 const MSG_VIDEO: u32 = 0x8009;
+const MSG_TYPED: u32 = 0x800A;
+const MSG_TYPE: u32 = 0x800B;
+const MSG_CHOOSE: u32 = 0x800C;
 const TIMER_SAID: usize = 4;
 const TIMER_READING: usize = 5;
 /// Seconds with a page in front of someone before it is remembered.
@@ -66,6 +72,7 @@ enum News {
     Relief(String, Option<Bitmap>),
 }
 
+#[derive(Clone)]
 struct Entry {
     url: String,
     scroll: f32,
@@ -83,7 +90,27 @@ enum Hot {
     Map,
     Claude,
     Inspect,
+    Tab(usize),
+    Shut(usize),
+    NewTab,
     Thumb,
+}
+
+/// One tab's page and history. The tab in front keeps its own in the browser itself.
+#[derive(Default)]
+struct Tab {
+    ticket: u64,
+    loading: bool,
+    left: usize,
+    page: Option<Box<Loaded>>,
+    styles: Option<(u32, Styles)>,
+    view: Option<Page>,
+    pictures: HashMap<String, Arc<Bitmap>>,
+    scaled: HashMap<(String, usize, usize), Arc<Bitmap>>,
+    history: Vec<Entry>,
+    at: usize,
+    scroll: (f32, f32),
+    goto: Option<String>,
 }
 
 struct Browser {
@@ -99,6 +126,18 @@ struct Browser {
     back: Option<(H, H, *mut u32, i32, i32)>,
     tx: Sender<News>,
     rx: Receiver<News>,
+    /// Every tab in order; the one in front is an empty stand-in while its real self is in the fields below.
+    tabs: Vec<Tab>,
+    front: usize,
+    /// The everyday tabs, set aside while private mode is on.
+    aside: Option<(Vec<Tab>, usize)>,
+    shut: Vec<String>,
+    /// The last ticket handed out. Every load in every tab has its own.
+    tickets: u64,
+    /// The box being typed in: which control, and its window.
+    typing: Option<(usize, H)>,
+    /// A form about to be sent.
+    form: Option<load::Form>,
     ticket: u64,
     loading: bool,
     left: usize,
@@ -115,6 +154,8 @@ struct Browser {
     hot: Hot,
     link: Option<String>,
     press: Option<String>,
+    /// The control the mouse went down on.
+    held: Option<usize>,
     drag: Option<(i32, f32)>,
     snap: Option<String>,
     /// A snapshot run that first does something by hand: `drag`, `mock` or `map`.
@@ -151,7 +192,7 @@ pub fn run(address: Option<&str>, snap: Option<&str>) {
         let lesson = address.and_then(|a| a.strip_prefix("lesson:")).and_then(|n| n.parse::<usize>().ok()).filter(|_| snap.is_some());
         wire::load_sites();
         // `drag:`, `mock:` or `map:` before an address does that to the page before the picture is taken.
-        let (act, address) = match address.and_then(|a| a.split_once(':')).filter(|a| snap.is_some() && ["drag", "mock", "map"].contains(&a.0)) {
+        let (act, address) = match address.and_then(|a| a.split_once(':')).filter(|a| snap.is_some() && ["drag", "mock", "map", "form", "tabs"].contains(&a.0)) {
             Some((a, rest)) => (a.to_string(), Some(rest)),
             None => (String::new(), address),
         };
@@ -196,6 +237,13 @@ pub fn run(address: Option<&str>, snap: Option<&str>) {
                 back: None,
                 tx,
                 rx,
+                tabs: vec![Tab::default()],
+                front: 0,
+                aside: None,
+                shut: vec![],
+                tickets: 0,
+                typing: None,
+                form: None,
                 ticket: 0,
                 loading: false,
                 left: 0,
@@ -212,6 +260,7 @@ pub fn run(address: Option<&str>, snap: Option<&str>) {
                 hot: Hot::None,
                 link: None,
                 press: None,
+                held: None,
                 drag: None,
                 snap: snap.map(str::to_string),
                 act: act.clone(),
@@ -282,7 +331,7 @@ impl Browser {
         (v * self.dpi).round() as i32
     }
     fn top(&self) -> i32 {
-        self.px(BAR)
+        self.px(BAR + TABS)
     }
     /// Screen pixels per CSS pixel on the page.
     fn scale(&self) -> f32 {
@@ -373,16 +422,25 @@ impl Browser {
     fn flip_private(&mut self) {
         let on = !private::on();
         private::ON.store(on, SeqCst);
-        // Neither side's pages stay behind in the other's back button.
-        self.history.clear();
-        self.at = 0;
-        self.pictures.clear();
-        self.scaled.clear();
-        self.page = None;
-        self.view = None;
-        self.styles = None;
         self.said.clear();
-        self.open(if on { "about:private" } else { "about:home" });
+        self.stop_typing();
+        self.park();
+        if on {
+            // The everyday tabs wait out of sight.
+            self.aside = Some((std::mem::replace(&mut self.tabs, vec![Tab::default()]), self.front));
+            self.front = 0;
+            self.unpark(0);
+            self.open("about:private");
+        } else {
+            cookies::drop_secret();
+            let (tabs, front) = self.aside.take().unwrap_or((vec![Tab::default()], 0));
+            self.tabs = tabs;
+            self.unpark(front);
+            if self.history.is_empty() {
+                self.open("about:home");
+            }
+            self.refresh_front();
+        }
         if on {
             private::work();
         }
@@ -517,6 +575,11 @@ impl Browser {
             2 => {
                 if let Some(i) = img {
                     self.away(move |_| bench::save_picture(&i, &from).unwrap_or_else(|e| e))
+                }
+            }
+            8 => {
+                if let Some(l) = link {
+                    self.follow(&l, true)
                 }
             }
             3 => brain::browse(&link.unwrap_or(from)),
@@ -722,6 +785,281 @@ impl Browser {
         });
     }
 
+    // ---- tabs
+
+    /// Put the front tab's page back in its place in the row.
+    fn park(&mut self) {
+        let t = Tab {
+            ticket: self.ticket,
+            loading: std::mem::take(&mut self.loading),
+            left: std::mem::take(&mut self.left),
+            page: self.page.take(),
+            styles: self.styles.take(),
+            view: self.view.take(),
+            pictures: std::mem::take(&mut self.pictures),
+            scaled: std::mem::take(&mut self.scaled),
+            history: std::mem::take(&mut self.history),
+            at: std::mem::take(&mut self.at),
+            scroll: std::mem::take(&mut self.scroll),
+            goto: self.goto.take(),
+        };
+        self.tabs[self.front] = t;
+        self.ticket = 0;
+    }
+
+    fn unpark(&mut self, i: usize) {
+        self.front = i.min(self.tabs.len() - 1);
+        let t = std::mem::take(&mut self.tabs[self.front]);
+        (self.ticket, self.loading, self.left, self.page, self.styles, self.view) = (t.ticket, t.loading, t.left, t.page, t.styles, t.view);
+        (self.pictures, self.scaled, self.history, self.at, self.scroll, self.goto) = (t.pictures, t.scaled, t.history, t.at, t.scroll, t.goto);
+    }
+
+    /// After another tab has come to the front.
+    fn refresh_front(&mut self) {
+        (self.link, self.press, self.lift, self.reading) = (None, None, None, (0, 0));
+        // The window may have changed size since it was last seen; styles are kept if it hasn't.
+        self.relayout();
+        self.show_address();
+        self.show_title();
+        self.label_look();
+        self.redraw();
+    }
+
+    fn show_title(&self) {
+        let t = match &self.page {
+            Some(p) if p.url != "about:home" && !private::on() => format!("{} - pwb", p.title),
+            _ => "pwb".into(),
+        };
+        unsafe { SetWindowTextW(self.hwnd, wide(&t).as_ptr()) };
+    }
+
+    fn to_tab(&mut self, i: usize) {
+        if i < self.tabs.len() && i != self.front {
+            self.stop_typing();
+            self.remember();
+            self.park();
+            self.unpark(i);
+            self.refresh_front();
+        }
+    }
+
+    /// Open an address in a tab of its own, in front or behind.
+    fn new_tab(&mut self, address: &str, behind: bool) {
+        self.stop_typing();
+        self.remember();
+        let from = self.front;
+        self.park();
+        self.tabs.insert(from + 1, Tab::default());
+        self.unpark(from + 1);
+        self.open(address);
+        if behind {
+            self.park();
+            self.unpark(from);
+        }
+        self.refresh_front();
+    }
+
+    fn close_tab(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        self.stop_typing();
+        self.remember();
+        let front = self.front;
+        self.park();
+        let gone = self.tabs.remove(i);
+        if let Some(e) = gone.history.get(gone.at).filter(|e| e.url != "about:home" && !private::on()) {
+            self.shut.push(e.url.clone());
+        }
+        let none = self.tabs.is_empty();
+        if none {
+            self.tabs.push(Tab::default());
+        }
+        self.unpark(if i < front || front >= self.tabs.len() { front.saturating_sub(1) } else { front });
+        if none {
+            self.open(if private::on() { "about:private" } else { "about:home" });
+        }
+        self.refresh_front();
+    }
+
+    fn tab_name(&self, i: usize) -> String {
+        let (p, h, at, busy) = if i == self.front { (&self.page, &self.history, self.at, self.loading) } else { (&self.tabs[i].page, &self.tabs[i].history, self.tabs[i].at, self.tabs[i].loading) };
+        match (p, h.get(at)) {
+            (_, Some(e)) if busy => url::split(&e.url).map_or("Loading".into(), |x| x.1.trim_start_matches("www.").to_string()),
+            (Some(p), _) if p.url == "about:home" => "New tab".into(),
+            (Some(p), _) => p.title.clone(),
+            _ => "New tab".into(),
+        }
+    }
+
+    fn tab_box(&self, i: usize) -> Px {
+        let (x0, room) = (self.px(8.0), self.size.0 - self.px(56.0));
+        let w = (room / self.tabs.len() as i32).min(self.px(220.0)).max(self.px(36.0));
+        let x = x0 + w * i as i32;
+        Px(x, self.px(5.0), x + w - self.px(4.0), self.px(TABS))
+    }
+
+    fn paint_tabs(&self, c: &mut Canvas, dc: H, gdi: &mut Gdi) {
+        let all = Px(0, 0, self.size.0, self.size.1);
+        let words = Font { family: "Segoe UI".into(), size10: 125, weight: 400, italic: false };
+        let glyph = Font { family: "Segoe Fluent Icons, Segoe MDL2 Assets".into(), size10: 90, weight: 400, italic: false };
+        for i in 0..self.tabs.len() {
+            let b = self.tab_box(i);
+            let on = i == self.front;
+            if on || matches!(self.hot, Hot::Tab(h) | Hot::Shut(h) if h == i) {
+                c.fill(b, all, if on { FIELD } else { Rgba(255, 255, 255, 14) }, self.dpi * 6.0);
+            }
+            let x = self.shut_box(i);
+            if self.hot == Hot::Shut(i) {
+                c.fill(x, all, Rgba(255, 255, 255, 30), self.dpi * 4.0);
+            }
+            unsafe { GdiFlush() };
+            let room = RECT { left: b.0 + self.px(10.0), top: b.1, right: x.0 - self.px(2.0), bottom: b.3 };
+            let color = if on { Rgba(240, 230, 214, 255) } else { Rgba(158, 145, 126, 255) };
+            gdi.draw(dc, memory::cut(&self.tab_name(i), 60), &words, color, room.left, b.1 + self.px(6.0), room);
+            if on || self.px(80.0) < b.2 - b.0 {
+                gdi.draw(dc, "\u{E711}", &glyph, color, x.0 + self.px(4.5), x.1 + self.px(4.5), RECT { left: x.0, top: x.1, right: x.2, bottom: x.3 });
+            }
+        }
+        let n = self.plus_box();
+        if self.hot == Hot::NewTab {
+            c.fill(n, all, Rgba(255, 255, 255, 26), self.dpi * 6.0);
+        }
+        unsafe { GdiFlush() };
+        let plus = Font { size10: 120, ..glyph };
+        gdi.draw(dc, "\u{E710}", &plus, Rgba(217, 179, 106, 255), n.0 + self.px(8.0), n.1 + self.px(8.0), RECT { left: n.0, top: n.1, right: n.2, bottom: n.3 });
+        unsafe { GdiFlush() };
+    }
+
+    fn shut_box(&self, i: usize) -> Px {
+        let b = self.tab_box(i);
+        let (s, y) = (self.px(18.0), b.1 + self.px(6.0));
+        Px(b.2 - s - self.px(6.0), y, b.2 - self.px(6.0), y + s)
+    }
+
+    fn plus_box(&self) -> Px {
+        let b = self.tab_box(self.tabs.len() - 1);
+        Px(b.2 + self.px(4.0), b.1 + self.px(1.0), b.2 + self.px(32.0), b.1 + self.px(29.0))
+    }
+
+    // ---- forms
+
+    fn control_at(&self, x: i32, y: i32) -> Option<usize> {
+        if y < self.top() || x >= self.size.0 - self.px(12.0) || self.in_dock(x, y) {
+            return None;
+        }
+        let s = self.scale();
+        let (px, py) = (x as f32 / s + self.scroll.0, (y - self.top()) as f32 / s + self.scroll.1);
+        let (v, p) = (self.view.as_ref()?, self.page.as_ref()?);
+        let n = v.controls.iter().rev().find(|c| c.1.contains(px, py))?.0;
+        // A disabled control does nothing, and neither does the page behind it.
+        (!form::off(&p.dom, n)).then_some(n)
+    }
+
+    /// A control was clicked.
+    fn press_control(&mut self, n: usize) {
+        let Some(p) = &mut self.page else { return };
+        let d = &mut p.dom;
+        if d.tag(n) == Some("label") {
+            if let Some(to) = form::labelled(d, n).filter(|&t| t != n && d.tag(t) != Some("label") && !form::off(d, t)) {
+                self.press_control(to);
+            }
+            return;
+        }
+        if d.tag(n) == Some("summary") {
+            if let Some(up) = d.nodes[n].parent.filter(|&u| d.tag(u) == Some("details")) {
+                let open = d.attr(up, "open").is_some();
+                form::set_attr(d, up, "open", (!open).then_some(""));
+                self.restyle_page();
+            }
+            return;
+        }
+        if form::typed(d, n) {
+            // The box is a window of its own: made from the message loop.
+            unsafe { PostMessageW(self.hwnd, MSG_TYPE, n, 0) };
+            return;
+        }
+        match form::kind(d, n).as_str() {
+            "checkbox" | "radio" => {
+                form::tick(d, n);
+                self.restyle_page();
+            }
+            "select" => unsafe {
+                PostMessageW(self.hwnd, MSG_CHOOSE, n, 0);
+            },
+            "submit" | "image" => match form::owner(d, n) {
+                Some(f) => self.send_form(f, Some(n)),
+                None => self.say("That button needs a script, which this browser can't run yet.".into()),
+            },
+            "reset" => {
+                self.remember();
+                self.start();
+            }
+            "file" => self.say("Attaching files isn't built yet.".into()),
+            _ => self.say("That button needs a script, which this browser can't run yet.".into()),
+        }
+    }
+
+    fn restyle_page(&mut self) {
+        self.styles = None;
+        self.relayout();
+        self.redraw();
+    }
+
+    fn send_form(&mut self, f: usize, by: Option<usize>) {
+        let Some(p) = &self.page else { return };
+        let skip = by.map_or(false, |b| p.dom.attr(b, "formnovalidate").is_some());
+        if let Some(m) = form::missing(&p.dom, f).filter(|_| !skip) {
+            if form::typed(&p.dom, m) {
+                unsafe { PostMessageW(self.hwnd, MSG_TYPE, m, 0) };
+            }
+            return self.say("Fill in the empty box first.".into());
+        }
+        let secret = p.url.starts_with("http:") && p.dom.find_tag("input").iter().any(|&n| form::kind(&p.dom, n) == "password" && form::owner(&p.dom, n) == Some(f));
+        let Some(s) = form::send(&p.dom, f, by, &p.base, &p.url) else {
+            return self.say("That form needs a script, which this browser can't run yet.".into());
+        };
+        // Away from the open web a password on plain http is one his VPN already covers.
+        if secret && !["127.", "10.", "100.", "192.168.", "localhost"].iter().any(|a| crate::jar::host(&p.url).starts_with(a)) && !crate::jar::host(&p.url).ends_with(".vpn") {
+            return self.say("This page isn't secure, so I didn't send your password.".into());
+        }
+        let from = p.url.clone();
+        self.form = s.body.map(|(k, b)| (k, b, from));
+        self.open(&s.url);
+    }
+
+    /// Where a control is in the window.
+    fn control_box(&self, n: usize) -> Option<Px> {
+        let r = self.view.as_ref()?.controls.iter().find(|c| c.0 == n)?.1;
+        let s = self.scale();
+        let (x, y) = (((r.x - self.scroll.0) * s) as i32, ((r.y - self.scroll.1) * s) as i32 + self.top());
+        Some(Px(x, y, x + (r.w * s) as i32, y + (r.h * s) as i32))
+    }
+
+    /// Put away the typing box, keeping what was typed.
+    fn stop_typing(&mut self) {
+        let Some((n, h)) = self.typing.take() else { return };
+        let t = unsafe { words_in(h) };
+        if let Some(p) = &mut self.page {
+            if form::value(&p.dom, n) != t {
+                form::set_attr(&mut p.dom, n, "value", Some(&t));
+                self.restyle_page();
+            }
+        }
+        // Closed later: this may be running inside one of its own messages.
+        unsafe { PostMessageW(h, 0x0010, 0, 0) };
+    }
+
+    /// The next box to type in after this one, or before it.
+    fn next_box(&self, n: usize, back: bool) -> Option<usize> {
+        let (v, p) = (self.view.as_ref()?, self.page.as_ref()?);
+        let mut all: Vec<usize> = v.controls.iter().map(|c| c.0).filter(|&c| form::typed(&p.dom, c) && !form::off(&p.dom, c)).collect();
+        all.sort();
+        all.dedup();
+        let i = all.iter().position(|&c| c == n)?;
+        if back { i.checked_sub(1).map(|i| all[i]) } else { all.get(i + 1).copied() }
+    }
+
     // ---- going places
 
     /// Visit an address as a new step in the history.
@@ -749,6 +1087,7 @@ impl Browser {
                 return self.redraw();
             }
         }
+        self.stop_typing();
         self.remember();
         self.push(&address);
         self.start();
@@ -775,6 +1114,7 @@ impl Browser {
         if to < 0 || to as usize >= self.history.len() {
             return;
         }
+        self.stop_typing();
         self.remember();
         self.at = to as usize;
         self.start();
@@ -783,7 +1123,9 @@ impl Browser {
     fn start(&mut self) {
         let Some(e) = self.history.get(self.at) else { return };
         let address = e.url.clone();
-        self.ticket += 1;
+        self.tickets += 1;
+        self.ticket = self.tickets;
+        let form = self.form.take();
         self.loading = true;
         self.left = 0;
         self.link = None;
@@ -791,7 +1133,7 @@ impl Browser {
         let (tx, id, hwnd) = (self.tx.clone(), self.ticket, self.hwnd as usize);
         let spawned = std::thread::Builder::new().stack_size(STACK).spawn(move || {
             let shown = address.clone();
-            let page = std::panic::catch_unwind(move || load::load(&address)).unwrap_or_else(|_| load::problem(&shown, "This page didn't load", "The browser tripped over something in this page. That's a bug in the browser, not the site."));
+            let page = std::panic::catch_unwind(move || load::load(&address, form)).unwrap_or_else(|_| load::problem(&shown, "This page didn't load", "The browser tripped over something in this page. That's a bug in the browser, not the site."));
             let _ = tx.send(News::Page(id, Box::new(page)));
             unsafe { PostMessageW(hwnd as H, MSG_READY, 0, 0) };
         });
@@ -804,6 +1146,31 @@ impl Browser {
 
     fn news(&mut self) {
         while let Ok(n) = self.rx.try_recv() {
+            // Something for a tab behind: bring it forward for a moment, then put it back.
+            let id = match &n {
+                News::Page(id, _) | News::Picture(id, ..) => *id,
+                _ => self.ticket,
+            };
+            let behind = if id == self.ticket { None } else { self.tabs.iter().position(|t| t.ticket == id && id != 0) };
+            if let Some(i) = behind {
+                let front = self.front;
+                self.park();
+                self.unpark(i);
+                self.hear(n, true);
+                self.park();
+                self.unpark(front);
+                continue;
+            }
+            self.hear(n, false);
+        }
+        if !self.loading && self.left == 0 && self.snap.is_some() {
+            unsafe { SetTimer(self.hwnd, TIMER_SNAP, 900, null()) };
+        }
+        self.redraw();
+    }
+
+    fn hear(&mut self, n: News, behind: bool) {
+        {
             match n {
                 News::Page(id, p) if id == self.ticket => {
                     let frag = self.history[self.at].url.split_once('#').map(|x| x.1.to_string());
@@ -813,15 +1180,15 @@ impl Browser {
                         _ => p.url.clone(),
                     };
                     self.loading = false;
-                    self.reading = (0, 0);
+                    if !behind {
+                        self.reading = (0, 0);
+                    }
                     self.pictures.clear();
                     self.scaled.clear();
                     self.styles = None;
                     if private::on() && p.url.starts_with("http") {
                         private::visit(url::without_fragment(&p.url), &p.title, 0);
                     }
-                    let title = if p.url == "about:home" || private::on() { "pwb".to_string() } else { format!("{} - pwb", p.title) };
-                    unsafe { SetWindowTextW(self.hwnd, wide(&title).as_ptr()) };
                     self.page = Some(p);
                     self.scroll = (0.0, self.history[self.at].scroll);
                     self.relayout();
@@ -832,8 +1199,19 @@ impl Browser {
                         }
                     }
                     self.fetch_pictures();
+                    if behind {
+                        return;
+                    }
                     self.show_address();
+                    self.show_title();
                     self.label_look();
+                    // A page with one job, such as a sign-in, starts with its box ready.
+                    if self.snap.is_none() {
+                        let first = self.page.as_ref().and_then(|p| (0..p.dom.nodes.len()).find(|&n| p.dom.attr(n, "autofocus").is_some() && form::typed(&p.dom, n)));
+                        if let Some(n) = first {
+                            unsafe { PostMessageW(self.hwnd, MSG_TYPE, n, 0) };
+                        }
+                    }
                     // The owner's own sites open with Inspect showing.
                     if !self.inspected && !private::on() && self.is_mine() {
                         self.inspected = true;
@@ -857,17 +1235,16 @@ impl Browser {
                     self.left = self.left.saturating_sub(1);
                     if let Some(p) = pic {
                         self.pictures.insert(src, Arc::new(p));
-                        // Pictures arrive in bursts: settle the page a few times a second, not once per picture.
-                        unsafe { SetTimer(self.hwnd, TIMER_RELAYOUT, 150, null()) };
+                        // Pictures arrive in bursts: settle the page a few times a second, not once per picture. A tab
+                        // behind settles when it comes forward.
+                        if !behind {
+                            unsafe { SetTimer(self.hwnd, TIMER_RELAYOUT, 150, null()) };
+                        }
                     }
                 }
                 _ => {}
             }
         }
-        if !self.loading && self.left == 0 && self.snap.is_some() {
-            unsafe { SetTimer(self.hwnd, TIMER_SNAP, 900, null()) };
-        }
-        self.redraw();
     }
 
     fn fetch_pictures(&mut self) {
@@ -957,6 +1334,7 @@ impl Browser {
     }
 
     fn scroll_by(&mut self, dx: f32, dy: f32) {
+        self.stop_typing();
         self.scroll.0 += dx;
         self.scroll.1 += dy;
         // The user took over: later pictures no longer pull the page back to the link's target.
@@ -966,6 +1344,7 @@ impl Browser {
     }
 
     fn set_zoom(&mut self, z: f32) {
+        self.stop_typing();
         let y = self.scroll.1 / self.view.as_ref().map_or(1.0, |v| v.height.max(1.0));
         self.zoom = z.clamp(0.3, 4.0);
         self.scaled.clear();
@@ -991,13 +1370,13 @@ impl Browser {
             Hot::Inspect => right(92.0, 80.0),
             _ => (self.px(122.0), s),
         };
-        let y = (self.top() - s) / 2;
+        let y = self.px(TABS) + (self.px(BAR) - s) / 2;
         Px(x, y, x + w, y + s)
     }
 
     fn field(&self) -> Px {
         let y = self.px(7.0);
-        Px(self.px(168.0), y, (self.size.0 - self.px(378.0)).max(self.px(220.0)), self.top() - y)
+        Px(self.px(168.0), self.px(TABS) + y, (self.size.0 - self.px(378.0)).max(self.px(220.0)), self.top() - y)
     }
 
     fn thumb(&self) -> Option<Px> {
@@ -1041,6 +1420,7 @@ impl Browser {
             SetWindowPos(self.edit, null_mut(), f.0 + self.px(14.0), (f.1 + f.3 - h) / 2, (f.2 - f.0 - self.px(28.0)).max(10), h, 0x14);
         }
         if changed {
+            self.stop_typing();
             self.relayout();
         }
         self.clamp();
@@ -1166,6 +1546,7 @@ impl Browser {
         c.fill(f, all, FIELD, (f.3 - f.1) as f32 / 2.0);
         let mut gdi = Gdi::new(self.dpi, Arc::default());
         let glyphs = Font { family: "Segoe Fluent Icons, Segoe MDL2 Assets".into(), size10: 150, weight: 400, italic: false };
+        self.paint_tabs(c, dc, &mut gdi);
         for (b, g, live) in [
             (Hot::Back, "\u{E72B}", self.at > 0),
             (Hot::Forward, "\u{E72A}", self.at + 1 < self.history.len()),
@@ -1262,9 +1643,14 @@ impl Browser {
         }
         let hit = |b: Px| x >= b.0 && x < b.2 && y >= b.1 && y < b.3;
         let hot = [Hot::Back, Hot::Forward, Hot::Reload, Hot::Home, Hot::Save, Hot::Video, Hot::Map, Hot::Claude, Hot::Inspect].into_iter().find(|b| hit(self.button(*b)));
+        let hot = hot.or((0..self.tabs.len()).find(|&i| hit(self.tab_box(i))).map(|i| if hit(self.shut_box(i)) { Hot::Shut(i) } else { Hot::Tab(i) })).or(hit(self.plus_box()).then_some(Hot::NewTab));
         let hot = hot.or(self.thumb().filter(|t| hit(*t)).map(|_| Hot::Thumb)).unwrap_or(Hot::None);
         let link = self.link_at(x, y).filter(|_| !self.in_dock(x, y));
-        unsafe { SetCursor(LoadCursorW(null_mut(), if link.is_some() { 32649 } else { 32512 } as *const u16)) };
+        let over = self.control_at(x, y);
+        let text = over.map_or(false, |n| self.page.as_ref().map_or(false, |p| form::typed(&p.dom, n)));
+        // A beam over boxes, a hand over links and buttons.
+        let shape = if text { 32513 } else if link.is_some() || over.is_some() { 32649 } else { 32512 };
+        unsafe { SetCursor(LoadCursorW(null_mut(), shape as *const u16)) };
         if hot != self.hot || link != self.link {
             self.hot = hot;
             self.link = link;
@@ -1276,11 +1662,17 @@ impl Browser {
     fn down(&mut self, x: i32, y: i32) {
         self.moved(x, y);
         match self.hot {
+            Hot::Tab(i) => self.to_tab(i),
+            Hot::Shut(i) => self.close_tab(i),
+            Hot::NewTab => {
+                self.fresh_tab();
+            }
             Hot::Back => self.step(-1),
             Hot::Forward => self.step(1),
             Hot::Reload if self.loading => {
                 // Stop: whatever still arrives belongs to an old ticket.
-                self.ticket += 1;
+                self.tickets += 1;
+                self.ticket = self.tickets;
                 self.loading = false;
                 self.redraw();
             }
@@ -1323,7 +1715,26 @@ impl Browser {
                     self.scroll_by(0.0, if up { -page } else { page });
                 }
                 self.press = self.link_at(x, y);
+                self.held = self.control_at(x, y);
             }
+        }
+    }
+
+    fn fresh_tab(&mut self) {
+        self.new_tab(if private::on() { "about:private" } else { "about:home" }, false);
+        unsafe { PostMessageW(self.hwnd, MSG_READY + 1, 0, 0) };
+    }
+
+    /// Follow a link the page offered, if it leads somewhere a page may send him.
+    fn follow(&mut self, l: &str, new: bool) {
+        let from_web = self.page.as_ref().map_or(false, |p| p.url.starts_with("http"));
+        if from_web && ["file:", "about:"].iter().any(|s| l.to_ascii_lowercase().starts_with(s)) {
+            return;
+        }
+        if new {
+            self.new_tab(l, true);
+        } else {
+            self.open(l);
         }
     }
 
@@ -1340,11 +1751,12 @@ impl Browser {
             return self.redraw();
         }
         let link = self.link_at(x, y);
+        let held = self.held.take();
+        if let Some(n) = held.filter(|n| self.control_at(x, y) == Some(*n)) {
+            return self.press_control(n);
+        }
         if let Some(l) = self.press.take().filter(|p| link.as_ref() == Some(p)) {
-            let from_web = self.page.as_ref().map_or(false, |p| p.url.starts_with("http"));
-            if !(from_web && ["file:", "about:"].iter().any(|s| l.to_ascii_lowercase().starts_with(s))) {
-                self.open(&l);
-            }
+            self.follow(&l, unsafe { GetKeyState(0x11) } < 0);
         }
     }
 
@@ -1354,6 +1766,19 @@ impl Browser {
         let shift = unsafe { GetKeyState(0x10) } < 0;
         let page = self.viewport().height * 0.9;
         match (k, ctrl, alt) {
+            (0x54, true, _) if shift => {
+                if let Some(u) = self.shut.pop() {
+                    self.new_tab(&u, false);
+                }
+            }
+            (0x54, true, _) => self.fresh_tab(),
+            (0x57, true, _) => self.close_tab(self.front),
+            (0x09, true, _) => {
+                let n = self.tabs.len();
+                self.to_tab((self.front + if shift { n - 1 } else { 1 }) % n);
+            }
+            (0x31..=0x38, true, _) => self.to_tab(k - 0x31),
+            (0x39, true, _) => self.to_tab(self.tabs.len() - 1),
             (0x25, _, true) => self.step(-1),
             (0x27, _, true) => self.step(1),
             (0x4C, true, _) | (0x75, ..) => unsafe {
@@ -1493,7 +1918,7 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
         // Smallest window
         0x24 => {
             let p = l as *mut POINT;
-            *p.add(3) = POINT { x: 860, y: 460 };
+            *p.add(3) = POINT { x: 860, y: 500 };
             return 0;
         }
         0x0200 => {
@@ -1512,12 +1937,39 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
         0x0201 => {
             SetFocus(h);
             let (x, y) = point(l);
+            with(|b| b.stop_typing());
             with(|b| b.down(x, y));
             return 0;
         }
         0x0202 => {
             let (x, y) = point(l);
             with(|b| b.up(x, y));
+            return 0;
+        }
+        // Middle button: a link in a tab behind, or close a tab
+        0x0208 => {
+            let (x, y) = point(l);
+            with(|b| {
+                b.moved(x, y);
+                match (b.hot, b.link_at(x, y)) {
+                    (Hot::Tab(i) | Hot::Shut(i), _) => b.close_tab(i),
+                    (Hot::None, Some(l)) => b.follow(&l, true),
+                    _ => {}
+                }
+            });
+            return 0;
+        }
+        MSG_TYPE => {
+            type_in(h, w);
+            return 0;
+        }
+        // The typing box: 0 lost the keyboard, 1 Enter, 2 Esc, 3 Tab, 4 Shift+Tab
+        MSG_TYPED => {
+            typed(h, w, l as H);
+            return 0;
+        }
+        MSG_CHOOSE => {
+            choose(h, w);
             return 0;
         }
         // Side buttons
@@ -1689,11 +2141,185 @@ unsafe fn rehearse(h: H) -> bool {
             });
             wait(7000, "")
         }
+        // Type into every box, press Enter in the last, and picture what comes back.
+        "form" => {
+            let boxes = with(|b| b.page.as_ref().map(|p| (0..p.dom.nodes.len()).filter(|&n| form::typed(&p.dom, n)).collect::<Vec<_>>())).flatten().unwrap_or_default();
+            for (i, n) in boxes.iter().enumerate() {
+                type_in(h, *n);
+                if let Some(Some((_, e))) = with(|b| b.typing) {
+                    SetWindowTextW(e, wide(&format!("test {}", i + 1)).as_ptr());
+                    if i + 1 == boxes.len() {
+                        typed(h, 1, e);
+                    }
+                }
+            }
+            wait(3000, "")
+        }
+        // Three tabs, one opened behind, and one closed.
+        "tabs" => {
+            with(|b| b.new_tab("https://brasslighter.com/", true));
+            with(|b| b.new_tab("https://news.ycombinator.com/", false));
+            with(|b| b.fresh_tab());
+            with(|b| b.close_tab(b.front));
+            wait(3500, "tabs2")
+        }
+        "tabs2" => {
+            with(|b| b.to_tab(b.tabs.len() - 1));
+            wait(2500, "")
+        }
         "map" => {
             PostMessageW(h, MSG_MAP, 1, 0);
             wait(9000, "")
         }
         _ => true,
+    }
+}
+
+unsafe fn words_in(h: H) -> String {
+    let mut t = vec![0u16; GetWindowTextLengthW(h) as usize + 1];
+    let n = GetWindowTextW(h, t.as_mut_ptr(), t.len() as i32);
+    String::from_utf16_lossy(&t[..n as usize]).replace("\r\n", "\n")
+}
+
+/// Lay a real Windows text box over the page's drawn one, so typing, pasting and dictation all work as usual.
+unsafe fn type_in(main: H, n: usize) {
+    with(|b| b.stop_typing());
+    // Bring it into view first.
+    with(|b| {
+        if let Some(p) = b.control_box(n) {
+            if p.1 < b.top() || p.3 > b.size.1 {
+                b.scroll.1 += (p.1 - b.top() - b.size.1 / 3) as f32 / b.scale();
+                b.clamp();
+                b.redraw();
+            }
+        }
+    });
+    let Some(Some((p, value, many, secret, size, most))) = with(|b| {
+        let p = b.control_box(n)?;
+        let d = &b.page.as_ref()?.dom;
+        let size = b.styles.as_ref().map_or(16.0, |s| s.1.font_px(n)) * b.scale();
+        Some((p, form::value(d, n), d.tag(n) == Some("textarea"), form::kind(d, n) == "password", size, d.attr(n, "maxlength").and_then(|m| m.parse::<usize>().ok())))
+    }) else {
+        return;
+    };
+    let style = 0x5000_0000 | 0x0080 | if many { 0x0004 | 0x0040 | 0x1000 | 0x0020_0000 } else { 0 } | if secret { 0x0020 } else { 0 };
+    let e = CreateWindowExW(0, wide("EDIT").as_ptr(), wide(&value.replace('\n', "\r\n")).as_ptr(), 0x0080_0000 | style, p.0, p.1, (p.2 - p.0).max(40), (p.3 - p.1).max(18), main, null_mut(), GetModuleHandleW(null()), null());
+    if e.is_null() {
+        return;
+    }
+    let mut l: LOGFONTW = std::mem::zeroed();
+    l.lfHeight = -(size.round() as i32);
+    l.lfWeight = 400;
+    l.lfQuality = 5;
+    l.lfCharSet = 1;
+    for (d, c) in l.lfFaceName.iter_mut().zip("Segoe UI".encode_utf16()) {
+        *d = c;
+    }
+    SendMessageW(e, 0x30, CreateFontIndirectW(&l) as usize, 1);
+    if secret {
+        SendMessageW(e, 0xCC, 0x2022, 0);
+    }
+    SendMessageW(e, 0xC5, most.unwrap_or(1 << 20), 0);
+    BOX.with(|b| b.set(SetWindowLongPtrW(e, -4, type_box as *const () as isize)));
+    with(|b| b.typing = Some((n, e)));
+    SetFocus(e);
+    SendMessageW(e, 0xB1, 0, -1);
+}
+
+unsafe fn typed(main: H, what: usize, e: H) {
+    let Some(Some((n, h))) = with(|b| b.typing) else { return };
+    if h != e {
+        return;
+    }
+    if what == 2 {
+        // Leave it as it was.
+        with(|b| b.typing = None);
+        DestroyWindow(e);
+        SetFocus(main);
+        return;
+    }
+    with(|b| b.stop_typing());
+    match what {
+        1 => {
+            SetFocus(main);
+            with(|b| {
+                let to = b.page.as_ref().and_then(|p| form::owner(&p.dom, n).map(|f| (f, form::default_button(&p.dom, f))));
+                if let Some((f, by)) = to {
+                    b.send_form(f, by);
+                }
+            });
+        }
+        3 | 4 => match with(|b| b.next_box(n, what == 4)).flatten() {
+            Some(next) => type_in(main, next),
+            None => {
+                SetFocus(main);
+            }
+        },
+        _ => {}
+    }
+}
+
+unsafe extern "system" fn type_box(h: H, m: u32, w: usize, l: isize) -> isize {
+    let many = GetWindowLongPtrW(h, -16) & 4 != 0;
+    let tell = |what: usize| {
+        PostMessageW(GetParent(h), MSG_TYPED, what, h as isize);
+        0
+    };
+    match (m, w) {
+        (0x0100, 0x0D) if !many => return tell(1),
+        (0x0100, 0x1B) => return tell(2),
+        (0x0100, 0x09) if GetKeyState(0x11) >= 0 => return tell(if GetKeyState(0x10) < 0 { 4 } else { 3 }),
+        (0x0100, 0x41) if GetKeyState(0x11) < 0 => {
+            SendMessageW(h, 0xB1, 0, -1);
+            return 0;
+        }
+        (0x0100, 0x54 | 0x57 | 0x09) if GetKeyState(0x11) < 0 => return SendMessageW(GetParent(h), m, w, l),
+        (0x0102, 0x1B | 0x09 | 0x01 | 0x14 | 0x17) => return 0,
+        (0x0102, 0x0D) if !many => return 0,
+        (0x08, _) => {
+            tell(0);
+        }
+        (0x020A, _) => return SendMessageW(GetParent(h), m, w, l),
+        (0x02, _) => {
+            DeleteObject(SendMessageW(h, 0x31, 0, 0) as H);
+        }
+        _ => {}
+    }
+    CallWindowProcW(BOX.with(|b| b.get()), h, m, w, l)
+}
+
+thread_local!(static BOX: std::cell::Cell<isize> = const { std::cell::Cell::new(0) });
+
+/// A drop-down's choices, as a menu under it.
+unsafe fn choose(main: H, n: usize) {
+    let Some(Some((at, names, now))) = with(|b| {
+        let at = b.control_box(n)?;
+        let d = &b.page.as_ref()?.dom;
+        let o = form::options(d, n);
+        let now = form::chosen(d, n);
+        Some((at, o.iter().map(|&o| (d.text_content(o).split_whitespace().collect::<Vec<_>>().join(" "), form::off(d, o))).collect::<Vec<_>>(), o.iter().position(|&x| Some(x) == now)))
+    }) else {
+        return;
+    };
+    let m = CreatePopupMenu();
+    for (i, (t, off)) in names.iter().enumerate().take(500) {
+        // Long lists run in columns.
+        let flags = if Some(i) == now { 8 } else { 0 } | if *off { 1 } else { 0 } | if i > 0 && i % 30 == 0 { 0x40 } else { 0 };
+        AppendMenuW(m, flags, i + 1, wide(&t.replace('&', "&&")).as_ptr());
+    }
+    let mut c = POINT { x: at.0, y: at.3 };
+    ClientToScreen(main, &mut c);
+    let pick = TrackPopupMenu(m, 0x0100, c.x, c.y, 0, main, null());
+    DestroyMenu(m);
+    if pick > 0 {
+        with(|b| {
+            if let Some(p) = &mut b.page {
+                if let Some(&o) = form::options(&p.dom, n).get(pick as usize - 1) {
+                    form::choose(&mut p.dom, n, o);
+                    b.restyle_page();
+                }
+            }
+        });
     }
 }
 
@@ -1747,6 +2373,9 @@ unsafe fn menu(h: H, videos: bool) {
             }
         }
         if link || web {
+            if link {
+                add(8, "Open link in a new tab");
+            }
             add(3, if link { "Open link in my other browser" } else { "Open page in my other browser" });
         }
     }
@@ -1786,7 +2415,8 @@ unsafe extern "system" fn edit_box(h: H, m: u32, w: usize, l: isize) -> isize {
             return 0;
         }
         // No beep for keys handled above.
-        (0x0102, 0x0D | 0x1B | 0x01) => return 0,
+        (0x0102, 0x0D | 0x1B | 0x01 | 0x14 | 0x17 | 0x09) => return 0,
+        (0x0100, 0x54 | 0x57 | 0x09 | 0x31..=0x39) if GetKeyState(0x11) < 0 => return SendMessageW(main, m, w, l),
         (0x0100, 0x74 | 0x7B | 0x71 | 0x21 | 0x22) => return SendMessageW(main, m, w, l),
         (0x0104, 0x25 | 0x27) => return SendMessageW(main, m, w, l),
         (0x020A, _) => return SendMessageW(main, m, w, l),

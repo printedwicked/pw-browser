@@ -13,7 +13,7 @@ First target: draw the printedwicked.com home page the way Chrome does. No JavaS
 | 3. Layout | block, inline, floats, flex, grid, tables, positioning (`src/layout.rs`) | working, tested |
 | 4. Paint | boxes, pictures and text into a window (`src/raster.rs`, `src/win/`) | working on Windows |
 
-Not there yet: JavaScript, forms, tabs, SVG pictures, web fonts, playing video in the page.
+Not there yet: JavaScript, attaching files to forms, SVG pictures, web fonts, playing video in the page.
 
 ## What the browser adds
 
@@ -27,6 +27,7 @@ Not there yet: JavaScript, forms, tabs, SVG pictures, web fonts, playing video i
 | Relief dock, `bench`, `pins` | pictures to MeshSmith for depth maps, or mocked up on the shop's live list of blanks |
 | Private (Ctrl+Shift+H) | its own encrypted history, pins and watch-later queue |
 | `work` | workspaces, opened in the everyday browser |
+| Tabs and forms | sign-ins to the owner's own sites are kept encrypted, behind Windows Hello; other sites get no cookies |
 | `pwb drive` | steers the window from a terminal while its box is ticked |
 
 Everything it remembers is under `%APPDATA%\pwb`.

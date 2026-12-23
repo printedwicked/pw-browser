@@ -1,5 +1,6 @@
 //! Fetching pages and pictures. HTTP and TLS are Windows' own (WinHTTP), and so are the picture decoders (WIC).
 
+use super::cookies;
 use super::ffi::*;
 use super::wire::{self, Trade};
 use crate::raster::Bitmap;
@@ -79,22 +80,68 @@ pub fn fetch(address: &str, referrer: Option<&str>) -> Result<Reply, String> {
     // Site rules. A page on one of the owner's own sites gets everything; any other page is locked down: nothing it
     // asks for carries or keeps cookies, or says where the visit came from.
     let page = referrer.unwrap_or(address);
-    if wire::mine(page) || page.starts_with("file:") {
-        send("GET", address, ACCEPT, b"", referrer, 0)
-    } else {
-        send("GET", address, ACCEPT, b"", None, NO_COOKIES)
-    }
+    let open = wire::mine(page) || page.starts_with("file:");
+    send("GET", address, ACCEPT, b"", referrer.filter(|_| open), cookies::allowed(address, referrer), false)
+}
+
+/// Send a form.
+pub fn post(address: &str, kind: &str, body: &[u8], from: &str) -> Result<Reply, String> {
+    let origin = url::split(from).map_or(String::new(), |(s, h, _)| format!("Origin: {s}://{h}\r\n"));
+    send("POST", address, &format!("{ACCEPT}Content-Type: {kind}\r\n{origin}"), body, Some(from), cookies::allowed(address, Some(from)), false)
 }
 
 pub const NO_COOKIES: u32 = 1;
 pub const NO_REDIRECTS: u32 = 2;
 
-/// One request over the network, written to the Inspect log. Requests that don't follow redirects are the ones sent by hand.
-pub fn send(method: &str, address: &str, headers: &str, body: &[u8], referrer: Option<&str>, off: u32) -> Result<Reply, String> {
+/// One request, written to the Inspect log along with every hop it's sent on to. With `signed`, cookies from the
+/// owner's jar go along and new ones are kept. A request sent by hand shows a redirect instead of following it.
+pub fn send(method: &str, address: &str, headers: &str, body: &[u8], referrer: Option<&str>, signed: bool, by_hand: bool) -> Result<Reply, String> {
+    if !signed {
+        return logged(method, address, headers, body, referrer, NO_COOKIES | if by_hand { NO_REDIRECTS } else { 0 }, by_hand);
+    }
+    let (mut method, mut address, mut headers, mut body, mut from) = (method.to_string(), address.to_string(), headers.to_string(), body, referrer.map(str::to_string));
+    let own = headers.lines().any(|l| l.to_ascii_lowercase().starts_with("cookie:"));
+    for _ in 0..12 {
+        let mut head = headers.clone();
+        // Each stop is asked about afresh: a redirect may lead off his sites.
+        let ok = cookies::allowed(&address, None);
+        if ok && !own {
+            let c = cookies::header(&address);
+            if !c.is_empty() {
+                head.push_str(&format!("Cookie: {c}\r\n"));
+            }
+        }
+        let r = logged(&method, &address, &head, body, from.as_deref(), NO_COOKIES | NO_REDIRECTS, by_hand)?;
+        if ok {
+            cookies::take(&address, &r.head);
+        }
+        let to = r.head.lines().find_map(|l| l.split_once(':').filter(|x| x.0.eq_ignore_ascii_case("location"))).map(|x| url::join(&address, x.1.trim()));
+        let Some(to) = to.filter(|t| !by_hand && matches!(r.status, 301 | 302 | 303 | 307 | 308) && t.starts_with("http")) else { return Ok(r) };
+        // Never from a secure page to an open one with a body in hand.
+        if address.starts_with("https:") && to.starts_with("http:") && !body.is_empty() {
+            return Err("The site tried to send your form over an unprotected connection, so it was stopped.".into());
+        }
+        if r.status == 303 || (matches!(r.status, 301 | 302) && method == "POST") {
+            method = "GET".into();
+            headers = ACCEPT.into();
+            body = b"";
+        }
+        if !crate::jar::same_site(&address, &to) {
+            from = None;
+            if own || method == "POST" {
+                return Err("The site tried to pass your form on to another site, so it was stopped.".into());
+            }
+        }
+        address = url::without_fragment(&to).to_string();
+    }
+    Err("It kept sending the browser somewhere else.".into())
+}
+
+fn logged(method: &str, address: &str, headers: &str, body: &[u8], referrer: Option<&str>, off: u32, by_hand: bool) -> Result<Reply, String> {
     let clock = std::time::Instant::now();
     let mut sent = String::new();
     let out = exchange(method, address, headers, body, referrer, off, &mut sent);
-    let mut t = Trade { method: method.into(), url: address.into(), ms: clock.elapsed().as_millis(), by_hand: off & NO_REDIRECTS != 0, ..Trade::default() };
+    let mut t = Trade { method: method.into(), url: address.into(), ms: clock.elapsed().as_millis(), by_hand, ..Trade::default() };
     let lines = if sent.is_empty() { headers.to_string() } else { sent };
     t.sent = format!("{method} {address}\r\n{}\r\n\r\n{}", lines.trim_end(), String::from_utf8_lossy(body));
     match &out {

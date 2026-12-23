@@ -84,6 +84,8 @@ pub struct Link {
 pub struct Page {
     pub items: Vec<Item>,
     pub links: Vec<Link>,
+    /// Things that can be typed in, ticked or pressed, in painting order.
+    pub controls: Vec<(NodeId, Rect)>,
     /// `id` and `name` targets with their vertical position.
     pub anchors: Vec<(String, f32)>,
     pub width: f32,
@@ -298,7 +300,9 @@ pub fn layout(dom: &Dom, styles: &Styles, vp: Viewport, metrics: &mut dyn Metric
     let bg = |n: Option<NodeId>| n.and_then(|n| styles.get(n, "background-color")).and_then(color::parse).filter(|c| c.3 > 0);
     let height = items.iter().filter(|i| i.clip.is_none()).map(|i| i.r.y + i.r.h).fold(page_h.min(f.h.max(1.0)), f32::max).min(2_000_000.0);
     let width = items.iter().filter(|i| i.clip.is_none()).map(|i| i.r.x + i.r.w).fold(vp.width, f32::max).min(vp.width * 4.0);
-    Page { items, links: f.links, anchors: f.anchors, width, height, background: bg(Some(root).filter(|&r| dom.is_element(r))).or(bg(body)).unwrap_or(Rgba(255, 255, 255, 255)) }
+    let (controls, links): (Vec<Link>, Vec<Link>) = f.links.into_iter().partition(|l| l.href.starts_with('\u{1}'));
+    let controls = controls.into_iter().filter_map(|l| Some((l.href[1..].parse().ok()?, l.r))).collect();
+    Page { items, links, controls, anchors: f.anchors, width, height, background: bg(Some(root).filter(|&r| dom.is_element(r))).or(bg(body)).unwrap_or(Rgba(255, 255, 255, 255)) }
 }
 
 struct Engine<'a> {
@@ -458,6 +462,10 @@ impl Engine<'_> {
     }
 
     fn href(&self, n: NodeId) -> Option<Rc<str>> {
+        // Controls travel with the links and are told apart at the end.
+        if matches!(self.dom.tag(n), Some("input" | "textarea" | "select" | "button" | "label" | "summary")) {
+            return Some(Rc::from(format!("\u{1}{n}")));
+        }
         (self.dom.tag(n) == Some("a")).then(|| self.dom.attr(n, "href")).flatten().map(Rc::from)
     }
 
@@ -1534,7 +1542,8 @@ impl Engine<'_> {
                     push(full, Paint::Border { width: [1.0; 4], color: [grey; 4], radius: 2.0 });
                 }
                 let (text, faint) = match tag.as_str() {
-                    "textarea" => (self.dom.text_content(n).trim().to_string(), false),
+                    "textarea" => (crate::form::value(self.dom, n), false),
+                    _ if kind.eq_ignore_ascii_case("password") => ("\u{2022}".repeat(self.label(n).chars().count()), false),
                     "select" => {
                         let opts: Vec<NodeId> = self.dom.descendants(n).into_iter().filter(|&c| self.dom.tag(c) == Some("option")).collect();
                         let pick = opts.iter().find(|&&c| self.dom.attr(c, "selected").is_some()).or(opts.first());
