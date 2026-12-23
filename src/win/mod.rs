@@ -221,7 +221,7 @@ pub fn run(address: Option<&str>, snap: Option<&str>) {
         let lesson = address.and_then(|a| a.strip_prefix("lesson:")).and_then(|n| n.parse::<usize>().ok()).filter(|_| snap.is_some());
         wire::load_sites();
         // `drag:`, `mock:` or `map:` before an address does that to the page before the picture is taken.
-        let (act, address) = match address.and_then(|a| a.split_once(':')).filter(|a| snap.is_some() && ["drag", "mock", "map", "wait", "thumbs", "form", "tabs", "press", "crawl", "follow"].contains(&a.0)) {
+        let (act, address) = match address.and_then(|a| a.split_once(':')).filter(|a| snap.is_some() && ["drag", "mock", "map", "wait", "thumbs", "form", "tabs", "press", "crawl", "follow", "pane"].contains(&a.0)) {
             Some((a, rest)) => (a.to_string(), Some(rest)),
             None => (String::new(), address),
         };
@@ -2498,6 +2498,18 @@ unsafe fn rehearse(h: H) -> bool {
             wait(1500, if act == "follow" { "follow2" } else { "crawl2" })
         }
         "crawl2" => wait(9000, ""),
+        // Press everything in the Crawl pane and say what it did.
+        "pane" => {
+            PostMessageW(h, MSG_CRAWL, 0, 0);
+            wait(8000, "pane0")
+        }
+        s if s.starts_with("pane") => {
+            let n: u32 = s[4..].parse().unwrap_or(99);
+            match crawl::try_step(h, n) {
+                Some(ms) => wait(ms, Box::leak(format!("pane{}", n + 1).into_boxed_str())),
+                None => true,
+            }
+        }
         "follow2" => {
             with(|b| b.crawl_follow(true));
             wait(45_000, "")

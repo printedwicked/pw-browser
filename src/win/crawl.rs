@@ -289,7 +289,9 @@ impl Browser {
     pub(super) fn crawl_paint(&self, px: &mut [u32], w: i32, h: i32) {
         let Some(c) = self.crawl.as_ref().filter(|c| c.ticket == self.ticket) else { return };
         let (s, top) = (self.scale(), self.top());
-        let mut ink = Ink::new(px, w, h).within(0, top, w - self.px(12.0), h);
+        let vp = self.viewport();
+        let bar = self.view.as_ref().map_or(0.0, |v| crawl::bar(v, (vp.width, vp.height)));
+        let mut ink = Ink::new(px, w, h).within(0, top + (bar * s) as i32, w - self.px(12.0), h);
         c.walk.draw(&mut ink, s, (-self.scroll.0 * s, top as f32 - self.scroll.1 * s), self.dpi);
     }
 }
@@ -605,4 +607,158 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
         _ => {}
     }
     DefWindowProcW(h, m, w, l)
+}
+
+/// `pwb snap pane:<address> <out.bmp>`: press everything in the pane, then try it narrow, beside the Claude panel and
+/// across a switch to private. Says what happened; returns how long to wait before the next step.
+pub fn try_step(main: H, n: u32) -> Option<u32> {
+    let say = |what: &str, good: bool| println!("{} {what}", if good { "ok  " } else { "FAIL" });
+    let point = |x: i32, y: i32| ((y as isize) << 16) | (x as isize & 0xFFFF);
+    let press = |x: i32, y: i32| unsafe {
+        for m in [0x0200, 0x0201, 0x0202] {
+            SendMessageW(hwnd(), m, 0, point(x, y));
+        }
+    };
+    let mid = |r: Px| ((r.0 + r.2) / 2, (r.1 + r.3) / 2);
+    let button = |b: usize| pane(|p| p.button(b)).map(mid).unwrap_or((0, 0));
+    let walk = |f: &dyn Fn(&Walk) -> bool| with(|b| b.crawl.as_ref().map_or(false, |c| f(&c.walk))).unwrap_or(false);
+    let here = || with(|b| b.here()).unwrap_or_default();
+    // A point on the brain with nothing in front of it, and its address.
+    let dot = || pane(|p| {
+        let b = p.brain_box();
+        (b.1..b.3).step_by(4).flat_map(|y| (b.0..b.2).step_by(4).map(move |x| (x, y))).find_map(|(x, y)| p.brain.under(x as f32, y as f32, 5.0 * p.dpi).filter(|i| p.brain.nodes[*i].url.starts_with("http")).map(|i| (x, y, p.brain.nodes[i].url.clone())))
+    }).flatten();
+    let size = |w: f32, h: f32| unsafe {
+        let k = with(|b| b.dpi).unwrap_or(1.0);
+        SetWindowPos(main, null_mut(), 0, 0, (w * k) as i32, (h * k) as i32, 0x16);
+    };
+    let wide = |h: H| unsafe {
+        let mut r = RECT::default();
+        GetClientRect(h, &mut r);
+        r.right
+    };
+    thread_local!(static WAS: RefCell<(String, usize)> = const { RefCell::new((String::new(), 0)) });
+    match n {
+        0 => {
+            say("the pane is open and the spider has marked something", !hwnd().is_null() && walk(&|w| w.done().0 > 0));
+            let (x, y) = button(PAUSE);
+            press(x, y);
+            say("Pause stops it", walk(&|w| w.paused));
+            WAS.with(|w| w.borrow_mut().1 = with(|b| b.crawl.as_ref().map_or(0, |c| c.walk.done().0)).unwrap_or(0));
+            Some(1500)
+        }
+        1 => {
+            let was = WAS.with(|w| w.borrow().1);
+            say("paused, it marks nothing more", walk(&|w| w.done().0 == was));
+            let (x, y) = button(PAUSE);
+            press(x, y);
+            say("pressed again, it goes on", walk(&|w| !w.paused));
+            let z = pane(|p| p.brain.zoom).unwrap_or(0.0);
+            unsafe { SendMessageW(hwnd(), 0x020A, 240 << 16, 0) };
+            say("the wheel zooms", pane(|p| p.brain.zoom > z).unwrap_or(false));
+            unsafe { SendMessageW(hwnd(), 0x020A, (-240i32 as u32 as usize) << 16, 0) };
+            let yaw = pane(|p| p.brain.yaw).unwrap_or(0.0);
+            let (x, y) = pane(|p| mid(p.brain_box())).unwrap_or((0, 0));
+            for (m, dx) in [(0x0201, 0), (0x0200, 60), (0x0202, 60)] {
+                unsafe { SendMessageW(hwnd(), m, 0, point(x + dx, y)) };
+            }
+            say("a drag turns the brain and picks nothing", pane(|p| (p.brain.yaw - yaw).abs() > 0.05 && p.brain.chosen.is_none() && p.drag.is_none()).unwrap_or(false));
+            match dot() {
+                Some((x, y, _)) => {
+                    press(x, y);
+                    say("a click picks a point", pane(|p| p.brain.chosen.is_some()).unwrap_or(false));
+                    press(x, y);
+                }
+                None => say("a click picks a point (none in sight)", false),
+            }
+            let row = pane(|p| p.found.iter().position(|f| f.2.starts_with("http")).map(|i| (mid(p.row(i)), p.found[i].2.clone()))).flatten();
+            WAS.with(|w| w.borrow_mut().0 = here());
+            match row {
+                Some(((x, y), to)) => {
+                    press(x, y);
+                    println!("     row to {to}");
+                }
+                None => say("a row leads somewhere (none did)", false),
+            }
+            Some(6000)
+        }
+        2 => {
+            let was = WAS.with(|w| w.borrow().0.clone());
+            say(&format!("a row opens its page: {}", here()), here() != was && here().starts_with("http"));
+            say("and the spider is let out there", walk(&|w| crawl::key(&w.here) == crawl::key(&here())));
+            let at = here();
+            if let Some((x, y, to)) = dot() {
+                for m in [0x0201, 0x0202, 0x0203, 0x0202] {
+                    unsafe { SendMessageW(hwnd(), m, 0, point(x, y)) };
+                }
+                println!("     point to {to}, from {at}");
+                WAS.with(|w| w.borrow_mut().0 = to);
+            } else {
+                say("a double click opens a point (none in sight)", false);
+            }
+            Some(6000)
+        }
+        3 => {
+            let to = WAS.with(|w| w.borrow().0.clone());
+            say(&format!("a double click opens a point: {}", here()), crawl::key(&here()) == crawl::key(&to) || with(|b| b.history.len() > 2).unwrap_or(false));
+            size(700.0, 700.0);
+            Some(1500)
+        }
+        4 => {
+            let (page, side) = (with(|b| b.size.0).unwrap_or(0), wide(hwnd()));
+            say(&format!("in a narrow window the page keeps the room: page {page}, pane {side}"), side == 0 && page == wide(main));
+            size(1000.0, 800.0);
+            Some(1500)
+        }
+        5 => {
+            let (page, side) = (with(|b| b.size.0).unwrap_or(0), wide(hwnd()));
+            say(&format!("wider, the pane is back: page {page}, pane {side}"), side > 0 && page + side == wide(main));
+            size(1600.0, 900.0);
+            unsafe { PostMessageW(main, super::MSG_PANEL, 1, 0) };
+            Some(2500)
+        }
+        6 => {
+            let (page, side, talk) = (with(|b| b.size.0).unwrap_or(0), wide(hwnd()), wide(panel::hwnd()));
+            say(&format!("beside the Claude panel: page {page}, pane {side}, panel {talk}"), side > 0 && talk > 0 && page + side + talk == wide(main));
+            size(1000.0, 800.0);
+            Some(1500)
+        }
+        7 => {
+            let (page, side, talk) = (with(|b| b.size.0).unwrap_or(0), wide(hwnd()), wide(panel::hwnd()));
+            say(&format!("with both in a narrower window: page {page}, pane {side}, panel {talk}"), talk > 0 && page + side + talk == wide(main) && page > 300);
+            unsafe { PostMessageW(main, super::MSG_PANEL, 0, 0) };
+            size(1200.0, 820.0);
+            Some(1500)
+        }
+        8 => {
+            with(|b| b.flip_private());
+            Some(2500)
+        }
+        9 => {
+            say("a switch to private puts the spider away", private::on() && hwnd().is_null() && with(|b| b.crawl.is_none()).unwrap_or(false));
+            unsafe { PostMessageW(main, super::MSG_CRAWL, 0, 0) };
+            Some(2500)
+        }
+        10 => {
+            say("in private it opens without the shelf", !hwnd().is_null() && pane(|p| [Part::Kept, Part::Read, Part::Walked].iter().all(|k| p.brain.count(*k) == 0)).unwrap_or(false));
+            with(|b| b.flip_private());
+            Some(2500)
+        }
+        11 => {
+            say("back from private it is put away again", !private::on() && hwnd().is_null());
+            unsafe { PostMessageW(main, super::MSG_CRAWL, 0, 0) };
+            Some(7000)
+        }
+        12 => {
+            let (x, y) = button(SHUT);
+            say("it opens again", !hwnd().is_null() && walk(&|w| w.done().0 > 0));
+            press(x, y);
+            Some(800)
+        }
+        13 => {
+            say("its cross closes it", hwnd().is_null() && with(|b| b.crawl.is_none() && b.size.0 == wide(main)).unwrap_or(false));
+            None
+        }
+        _ => None,
+    }
 }

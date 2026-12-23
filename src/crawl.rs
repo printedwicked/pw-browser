@@ -108,6 +108,17 @@ pub fn words(v: &Page, m: &mut dyn Metrics) -> Vec<Word> {
     out
 }
 
+/// How far down the window a bar that stays put along the top reaches: the page goes by under it, and so do the marks.
+pub fn bar(v: &Page, seen: (f32, f32)) -> f32 {
+    let mut end = 0.0f32;
+    for (_, r, fixed) in &v.boxes {
+        if *fixed && r.y <= end + 1.0 && r.y + r.h > end && r.w >= seen.0 * 0.8 && r.y + r.h <= seen.1 * 0.3 {
+            end = r.y + r.h;
+        }
+    }
+    end
+}
+
 /// The part of a title that names the thing, if it is distinct enough to look for in other pages.
 pub fn name_of(title: &str) -> Option<String> {
     let first = title.split([" - ", " | ", " \u{2013} ", " \u{2014} ", " \u{b7} ", ": "].iter().find(|s| title.contains(**s)).copied().unwrap_or("\u{0}")).next()?;
@@ -628,6 +639,21 @@ mod tests {
         let (w, ..) = page("https://a.com/", "<p>One two, <b>three</b></p><p style='display:none'>gone</p>");
         assert_eq!(w.iter().map(|w| w.bare.as_str()).collect::<Vec<_>>(), ["one", "two", "three"]);
         assert!(w[0].r.x < w[1].r.x && w[1].r.x + w[1].r.w <= w[2].r.x + 0.5 && (w[0].r.w - 24.0).abs() < 0.5, "{w:?}");
+    }
+
+    #[test]
+    fn a_bar_along_the_top_hides_marks() {
+        let see = |body: &str| {
+            let dom = html::parse(&format!("<body style='margin:0'>{body}<p>words</p>"));
+            let vp = Viewport { width: 600.0, height: 400.0 };
+            bar(&layout::layout(&dom, &style::compute(&dom, "", vp), vp, &mut M), (600.0, 400.0))
+        };
+        assert_eq!(see("<div style='position:fixed;top:0;left:0;right:0;height:50px'></div>"), 50.0);
+        assert_eq!(see("<div style='position:fixed;top:0;left:0;right:0;height:50px'></div><div style='position:fixed;top:50px;left:0;right:0;height:20px'></div>"), 70.0);
+        assert_eq!(see("<div style='position:fixed;top:0;left:0;right:0;height:390px'></div>"), 0.0, "a backdrop is not a bar");
+        assert_eq!(see("<div style='position:fixed;bottom:0;left:0;right:0;height:50px'></div>"), 0.0);
+        assert_eq!(see("<div style='position:fixed;top:0;left:0;width:90px;height:50px'></div>"), 0.0);
+        assert_eq!(see("<div style='height:50px'></div>"), 0.0);
     }
 
     #[test]
