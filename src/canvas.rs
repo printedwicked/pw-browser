@@ -73,7 +73,7 @@ pub struct Pad {
 impl Pad {
     pub fn new(w: usize, h: usize) -> Pad {
         let (w, h) = (w.min(8192), h.min(8192));
-        Pad { pic: Bitmap { w, h, px: vec![0; w * h] }, s: State::default(), stack: vec![], path: vec![], kept: vec![], pen: (0.0, 0.0), changed: true }
+        Pad { pic: Bitmap { w, h, px: vec![0; w * h], art: None }, s: State::default(), stack: vec![], path: vec![], kept: vec![], pen: (0.0, 0.0), changed: true }
     }
     pub fn save(&mut self) {
         if self.stack.len() < 512 {
@@ -260,7 +260,7 @@ impl Pad {
             let mut mask = vec![0u8; self.pic.w * self.pic.h];
             let w = self.pic.w;
             self.cover(&moved, even, |y, x, r| r.iter().enumerate().for_each(|(i, v)| mask[y * w + x + i] = (v.min(1.0) * 255.0) as u8));
-            let b = Bitmap { w, h: self.pic.h, px: vec![] };
+            let b = Bitmap { w, h: self.pic.h, px: vec![], art: None };
             blur_mask(&mut mask, b.w, b.h, (blur / 2.0) as usize);
             let flat = Ink::Flat(c);
             let shade = shader(&flat, ONE);
@@ -273,8 +273,8 @@ impl Pad {
         }
         let Some(inv) = invert(self.s.m) else { return };
         let shade = shader(ink, inv);
-        let mut pic = std::mem::replace(&mut self.pic, Bitmap { w: 0, h: 0, px: vec![] });
-        let me = Pad { pic: Bitmap { w: pic.w, h: pic.h, px: vec![] }, s: State::default(), stack: vec![], path: vec![], kept: vec![], pen: (0.0, 0.0), changed: false };
+        let mut pic = std::mem::replace(&mut self.pic, Bitmap { w: 0, h: 0, px: vec![], art: None });
+        let me = Pad { pic: Bitmap { w: pic.w, h: pic.h, px: vec![], art: None }, s: State::default(), stack: vec![], path: vec![], kept: vec![], pen: (0.0, 0.0), changed: false };
         let whole = matches!(self.s.mode.as_str(), "copy" | "source-in" | "destination-in" | "source-out" | "destination-atop");
         if whole {
             // These also change what the shape doesn't touch.
@@ -443,8 +443,8 @@ impl Pad {
         };
         let smooth = self.s.smooth;
         let shade = |x: f32, y: f32| { let (u, v) = at(inv, x, y); sample(&img, u, v, smooth) };
-        let mut pic = std::mem::replace(&mut self.pic, Bitmap { w: 0, h: 0, px: vec![] });
-        let me = Pad { pic: Bitmap { w: pic.w, h: pic.h, px: vec![] }, s: State::default(), stack: vec![], path: vec![], kept: vec![], pen: (0.0, 0.0), changed: false };
+        let mut pic = std::mem::replace(&mut self.pic, Bitmap { w: 0, h: 0, px: vec![], art: None });
+        let me = Pad { pic: Bitmap { w: pic.w, h: pic.h, px: vec![], art: None }, s: State::default(), stack: vec![], path: vec![], kept: vec![], pen: (0.0, 0.0), changed: false };
         me.cover(&shape, false, |y, x, r| blend_row(&mut pic, &self.s, y, x, r, &shade));
         self.pic = pic;
     }
@@ -470,8 +470,8 @@ impl Pad {
         };
         let _ = m;
         self.changed = true;
-        let mut pic = std::mem::replace(&mut self.pic, Bitmap { w: 0, h: 0, px: vec![] });
-        let me = Pad { pic: Bitmap { w: pic.w, h: pic.h, px: vec![] }, s: State::default(), stack: vec![], path: vec![], kept: vec![], pen: (0.0, 0.0), changed: false };
+        let mut pic = std::mem::replace(&mut self.pic, Bitmap { w: 0, h: 0, px: vec![], art: None });
+        let me = Pad { pic: Bitmap { w: pic.w, h: pic.h, px: vec![], art: None }, s: State::default(), stack: vec![], path: vec![], kept: vec![], pen: (0.0, 0.0), changed: false };
         me.cover(&shape, false, |y, x, r| blend_row(&mut pic, &self.s, y, x, r, &shade));
         self.pic = pic;
     }

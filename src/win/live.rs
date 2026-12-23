@@ -44,7 +44,7 @@ static IDS: AtomicU64 = AtomicU64::new(1);
 /// Storage that lasts until the browser closes: every site but his own, and everything in private mode.
 static BRIEF: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 
-struct Desk { tx: Mutex<Sender<News>>, hwnd: usize, id: u64, scale: Arc<AtomicU32>, private: bool }
+struct Desk { tx: Mutex<Sender<News>>, hwnd: usize, id: u64, scale: Arc<AtomicU32>, private: bool, site: String }
 
 fn store_file(origin: &str) -> Option<std::path::PathBuf> {
     let name: String = origin.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
@@ -52,7 +52,7 @@ fn store_file(origin: &str) -> Option<std::path::PathBuf> {
 }
 
 impl Outside for Desk {
-    fn metrics(&self, sizes: Arc<HashMap<String, (f32, f32)>>) -> Box<dyn Metrics> { Box::new(Gdi::new(f32::from_bits(self.scale.load(SeqCst)), sizes)) }
+    fn metrics(&self, sizes: Arc<HashMap<String, (f32, f32)>>) -> Box<dyn Metrics> { Box::new(Gdi::on(&self.site, f32::from_bits(self.scale.load(SeqCst)), sizes)) }
     fn fetch(&self, r: &Req) -> Result<Resp, String> {
         // Left over from private mode: nothing more goes out.
         if self.private != private::on() { return Err("stopped".into()); }
@@ -98,7 +98,7 @@ impl Outside for Desk {
         ok.then(|| value.to_string())
     }
     fn gpu(&self) -> Option<Box<dyn crate::gpu::Device>> { super::card::card() }
-    fn letters(&self, text: &str, font: &Font) -> Option<(usize, usize, f32, Vec<u8>)> { Gdi::new(1.0, Arc::default()).mask(text, font) }
+    fn letters(&self, text: &str, font: &Font) -> Option<(usize, usize, f32, Vec<u8>)> { Gdi::on(&self.site, 1.0, Arc::default()).mask(text, font) }
 }
 
 /// How far this computer's clock is ahead of UTC at a moment, in minutes.
@@ -160,7 +160,7 @@ impl Browser {
         if !self.scripted() { return; }
         let (vp, Some(p)) = (self.viewport(), &self.page) else { return };
         let (id, scale) = (IDS.fetch_add(1, SeqCst), Arc::new(AtomicU32::new(self.scale().to_bits())));
-        let desk = Desk { tx: Mutex::new(self.tx.clone()), hwnd: self.hwnd as usize, id, scale: scale.clone(), private: private::on() };
+        let desk = Desk { tx: Mutex::new(self.tx.clone()), hwnd: self.hwnd as usize, id, scale: scale.clone(), private: private::on(), site: super::text::site(&p.url) };
         let start = web::Start { url: self.history.get(self.at).map_or(p.url.clone(), |e| e.url.clone()), base: p.base.clone(), dom: p.dom.clone(), sheets: p.sheets.clone(), look: p.look.clone(), view: vp, dark: false };
         let Some(page) = web::start(start, Arc::new(desk)) else { return };
         if let Some(e) = self.history.get_mut(self.at) { e.live = id; }
@@ -177,6 +177,7 @@ impl Browser {
         }
     }
     pub(super) fn rescale(&mut self) { let s = self.scale(); if let Some(l) = &mut self.live { if l.scale.swap(s.to_bits(), SeqCst) != s.to_bits() { l.view = (0.0, 0.0); } } }
+    pub(super) fn live_fonts(&self) { if let Some(l) = &self.live { l.page.ask(Ask::Fonts); } }
     pub(super) fn live_shown(&self, on: bool) { if let Some(l) = &self.live { l.page.ask(Ask::Shown(on)); } }
 
     pub(super) fn live_news(&mut self, t: Tell, behind: bool) {

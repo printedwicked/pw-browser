@@ -71,7 +71,8 @@ pub struct Ev { pub id: u64, pub kind: &'static str, pub node: NodeId, pub x: f3
     pub mods: u8, pub value: Option<String> }
 pub enum Ask { Event(Ev), Reply(u32, Result<Resp, String>), /// Its address, itself, and whether it is another site's that this page may show but not read.
     Picture(String, Option<Bitmap>, bool), /// Shown, and how many milliseconds drawing it took.
-    Painted(u32), Size(f32, f32), Scrolled(f32, f32), Shown(bool), Hash(String), Stop }
+    Painted(u32), Size(f32, f32), /// Fonts the page asked for have come.
+    Fonts, Scrolled(f32, f32), Shown(bool), Hash(String), Stop }
 
 /// A running page, as the window holds it. Dropping it stops the page.
 pub struct Handle { pub tx: Sender<Ask>, stop: Arc<AtomicU8> }
@@ -533,7 +534,7 @@ const NATIVES: &[(&str, u32, F, i32)] = &[
 fn near(d: &Dom, n: NodeId, by: i32) -> Option<NodeId> { let p = d.nodes[n].parent?; let k = &d.nodes[p].children; let i = k.iter().position(|&c| c == n)? as i32 + by; if i < 0 { None } else { k.get(i as usize).copied() } }
 /// `bold italic 14px Georgia, serif`
 fn font(s: &str) -> layout::Font {
-    let mut f = layout::Font { family: "sans-serif".into(), size10: 100, weight: 400, italic: false };
+    let mut f = layout::Font { family: "sans-serif".into(), size10: 100, weight: 400, italic: false, space10: 0 };
     let mut it = s.split_whitespace();
     while let Some(w) = it.next() {
         match w { "italic" | "oblique" => f.italic = true, "bold" | "bolder" => f.weight = 700, "normal" | "small-caps" => {} _ if w.parse::<u16>().is_ok() => f.weight = w.parse().unwrap_or(400), _ => { let size = w.split('/').next().unwrap_or(w); f.size10 = (css::length_px(size, 16.0).unwrap_or(10.0) * 10.0).clamp(10.0, 6000.0) as u32; f.family = it.collect::<Vec<_>>().join(" "); break; } }
@@ -769,6 +770,7 @@ impl Page {
             Ask::Picture(src, p, far) => { if far { web(&mut self.vm).far.insert(src.clone()); } let ok = p.as_ref().map(|p| (p.w, p.h)); if let Some(p) = p { web(&mut self.vm).add_picture(src.clone(), p); } let s = self.vm.text(&src); let ok = match ok { Some((x, y)) => self.vm.array(vec![Num(x as f64), Num(y as f64)]), None => Null }; self.hook("picture", &[s, ok]); }
             Ask::Painted(ms) => { let w = web(&mut self.vm); w.wanted = false; w.paint = (w.paint + ms) / 2; self.hook("painted", &[]); }
             Ask::Size(x, y) => { let w = web(&mut self.vm); w.view = Viewport { width: x, height: y }; w.stale = true; w.dirty = true; w.metrics = None; w.wanted = false; self.hook("resize", &[]); }
+            Ask::Fonts => { let w = web(&mut self.vm); w.metrics = None; w.stale = true; w.dirty = true; self.hook("resize", &[]); }
             Ask::Scrolled(x, y) => { web(&mut self.vm).scroll = (x, y); self.hook("scroll", &[]); }
             Ask::Shown(b) => { self.shown = b; self.hook("shown", &[Bool(b)]); }
             Ask::Hash(u) => { let w = web(&mut self.vm); w.url = u; self.hook("hash", &[]); }

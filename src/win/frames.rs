@@ -134,7 +134,7 @@ unsafe fn stills(r: H, mut w: usize, mut h: usize, mut step: i32, mut shown: (us
     let sh = if at.is_some() { high.min(shown.1) } else { high };
     let wide = sh * shown.0 / shown.1;
     let sw = if at.is_some() { wide.max(1) } else { wide.clamp(60, 270) };
-    let mut all = Bitmap { w: sw * n + 4 * (n - 1), h: sh, px: vec![0xFF10_1014; (sw * n + 4 * (n - 1)) * sh] };
+    let mut all = Bitmap { w: sw * n + 4 * (n - 1), h: sh, px: vec![0xFF10_1014; (sw * n + 4 * (n - 1)) * sh], art: None };
     for i in 0..n {
         let to = Variant { vt: 20, pad: [0; 3], v: at.map_or(len / n as i64 * i as i64 + len / (n as i64 * 2), |k| (len as f64 * k) as i64), more: 0 };
         if to.v > 0 {
@@ -165,14 +165,14 @@ unsafe fn stills(r: H, mut w: usize, mut h: usize, mut step: i32, mut shown: (us
             if method::<unsafe extern "system" fn(H, *mut *mut c_void, *mut u32, *mut u32) -> i32>(b, 3)(b, &mut p, &mut most, &mut have) >= 0 {
                 let row = if step == 0 { w * 4 } else { step.unsigned_abs() as usize };
                 if row >= w * 4 && have as usize >= row * (h - 1) + w * 4 {
-                    let mut full = Bitmap { w, h, px: Vec::with_capacity(w * h) };
+                    let mut full = Bitmap { w, h, px: Vec::with_capacity(w * h), art: None };
                     for y in 0..h {
                         let y = if step < 0 { h - 1 - y } else { y };
                         let line = std::slice::from_raw_parts((p as *const u8).add(y * row), w * 4);
                         full.px.extend(line.chunks_exact(4).map(|c| 0xFF00_0000 | (c[2] as u32) << 16 | (c[1] as u32) << 8 | c[0] as u32));
                     }
                     if shown != (w, h) {
-                        full = Bitmap { w: shown.0, h: shown.1, px: full.px.chunks_exact(w).take(shown.1).flat_map(|r| &r[..shown.0]).copied().collect() };
+                        full = Bitmap { w: shown.0, h: shown.1, px: full.px.chunks_exact(w).take(shown.1).flat_map(|r| &r[..shown.0]).copied().collect(), art: None };
                     }
                     let small = raster::scale(&full, sw, sh);
                     for y in 0..sh {

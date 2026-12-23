@@ -96,7 +96,7 @@ impl Blank {
             let c = |b: f32| ((b * v).clamp(0.0, 255.0) * cover) as u32;
             *out = ((cover * 255.0) as u32) << 24 | c(226.0) << 16 | c(186.0) << 8 | c(104.0);
         }
-        Bitmap { w, h, px }
+        Bitmap { w, h, px, art: None }
     }
 }
 
@@ -109,7 +109,7 @@ mod tests {
         let page = r#"<main data-config='{"apps":{"coin":{"base":"/custom/coin/"}},"shapes":{"coin":{"label":"Round coin","form":{"kind":"circle"},"sizes":{"30":{"w":30,"h":30},"42":{"w":42,"h":42}}},"tag":{"label":"Dog tag","form":{"kind":"tag","holeR":1.75},"sizes":{"l":{"w":29,"h":51}}}}}'></main>"#;
         let (b, m) = read(page, "https://x/");
         assert_eq!((b.len(), b[0].label.as_str(), b[0].w, b[1].r, m[0].as_str()), (2, "Round coin", 42.0, 1.75, "/custom/coin/"));
-        let art = Bitmap { w: 4, h: 2, px: vec![0xFF808080; 8] };
+        let art = Bitmap { w: 4, h: 2, px: vec![0xFF808080; 8], art: None };
         let p = b[0].mock(&art, 200);
         assert!(p.px[0] == 0 && p.px[p.w * (p.h / 2) + p.w / 2] >> 24 == 255);
         for kind in ["coffin", "superellipse", "roundrect", "new-thing", "tag"] {

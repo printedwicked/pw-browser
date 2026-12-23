@@ -48,7 +48,7 @@ impl Outside for O {
         if std::env::var("NET").is_ok() { eprintln!("  net {} {} {:?}", r.method, r.url, x.as_ref().map(|r| (r.status, r.body.len()))); }
         x
     }
-    fn picture(&self, b: &[u8]) -> Option<Bitmap> { (b.len() > 50).then(|| Bitmap { w: 64, h: 48, px: vec![0xFF80_8080; 64 * 48] }) }
+    fn picture(&self, b: &[u8]) -> Option<Bitmap> { (b.len() > 50).then(|| Bitmap { w: 64, h: 48, px: vec![0xFF80_8080; 64 * 48], art: None }) }
     fn tell(&self, t: Tell) { let _ = self.0.lock().map(|s| s.send(t)); }
 }
 fn main() {

@@ -10,6 +10,8 @@ pub struct Bitmap {
     pub w: usize,
     pub h: usize,
     pub px: Vec<u32>,
+    /// What it was drawn from, if it can be drawn again at any size.
+    pub art: Option<std::sync::Arc<crate::svg::Drawing>>,
 }
 
 pub struct Canvas<'a> {
@@ -193,6 +195,12 @@ fn smear(px: &[u32], w: usize, h: usize, n: usize) -> Vec<u32> {
     out
 }
 
+/// A picture's shape in one flat colour.
+pub fn tinted(img: &Bitmap, c: Rgba) -> Bitmap {
+    let p = premul(c);
+    Bitmap { w: img.w, h: img.h, px: img.px.iter().map(|a| fade(p, a >> 24)).collect(), art: None }
+}
+
 /// Run a picture's colours through a filter.
 pub fn filtered(img: &Bitmap, m: &[[f32; 4]; 3]) -> Bitmap {
     let px = img.px.iter().map(|&p| {
@@ -201,7 +209,7 @@ pub fn filtered(img: &Bitmap, m: &[[f32; 4]; 3]) -> Bitmap {
         let f = |r: &[f32; 4]| (r[0] * c[0] + r[1] * c[1] + r[2] * c[2] + r[3] * a + 0.5).clamp(0.0, a) as u32;
         p & 0xff00_0000 | f(&m[0]) << 16 | f(&m[1]) << 8 | f(&m[2])
     });
-    Bitmap { w: img.w, h: img.h, px: px.collect() }
+    Bitmap { w: img.w, h: img.h, px: px.collect(), art: None }
 }
 
 /// The box an image fills inside `b`: the whole box, or the largest or smallest one with the image's own shape.
@@ -238,7 +246,7 @@ pub fn tiled(img: &Bitmap, across: usize, down: usize) -> Bitmap {
         let row = &img.px[(y % img.h) * img.w..][..img.w];
         (0..across).for_each(|_| px.extend_from_slice(row));
     }
-    Bitmap { w: img.w * across, h: img.h * down, px }
+    Bitmap { w: img.w * across, h: img.h * down, px, art: None }
 }
 
 /// Resize quickly, for pictures that change many times a second: blends between neighbours, on several threads.
@@ -286,7 +294,7 @@ pub fn stretch(img: &Bitmap, w: usize, h: usize) -> Bitmap {
             });
         }
     });
-    Bitmap { w, h, px }
+    Bitmap { w, h, px, art: None }
 }
 
 /// Resize: averages the pixels a smaller picture covers, blends between neighbours for a larger one.
@@ -349,7 +357,7 @@ pub fn scale(img: &Bitmap, w: usize, h: usize) -> Bitmap {
             px[y * w + x] = f(s[0]) << 24 | f(s[1]) << 16 | f(s[2]) << 8 | f(s[3]);
         }
     }
-    Bitmap { w, h, px }
+    Bitmap { w, h, px, art: None }
 }
 
 #[cfg(test)]
@@ -368,9 +376,9 @@ mod tests {
 
     #[test]
     fn scaling_keeps_flat_colour_and_averages() {
-        let b = Bitmap { w: 2, h: 1, px: vec![0xFF00_0000, 0xFFFF_FFFF] };
+        let b = Bitmap { w: 2, h: 1, px: vec![0xFF00_0000, 0xFFFF_FFFF], art: None };
         assert_eq!(scale(&b, 1, 1).px[0], 0xFF80_8080);
-        let flat = Bitmap { w: 3, h: 3, px: vec![0xFF12_3456; 9] };
+        let flat = Bitmap { w: 3, h: 3, px: vec![0xFF12_3456; 9], art: None };
         assert!(scale(&flat, 7, 5).px.iter().all(|p| *p == 0xFF12_3456));
         assert!(scale(&flat, 2, 1).px.iter().all(|p| *p == 0xFF12_3456));
         assert_eq!(fitted(Px(0, 0, 100, 100), 200, 100, Fit::Contain, (0.5, 0.5), (0.0, 0.0), 1.0), Px(0, 25, 100, 75));
@@ -379,17 +387,17 @@ mod tests {
         assert_eq!(size(Fit::Size(Some(20.0), None, true, true), (0.0, 0.0), (0.0, 0.0), 2.0), Px(0, 0, 40, 20));
         assert_eq!(size(Fit::Down, (0.5, 0.5), (0.0, 0.0), 1.0), Px(30, 40, 70, 60));
         // A blur spreads one bright pixel and loses nothing on the way.
-        let mut one = Bitmap { w: 41, h: 41, px: vec![0xFF00_0000; 41 * 41] };
+        let mut one = Bitmap { w: 41, h: 41, px: vec![0xFF00_0000; 41 * 41], art: None };
         one.px[20 * 41 + 20] = 0xFFFF_FFFF;
         let b = blurred(&one, 1.0);
         assert!((b.w, b.h) == (41, 41) && b.px[20 * 41 + 20] & 255 > b.px[20 * 41 + 22] & 255 && b.px[20 * 41 + 22] & 255 > 0 && b.px[0] == 0xFF00_0000);
-        assert!(blurred(&Bitmap { w: 90, h: 60, px: vec![0xFF80_4020; 5400] }, 40.0).px.iter().all(|p| *p == 0xFF80_4020));
-        let t = tiled(&Bitmap { w: 2, h: 1, px: vec![1, 2] }, 2, 2);
+        assert!(blurred(&Bitmap { w: 90, h: 60, px: vec![0xFF80_4020; 5400], art: None }, 40.0).px.iter().all(|p| *p == 0xFF80_4020));
+        let t = tiled(&Bitmap { w: 2, h: 1, px: vec![1, 2], art: None }, 2, 2);
         assert_eq!((t.w, t.h, t.px), (4, 2, vec![1, 2, 1, 2, 1, 2, 1, 2]));
     }
     #[test]
     fn light_and_dark_pictures_mix() {
-        let img = Bitmap { w: 1, h: 2, px: vec![0xff00_0000, 0xff80_8080] };
+        let img = Bitmap { w: 1, h: 2, px: vec![0xff00_0000, 0xff80_8080], art: None };
         let mix = |mix, fade| { let mut px = vec![0xff40_4040u32; 2]; Canvas { w: 1, h: 2, px: &mut px }.picture(&img, 0, 0, Px(0, 0, 1, 2), Px(0, 0, 1, 2), 0.0, &Lay { mix, fade, ..crate::layout::PLAIN }); px };
         assert_eq!(mix(Mix::Screen, None), [0xff40_4040, 0xffa0_a0a0]);
         assert_eq!(mix(Mix::Multiply, None), [0xff00_0000, 0xff20_2020]);
@@ -397,10 +405,10 @@ mod tests {
     }
     #[test]
     fn stretching_keeps_the_picture() {
-        let img = Bitmap { w: 40, h: 30, px: (0..1200u32).map(|i| if i % 40 < 20 { 0xFF20_4060 } else { 0 }).collect() };
+        let img = Bitmap { w: 40, h: 30, px: (0..1200u32).map(|i| if i % 40 < 20 { 0xFF20_4060 } else { 0 }).collect(), art: None };
         let b = stretch(&img, 100, 75);
         assert_eq!((b.px[10], b.px[90], b.px.len()), (0xFF20_4060, 0, 7500));
-        let big = Bitmap { w: 1280, h: 800, px: vec![0x8010_2030; 1280 * 800] };
+        let big = Bitmap { w: 1280, h: 800, px: vec![0x8010_2030; 1280 * 800], art: None };
         let t = std::time::Instant::now();
         assert_eq!(stretch(&big, 2400, 1500).px[5000], 0x8010_2030);
         eprintln!("stretch took {:?}", t.elapsed());

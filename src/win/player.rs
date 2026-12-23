@@ -471,9 +471,9 @@ unsafe fn paint(h: H, target: H) {
             c.fill(all, all, BG, 0.0);
             let k = |v: f32| (v * s.dpi).round() as i32;
             let mut gdi = Gdi::new(s.dpi, Arc::default());
-            let icons = Font { family: "Segoe Fluent Icons, Segoe MDL2 Assets".into(), size10: 170, weight: 400, italic: false };
-            let words = Font { family: "Segoe UI".into(), size10: 130, weight: 600, italic: false };
-            let small = Font { family: "Segoe UI".into(), size10: 130, weight: 400, italic: false };
+            let icons = Font { family: "Segoe Fluent Icons, Segoe MDL2 Assets".into(), size10: 170, weight: 400, italic: false, space10: 0 };
+            let words = Font { family: "Segoe UI".into(), size10: 130, weight: 600, italic: false, space10: 0 };
+            let small = Font { family: "Segoe UI".into(), size10: 130, weight: 400, italic: false, space10: 0 };
             let text = |gdi: &mut Gdi, t: &str, f: &Font, color: Rgba, x: i32, p: Px| {
                 GdiFlush();
                 let (up, down) = gdi.vertical(f);
@@ -563,7 +563,7 @@ unsafe extern "system" fn film_window(h: H, m: u32, w: usize, l: isize) -> isize
                 FillRect(dc, &r, b);
                 DeleteObject(b);
                 let mut gdi = Gdi::new(dpi, Arc::default());
-                let f = Font { family: "Segoe UI".into(), size10: 150, weight: 400, italic: false };
+                let f = Font { family: "Segoe UI".into(), size10: 150, weight: 400, italic: false, space10: 0 };
                 // One sentence to a line.
                 for (i, t) in word.split("  ").enumerate() {
                     let tw = (gdi.width(t, &f) * dpi) as i32;

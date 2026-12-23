@@ -284,7 +284,7 @@ impl Gl {
                 a << 24 | f(16) | f(8) | f(0)
             }));
         }
-        Bitmap { w: self.w, h: self.h, px: out }
+        Bitmap { w: self.w, h: self.h, px: out, art: None }
     }
 
     pub fn op(&mut self, i: usize, a: &[f64; 12]) -> f64 {
@@ -606,7 +606,7 @@ mod tests {
     #[test]
     fn pictures_become_textures() {
         // One half-clear red pixel over one blue: stored blue first with the clearness already counted.
-        let p = Bitmap { w: 1, h: 2, px: vec![0x8080_0000, 0xFF00_00FF] };
+        let p = Bitmap { w: 1, h: 2, px: vec![0x8080_0000, 0xFF00_00FF], art: None };
         assert_eq!(convert(&p, false, false, 0x1908, 0x1401), Some(vec![255, 0, 0, 128, 0, 0, 255, 255]));
         assert_eq!(convert(&p, true, true, 0x1908, 0x1401), Some(vec![0, 0, 255, 255, 128, 0, 0, 128]));
         assert_eq!(convert(&p, false, false, 0x1907, 0x8363), Some([0xF800u16.to_ne_bytes(), 0x001Fu16.to_ne_bytes()].concat()));

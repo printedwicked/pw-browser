@@ -370,6 +370,14 @@ pub fn decode_image(data: &[u8]) -> Option<Bitmap> {
     if data.is_empty() || data.len() > u32::MAX as usize {
         return None;
     }
+    if crate::svg::is(data) {
+        // At its own size for now; it's drawn again, sharp, at whatever size it's shown.
+        let d = crate::svg::file(&String::from_utf8_lossy(data))?;
+        let (w, h) = (d.size.0.round().clamp(1.0, 4096.0), d.size.1.round().clamp(1.0, 4096.0));
+        let mut b = d.draw(w as usize, h as usize);
+        b.art = Some(std::sync::Arc::new(d));
+        return Some(b);
+    }
     unsafe {
         CoInitializeEx(null(), 0);
         let (mut fac, mut dec, mut frame, mut conv) = (null_mut(), null_mut(), null_mut(), null_mut());
@@ -390,7 +398,7 @@ pub fn decode_image(data: &[u8]) -> Option<Bitmap> {
             if ok && method::<Size>(conv, 3)(conv, &mut w, &mut h) >= 0 && w > 0 && h > 0 && (w as u64 * h as u64) < 60_000_000 {
                 let mut px = vec![0u32; w as usize * h as usize];
                 if method::<Copy>(conv, 7)(conv, null(), w * 4, w * h * 4, px.as_mut_ptr() as *mut u8) >= 0 {
-                    let mut b = Bitmap { w: w as usize, h: h as usize, px };
+                    let mut b = Bitmap { w: w as usize, h: h as usize, px, art: None };
                     // Nothing on a screen needs more than this; it keeps photo pages light.
                     let big = b.w.max(b.h);
                     if big > 2600 {

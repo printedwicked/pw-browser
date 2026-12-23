@@ -506,10 +506,19 @@ fn expand_shorthand(name: &str, value: &str, style: &mut Style) {
                 style.insert("font-family".into(), parts[i + 1..].join(" "));
             }
         }
-        "background" => {
+        "grid-template" | "grid" => {
+            // Rows, then columns; areas are strings among the rows, each with its row's height after it.
+            let (rows, cols) = match css::split_top(value, '/') { v if v.len() == 2 => (v[0].trim().to_string(), v[1].trim().to_string()), v => (v[0].trim().to_string(), String::new()) };
+            let parts = css::split_top(&rows, ' ');
+            let named: Vec<&str> = parts.iter().map(String::as_str).filter(|p| p.starts_with(['"', '\''])).collect();
+            style.insert("grid-template-areas".into(), named.join(" "));
+            style.insert("grid-template-columns".into(), cols);
+            style.insert("grid-template-rows".into(), parts.iter().map(String::as_str).filter(|p| !p.starts_with(['"', '\'']) && !p.is_empty()).collect::<Vec<_>>().join(" "));
+        }
+        "background" | "mask" | "-webkit-mask" => {
             // Layers, front to back; each part is told by its looks.
-            for k in ["background-color", "background-image", "background-size", "background-position", "background-repeat"] {
-                style.remove(k);
+            for k in ["color", "image", "size", "position", "repeat"] {
+                style.remove(&format!("{name}-{k}"));
             }
             let (mut image, mut size, mut at, mut repeat) = (vec![], vec![], vec![], vec![]);
             for layer in css::split_top(value, ',') {
@@ -520,7 +529,7 @@ fn expand_shorthand(name: &str, value: &str, style: &mut Style) {
                         "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "round" | "space" => r.push(part),
                         "scroll" | "fixed" | "local" | "border-box" | "padding-box" | "content-box" | "none" | "" => {}
                         _ if part.contains("gradient(") || part.starts_with("url(") => i = part,
-                        _ if crate::color::parse(&part).is_some() => {
+                        _ if name == "background" && crate::color::parse(&part).is_some() => {
                             style.insert("background-color".into(), part);
                         }
                         _ if slash => s.push(part),
@@ -534,8 +543,8 @@ fn expand_shorthand(name: &str, value: &str, style: &mut Style) {
                 repeat.push(or(r, "repeat"));
             }
             // What it says about size and place counts for a picture set later on, too.
-            for (k, v) in [("background-image", image), ("background-size", size), ("background-position", at), ("background-repeat", repeat)] {
-                style.insert(k.into(), v.join(", "));
+            for (k, v) in [("image", image), ("size", size), ("position", at), ("repeat", repeat)] {
+                style.insert(format!("{name}-{k}"), v.join(", "));
             }
             style.insert(name.into(), value.into());
         }

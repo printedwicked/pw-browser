@@ -19,6 +19,8 @@ pub struct Font {
     pub size10: u32,
     pub weight: u16,
     pub italic: bool,
+    /// `letter-spacing`, in tenths of a CSS pixel.
+    pub space10: i32,
 }
 
 /// What layout needs to know about the outside world.
@@ -87,9 +89,11 @@ pub struct Lay {
     pub filter: Option<[[f32; 4]; 3]>,
     /// How far the blur spreads, in CSS pixels.
     pub blur: f32,
+    /// Only the picture's shape counts, filled with this.
+    pub tint: Option<Rgba>,
 }
 
-pub const PLAIN: Lay = Lay { at: (0.5, 0.5), off: (0.0, 0.0), mix: Mix::Plain, fade: None, solid: 1.0, filter: None, blur: 0.0 };
+pub const PLAIN: Lay = Lay { at: (0.5, 0.5), off: (0.0, 0.0), mix: Mix::Plain, fade: None, solid: 1.0, filter: None, blur: 0.0, tint: None };
 
 #[derive(Debug, Clone)]
 pub enum Paint {
@@ -99,6 +103,7 @@ pub enum Paint {
     Border { width: [f32; 4], color: [Rgba; 4], radius: f32 },
     Text { text: String, font: std::sync::Arc<Font>, color: Rgba, underline: bool, strike: bool },
     Image { src: String, fit: Fit, radius: f32, lay: Lay },
+    Drawing { art: std::sync::Arc<crate::svg::Drawing>, lay: Lay },
 }
 
 #[derive(Debug, Clone)]
@@ -217,9 +222,11 @@ impl Frag {
                     *radius *= k;
                     *width = width.map(|w| w * k);
                 }
+                Paint::Drawing { .. } => {}
                 Paint::Text { font, .. } => {
                     let mut f = Font::clone(font);
                     f.size10 = ((f.size10 as f32 * k).round() as u32).max(1);
+                    f.space10 = (f.space10 as f32 * k).round() as i32;
                     *font = std::sync::Arc::new(f);
                 }
             }
@@ -491,6 +498,7 @@ impl Engine<'_> {
             size10: (self.st.font_px(n).clamp(1.0, 600.0) * 10.0).round() as u32,
             weight,
             italic: matches!(self.get(n, "font-style"), "italic" | "oblique"),
+            space10: self.len(n, "letter-spacing", None).map_or(0, |v| (v.clamp(-100.0, 200.0) * 10.0).round() as i32),
         })
     }
 
@@ -1639,11 +1647,17 @@ impl Engine<'_> {
         let radius = split_top(self.get(n, "border-radius"), ' ').first().and_then(|v| length::resolve(v, self.st.font_px(n), Some(w.min(h)), self.vp)).unwrap_or(0.0).clamp(0.0, w.min(h) / 2.0);
         let mut own: Vec<Item> = vec![];
         let mut add = |paint| own.push(Item { r, fixed: false, clip: None, paint });
-        if let Some(color) = self.color(n, "background-color").filter(|c| c.3 > 0) {
+        let lay = self.lay(n);
+        // An icon cut out of a flat colour: the picture gives the shape.
+        let mask = ["mask-image", "-webkit-mask-image"].iter().find_map(|k| css_url(split_top(self.get(n, k), ',').first()?).map(|u| (u, k.trim_end_matches("image"))));
+        if let (Some(color), Some((src, kind))) = (self.color(n, "background-color").filter(|c| c.3 > 0), &mask) {
+            let first = |k: &str| split_top(self.get(n, &format!("{kind}{k}")), ',').first().map_or(String::new(), |v| v.trim().to_string());
+            let (at, off) = self.spot(n, &first("position"), 0.0);
+            let fit = self.sized(n, &first("size"), &first("repeat"), w, h);
+            add(Paint::Image { src: src.clone(), fit, radius, lay: Lay { at, off, tint: Some(color), ..lay } });
+        } else if let Some(color) = self.color(n, "background-color").filter(|c| c.3 > 0) {
             add(Paint::Rect { color, radius });
         }
-        // Layers are listed front to back.
-        let lay = self.lay(n);
         let layers = split_top(self.get(n, "background-image"), ',');
         let nth = |k: &str, i: usize| {
             let v = split_top(self.get(n, k), ',');
@@ -1653,23 +1667,7 @@ impl Engine<'_> {
             if let Some(g) = gradient(layer) {
                 add(Paint::Gradient { from: g.0, to: g.1, across: g.2, radius });
             } else if let Some(src) = css_url(layer) {
-                let size = nth("background-size", i);
-                let repeat = nth("background-repeat", i);
-                let (rx, ry) = match repeat.split_once(' ') {
-                    Some((x, y)) => (x != "no-repeat", y.trim() != "no-repeat"),
-                    None => (!matches!(repeat.as_str(), "no-repeat" | "repeat-y"), !matches!(repeat.as_str(), "no-repeat" | "repeat-x")),
-                };
-                let fit = match size.as_str() {
-                    "cover" => Fit::Cover,
-                    "contain" if !rx && !ry => Fit::Contain,
-                    // Repeating to fill what's left over is rare and never wanted; one centred copy reads the same.
-                    "contain" => Fit::Contain,
-                    v => {
-                        let mut two = split_top(v, ' ').into_iter();
-                        let mut one = |base: f32| two.next().filter(|t| t != "auto").and_then(|t| length::resolve(&t, self.st.font_px(n), Some(base), self.vp)).filter(|v| *v > 0.0);
-                        Fit::Size(one(w), one(h), rx, ry)
-                    }
-                };
+                let fit = self.sized(n, &nth("background-size", i), &nth("background-repeat", i), w, h);
                 let (at, off) = self.spot(n, &nth("background-position", i), 0.0);
                 add(Paint::Image { src, fit, radius, lay: Lay { at, off, ..lay } });
             }
@@ -1683,6 +1681,24 @@ impl Engine<'_> {
             add(Paint::Border { width: e.b, color, radius });
         }
         f.items.append(&mut own);
+    }
+
+    /// `background-size` and `-repeat` (or a mask's), for a box this large.
+    fn sized(&self, n: NodeId, size: &str, repeat: &str, w: f32, h: f32) -> Fit {
+        let (rx, ry) = match repeat.split_once(' ') {
+            Some((x, y)) => (x != "no-repeat", y.trim() != "no-repeat"),
+            None => (!matches!(repeat, "no-repeat" | "repeat-y"), !matches!(repeat, "no-repeat" | "repeat-x")),
+        };
+        match size {
+            "cover" => Fit::Cover,
+            // Repeating to fill what's left over is rare and never wanted; one copy reads the same.
+            "contain" => Fit::Contain,
+            v => {
+                let mut two = split_top(v, ' ').into_iter();
+                let mut one = |base: f32| two.next().filter(|t| t != "auto").and_then(|t| length::resolve(&t, self.st.font_px(n), Some(base), self.vp)).filter(|v| *v > 0.0);
+                Fit::Size(one(w), one(h), rx, ry)
+            }
+        }
     }
 
     /// `right 10px center` and the like: how far along each way (0 to 1), and pixels on top of that.
@@ -1744,7 +1760,7 @@ impl Engine<'_> {
             solid *= self.get(k, "opacity").trim().parse::<f32>().map_or(1.0, |o| o.clamp(0.0, 1.0));
             up = self.dom.nodes[k].parent;
         }
-        Lay { at, off, mix, fade, solid, filter: filter(self.get(n, "filter")), blur: self.blur(n) }
+        Lay { at, off, mix, fade, solid, filter: filter(self.get(n, "filter")), blur: self.blur(n), tint: None }
     }
 
     fn draw_replaced(&mut self, n: NodeId, w: f32, h: f32, out: &mut Frag) {
@@ -1758,6 +1774,11 @@ impl Engine<'_> {
         let mut push = |r, paint| out.items.push(Item { r, fixed: false, clip: Some(Rect::new(-6.0, -4.0, w + 12.0, h + 8.0)), paint });
         let framed = |e: &Self| ["top", "bottom"].iter().any(|s| !e.get(n, &format!("border-{s}-style")).is_empty());
         match tag.as_str() {
+            "svg" => {
+                if w > 0.0 && h > 0.0 {
+                    push(r, Paint::Drawing { art: std::sync::Arc::new(crate::svg::read(self.dom, n, self.st)), lay });
+                }
+            }
             // Whatever a script has drawn; the picture is filed under the element's number.
             "canvas" => push(r, Paint::Image { src: format!("canvas:{n}"), fit: Fit::Fill, radius: 0.0, lay }),
             "img" | "video" => {
@@ -1787,7 +1808,7 @@ impl Engine<'_> {
                     let d = (w.min(h) * 0.3).clamp(36.0, 76.0);
                     let (x, y) = ((w - d) / 2.0, (h - d) / 2.0);
                     push(Rect::new(x, y, d, d), Paint::Rect { color: Rgba(0, 0, 0, 170), radius: d / 2.0 });
-                    let font = Font { family: "Segoe UI Symbol".into(), size10: (d * 4.6) as u32, weight: 400, italic: false };
+                    let font = Font { family: "Segoe UI Symbol".into(), size10: (d * 4.6) as u32, weight: 400, italic: false, space10: 0 };
                     let (tw, (up, down)) = (self.m.width("\u{25B6}", &font), self.m.vertical(&font));
                     push(Rect::new(x + (d - tw) / 2.0 + d * 0.03, y + (d - up - down) / 2.0, tw, up + down), Paint::Text { text: "\u{25B6}".into(), font: std::sync::Arc::new(font), color: Rgba(255, 255, 255, 255), underline: false, strike: false });
                 }
@@ -2681,7 +2702,7 @@ pub fn image_source(dom: &Dom, n: NodeId) -> Option<String> {
         // Without a cover, a frame from the film itself.
         return dom.attr(n, "poster").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).or_else(|| film(dom, n).map(|f| format!("film:{f}")));
     }
-    let src = dom.attr(n, "src").map(str::trim).filter(|s| !s.is_empty() && !s.starts_with("data:image/svg"));
+    let src = dom.attr(n, "src").map(str::trim).filter(|s| !s.is_empty());
     let lazy = ["data-src", "data-lazy-src", "data-original"].iter().find_map(|a| dom.attr(n, a)).filter(|s| !s.trim().is_empty());
     let set = || dom.attr(n, "srcset").and_then(|s| s.split(',').next()).and_then(|s| s.split_whitespace().next());
     match src {
@@ -2698,7 +2719,9 @@ pub fn hit(p: &Page, st: &Styles, x: f32, y: f32, scroll: (f32, f32)) -> Option<
 /// `url("x")` -> `x`
 pub fn css_url(v: &str) -> Option<String> {
     let inner = v.trim().strip_prefix("url(")?.strip_suffix(')')?;
-    Some(inner.trim().trim_matches(['"', '\'']).to_string()).filter(|s| !s.is_empty())
+    let inner = inner.trim().trim_matches(['"', '\'']);
+    // A backslash in front of a quote is only there to keep the string going.
+    Some(if inner.contains('\\') { inner.replace("\\\"", "\"").replace("\\'", "'") } else { inner.to_string() }).filter(|s| !s.is_empty())
 }
 
 fn clipped_away(clip: &str) -> bool {
@@ -2898,6 +2921,17 @@ mod tests {
         assert_eq!(fit("background:#000 center/cover no-repeat;background-image:url(a.png)").0, Fit::Cover);
         assert_eq!(fit("background:url(a.png) right 10px top/50% auto no-repeat"), (Fit::Size(Some(50.0), None, false, false), (1.0, 0.0), (-10.0, 0.0), 0.0));
         assert_eq!(fit("background:url(a.png);filter:blur(6px)"), (Fit::Size(None, None, true, true), (0.0, 0.0), (0.0, 0.0), 6.0));
+    }
+    #[test]
+    fn icons_and_drawings() {
+        let p = page("<svg viewBox='0 0 4 2' style='width:40px'><path d='M0 0h1v1z'/></svg><i style=\"display:block;width:9px;height:9px;background-color:red;-webkit-mask-image:url('data:image/svg+xml;utf8,<svg xmlns=\\'x\\'></svg>');-webkit-mask-size:contain\"></i>", 200.0);
+        let d = p.items.iter().find(|i| matches!(i.paint, Paint::Drawing { .. })).unwrap();
+        assert_eq!((d.r.w, d.r.h), (40.0, 20.0));
+        let Some(Paint::Image { src, fit, lay, .. }) = p.items.iter().map(|i| &i.paint).find(|p| matches!(p, Paint::Image { .. })) else { panic!() };
+        assert!(src.ends_with("<svg xmlns='x'></svg>") && *fit == Fit::Contain && lay.tint.is_some(), "{src}");
+        assert!(boxes(&p).is_empty());
+        let p = page("<div style=\"display:grid;column-gap:10px;grid-template:min-content 1fr / 50px minmax(0,1fr);grid-template-areas:'a a' 'b c'\"><b style='grid-area:c;background:red'>x</b></div>", 200.0);
+        assert_eq!(boxes(&p)[0].x, 60.0);
     }
     #[test]
     fn filters_add_up() {

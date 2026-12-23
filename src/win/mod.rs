@@ -68,6 +68,8 @@ const STACK: usize = 256 << 20;
 enum News {
     Page(u64, Box<Loaded>),
     Picture(u64, String, Option<Bitmap>),
+    /// Fonts a page asked for are here.
+    Fonts(u64),
     /// From a page's own thread, by its number.
     Live(u64, crate::web::Tell),
     /// Something to tell the person, at the bottom of the window.
@@ -623,8 +625,8 @@ impl Browser {
         }
         unsafe { GdiFlush() };
         let clip = RECT { left: d.0, top: d.1, right: d.2, bottom: d.3 };
-        let bold = Font { family: "Segoe UI".into(), size10: 130, weight: 600, italic: false };
-        let small = Font { family: "Segoe UI".into(), size10: 120, weight: 400, italic: false };
+        let bold = Font { family: "Segoe UI".into(), size10: 130, weight: 600, italic: false, space10: 0 };
+        let small = Font { family: "Segoe UI".into(), size10: 120, weight: 400, italic: false, space10: 0 };
         gdi.draw(dc, if self.dock_open { "Relief" } else { "Relief  +" }, &bold, BRASS, d.0 + self.px(12.0), d.1 + self.px(5.0), clip);
         if self.dock_open {
             gdi.draw(dc, "\u{2013}", &bold, BRASS, d.2 - self.px(22.0), d.1 + self.px(4.0), clip);
@@ -993,8 +995,8 @@ impl Browser {
 
     fn paint_tabs(&self, c: &mut Canvas, dc: H, gdi: &mut Gdi) {
         let all = Px(0, 0, self.size.0, self.size.1);
-        let words = Font { family: "Segoe UI".into(), size10: 125, weight: 400, italic: false };
-        let glyph = Font { family: "Segoe Fluent Icons, Segoe MDL2 Assets".into(), size10: 90, weight: 400, italic: false };
+        let words = Font { family: "Segoe UI".into(), size10: 125, weight: 400, italic: false, space10: 0 };
+        let glyph = Font { family: "Segoe Fluent Icons, Segoe MDL2 Assets".into(), size10: 90, weight: 400, italic: false, space10: 0 };
         for i in 0..self.tabs.len() {
             let b = self.tab_box(i);
             let on = i == self.front;
@@ -1261,7 +1263,7 @@ impl Browser {
         while let Ok(n) = self.rx.try_recv() {
             // Something for a tab behind: bring it forward for a moment, then put it back.
             let id = match &n {
-                News::Page(id, _) | News::Picture(id, ..) => *id,
+                News::Page(id, _) | News::Picture(id, ..) | News::Fonts(id) => *id,
                 _ => self.ticket,
             };
             let live = if let News::Live(id, _) = &n { Some(*id) } else { None };
@@ -1328,6 +1330,7 @@ impl Browser {
                             self.goto = Some(g);
                         }
                     }
+                    self.fetch_fonts();
                     // A running page fetches its own pictures.
                     self.enliven();
                     // A page that never settles is pictured anyway.
@@ -1371,6 +1374,13 @@ impl Browser {
                     archive::want(url, title);
                     unsafe { PostMessageW(self.hwnd, MSG_ASK, 0, 0) };
                 }
+                News::Fonts(id) if id == self.ticket => {
+                    if !behind {
+                        self.relayout();
+                        self.redraw();
+                    }
+                    self.live_fonts();
+                }
                 News::Picture(id, src, pic) if id == self.ticket => {
                     self.left = self.left.saturating_sub(1);
                     if let Some(p) = pic {
@@ -1385,6 +1395,17 @@ impl Browser {
                 _ => {}
             }
         }
+    }
+
+    fn fetch_fonts(&self) {
+        let Some(p) = self.page.as_ref().filter(|p| p.css.contains("@font-face")) else { return };
+        let (tx, id, hwnd) = (self.tx.clone(), self.ticket, self.hwnd as usize);
+        let (page, base, css) = (p.url.clone(), p.base.clone(), p.css.clone());
+        std::thread::spawn(move || {
+            if text::bring(&page, &base, &css) && tx.send(News::Fonts(id)).is_ok() {
+                unsafe { PostMessageW(hwnd as H, MSG_READY, 0, 0) };
+            }
+        });
     }
 
     fn fetch_pictures(&mut self) {
@@ -1428,12 +1449,13 @@ impl Browser {
         let key = vp.width.round() as u32;
         let ready = self.styles.take().filter(|s| s.0 == key);
         let sizes: Arc<HashMap<String, (f32, f32)>> = Arc::new(self.pictures.iter().map(|(k, b)| (k.clone(), (b.w as f32, b.h as f32))).collect());
+        let site = text::site(&p.url);
         let done = std::thread::scope(|s| {
             std::thread::Builder::new()
                 .stack_size(STACK)
                 .spawn_scoped(s, || {
                     let st = ready.map(|r| r.1).unwrap_or_else(|| Arc::new(style::compute(&p.dom, &p.css, vp)));
-                    let v = layout::layout(&p.dom, &st, vp, &mut Gdi::new(scale, sizes));
+                    let v = layout::layout(&p.dom, &st, vp, &mut Gdi::on(&site, scale, sizes));
                     (st, v)
                 })
                 .ok()
@@ -1454,7 +1476,7 @@ impl Browser {
                 self.view = None;
             }
         }
-        self.gdi = Some(Gdi::new(scale, Arc::default()));
+        self.gdi = Some(Gdi::on(&site, scale, Arc::default()));
         self.clamp();
     }
 
@@ -1657,12 +1679,13 @@ impl Browser {
                         continue;
                     }
                     let same = (pic.w, pic.h) == (fw, fh);
-                    let img = if same && lay.filter.is_none() && lay.blur == 0.0 {
+                    let img = if same && lay.filter.is_none() && lay.blur == 0.0 && lay.tint.is_none() {
                         pic
                     } else {
-                        let tint = lay.filter.map_or(0, |m| m.iter().flatten().fold(1u64, |h, v| (h ^ v.to_bits() as u64).wrapping_mul(0x100_0000_01b3))) ^ (lay.blur.to_bits() as u64) << 20;
+                        let tint = lay.filter.map_or(0, |m| m.iter().flatten().fold(1u64, |h, v| (h ^ v.to_bits() as u64).wrapping_mul(0x100_0000_01b3))) ^ (lay.blur.to_bits() as u64) << 20 ^ lay.tint.map_or(0, |t| 1 << 60 | (t.0 as u64) << 24 | (t.1 as u64) << 16 | (t.2 as u64) << 8 | t.3 as u64);
                         self.scaled.entry((src.clone(), fw, fh, tint)).or_insert_with(|| {
-                            let p = if same { Bitmap::clone(pic) } else if src.starts_with("canvas:") { raster::stretch(pic, fw, fh) } else { raster::scale(pic, fw, fh) };
+                            let p = if let Some(a) = &pic.art { a.draw(fw, fh) } else if same { Bitmap::clone(pic) } else if src.starts_with("canvas:") { raster::stretch(pic, fw, fh) } else { raster::scale(pic, fw, fh) };
+                            let p = match lay.tint { Some(t) => raster::tinted(&p, t), None => p };
                             let p = match &lay.filter { Some(m) => raster::filtered(&p, m), None => p };
                             Arc::new(if lay.blur > 0.0 { raster::blurred(&p, lay.blur * s) } else { p })
                         })
@@ -1693,6 +1716,18 @@ impl Browser {
                         if !ry { break; }
                         y += ih;
                     }
+                }
+                Paint::Drawing { art, lay } => {
+                    let (w, h) = ((b.2 - b.0) as usize, (b.3 - b.1) as usize);
+                    if w == 0 || h == 0 || w * h > 16_000_000 {
+                        continue;
+                    }
+                    // One that keeps changing would fill the memory with its old selves.
+                    if self.scaled.len() > 800 {
+                        self.scaled.clear();
+                    }
+                    let img = self.scaled.entry(("svg:".into(), w, h, art.key)).or_insert_with(|| Arc::new(art.draw(w, h)));
+                    c.picture(img, b.0, b.1, b, clip, 0.0, lay);
                 }
                 Paint::Text { text, font, color, underline, strike } => {
                     if color.3 < 20 {
@@ -1739,7 +1774,7 @@ impl Browser {
         let f = self.field();
         c.fill(f, all, FIELD, (f.3 - f.1) as f32 / 2.0);
         let mut gdi = Gdi::new(self.dpi, Arc::default());
-        let glyphs = Font { family: "Segoe Fluent Icons, Segoe MDL2 Assets".into(), size10: 150, weight: 400, italic: false };
+        let glyphs = Font { family: "Segoe Fluent Icons, Segoe MDL2 Assets".into(), size10: 150, weight: 400, italic: false, space10: 0 };
         self.paint_tabs(c, dc, &mut gdi);
         for (b, g, live) in [
             (Hot::Back, "\u{E72B}", self.at > 0),
@@ -1774,7 +1809,7 @@ impl Browser {
                 }
             }
             unsafe { GdiFlush() };
-            let f = Font { family: "Segoe UI".into(), size10: 130, weight: 600, italic: false };
+            let f = Font { family: "Segoe UI".into(), size10: 130, weight: 600, italic: false, space10: 0 };
             let tw = (crate::layout::Metrics::width(&mut gdi, word, &f) * self.dpi) as i32;
             gdi.draw(dc, word, &f, if on { BG } else { BRASS }, (r.0 + r.2 - tw) / 2, r.1 + self.px(8.0), RECT { left: r.0, top: r.1, right: r.2, bottom: r.3 });
         }
@@ -1788,7 +1823,7 @@ impl Browser {
             _ => String::new(),
         };
         if !note.is_empty() {
-            let small = Font { family: "Segoe UI".into(), size10: 120, weight: 400, italic: false };
+            let small = Font { family: "Segoe UI".into(), size10: 120, weight: 400, italic: false, space10: 0 };
             let note: String = note.chars().take(160).collect();
             let tw = (crate::layout::Metrics::width(&mut gdi, &note, &small) * self.dpi) as i32;
             let (pad, bh) = (self.px(8.0), self.px(24.0));
@@ -1799,7 +1834,7 @@ impl Browser {
         }
         // How fast things are moving, at the other end.
         if !self.rate.is_empty() {
-            let small = Font { family: "Segoe UI".into(), size10: 120, weight: 600, italic: false };
+            let small = Font { family: "Segoe UI".into(), size10: 120, weight: 600, italic: false, space10: 0 };
             let tw = (crate::layout::Metrics::width(&mut gdi, &self.rate, &small) * self.dpi) as i32;
             let (pad, bh, edge) = (self.px(8.0), self.px(24.0), self.dock().map_or(w - self.px(12.0), |d| d.0 - self.px(8.0)));
             let r = Px(edge - tw - 2 * pad, h - bh, edge, h);

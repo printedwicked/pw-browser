@@ -136,6 +136,8 @@ extern "system" {
     pub fn GetTextExtentPoint32W(dc: H, s: *const u16, n: i32, z: *mut SIZE) -> i32;
     pub fn GetTextMetricsW(dc: H, t: *mut TEXTMETRICW) -> i32;
     pub fn ExtTextOutW(dc: H, x: i32, y: i32, o: u32, r: *const RECT, s: *const u16, n: u32, dx: *const i32) -> i32;
+    pub fn SetTextCharacterExtra(dc: H, n: i32) -> i32;
+    pub fn AddFontMemResourceEx(p: *const c_void, n: u32, x: H, got: *mut u32) -> H;
     pub fn SetTextColor(dc: H, c: u32) -> u32;
     pub fn SetBkColor(dc: H, c: u32) -> u32;
     pub fn SetBkMode(dc: H, m: i32) -> i32;
@@ -153,6 +155,10 @@ extern "system" {
 extern "system" {
     pub fn CoInitializeEx(r: *const c_void, f: u32) -> i32;
     pub fn CoCreateInstance(c: *const GUID, o: H, ctx: u32, i: *const GUID, out: *mut H) -> i32;
+}
+#[link(name = "dwrite")]
+extern "system" {
+    pub fn DWriteCreateFactory(kind: u32, i: *const GUID, out: *mut H) -> i32;
 }
 #[link(name = "shlwapi")]
 extern "system" {
