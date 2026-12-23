@@ -811,6 +811,11 @@ impl Browser {
         }
     }
 
+    /// The video pages this page lists.
+    fn listed(&self) -> Vec<(String, String)> {
+        self.page.as_ref().map_or(vec![], |p| crate::site::video_pages(&p.dom, &p.base))
+    }
+
     /// Follow a choice from a menu. The numbers are the menu's own.
     fn chose(&mut self, n: usize) {
         let from = self.here();
@@ -846,6 +851,15 @@ impl Browser {
                 }
             }
             11 => self.look_for(true),
+            12 => {
+                let list = self.listed();
+                let n = private::later_all(&list);
+                self.say(match (n, list.len() - n) {
+                    (0, _) => "All of these are in line or saved already.".into(),
+                    (n, 0) => format!("{n} videos in line. They'll come one at a time while private mode is on."),
+                    (n, old) => format!("{n} more videos in line; {old} were there already."),
+                });
+            }
             6 => {
                 let list = self.page.as_ref().map_or(vec![], |p| p.videos.clone());
                 self.take_videos(list);
@@ -2995,6 +3009,10 @@ unsafe fn menu(h: H, videos: bool) {
         if !films.is_empty() {
             line();
         }
+        let listed = if secret { with(|b| b.listed().len()).unwrap_or(0) } else { 0 };
+        if listed > 1 {
+            add(12, &format!("Watch later: all {listed} videos on this page"));
+        }
         if web {
             add(7, if secret { "Watch this page later" } else { "Send this page to the Vault (YouTube and most others)" });
         }
@@ -3019,6 +3037,10 @@ unsafe fn menu(h: H, videos: bool) {
         if secret {
             if link {
                 add(4, "Watch later");
+            }
+            let listed = with(|b| b.listed().len()).unwrap_or(0);
+            if listed > 1 {
+                add(12, &format!("Watch later: all {listed} videos on this page"));
             }
             if web {
                 add(5, "Pin this site");

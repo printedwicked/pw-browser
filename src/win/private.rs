@@ -96,6 +96,19 @@ pub fn later(address: &str, page: &str, title: &str) {
     work();
 }
 
+/// Put every video page listed on this one in line. How many of them are new.
+pub fn later_all(list: &[(String, String)]) -> usize {
+    let new = with(|v| {
+        let had: std::collections::HashSet<String> = v.iter().filter(|i| "wr".contains(i.kind.as_str())).map(|i| i.url.clone()).collect();
+        let new: Vec<&(String, String)> = list.iter().filter(|l| !had.contains(&l.0)).collect();
+        v.retain(|i| !(i.kind == "f" && new.iter().any(|l| l.0 == i.url)));
+        v.extend(new.iter().map(|l| Item { kind: "w".into(), when: shelf::now(), url: l.0.clone(), title: l.1.clone(), ..Item::default() }));
+        new.len()
+    });
+    work();
+    new
+}
+
 /// Fetch what's waiting, one at a time, for as long as the mode is on. It picks up where it left off next time.
 pub fn work() {
     if !on() || BUSY.swap(true, SeqCst) {

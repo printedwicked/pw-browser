@@ -30,7 +30,7 @@ Not there yet: attaching files to forms, `::before` and `::after`, words and mas
 | Rate meter | bytes down and up a second, at the bottom of the window, in the map and in the player |
 | Relief dock, `bench`, `pins` | pictures to MeshSmith for depth maps, or mocked up on the shop's live list of blanks |
 | Find (Ctrl+F) | words on the page, with a count; Enter or F3 for the next, Shift for the one before, Esc to close |
-| Private (Ctrl+Shift+H) | its own encrypted history, pins and watch-later queue |
+| Private (Ctrl+Shift+H) | its own encrypted history, pins and watch-later queue; right-click a list of videos to queue all of them |
 | `work` | workspaces, opened in the everyday browser |
 | Tabs and forms | sign-ins to the owner's own sites are kept encrypted, behind Windows Hello; other sites get no cookies |
 | `pwb drive` | steers the window from a terminal while its box is ticked |
