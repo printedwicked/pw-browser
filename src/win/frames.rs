@@ -84,7 +84,7 @@ fn look(from: &str, n: usize, high: usize, at: Option<f64>) -> Option<(u64, Bitm
         if MFStartup(0x0002_0070, 1) < 0 {
             return None;
         }
-        let (mut a, mut r, mut t, mut now) = (null_mut(), null_mut(), null_mut(), null_mut());
+        let (mut a, mut r, mut t) = (null_mut(), null_mut(), null_mut());
         let mut out = None;
         MFCreateAttributes(&mut a, 1);
         method::<SetNum>(a, 21)(a, &CONVERT, 1);
@@ -92,28 +92,37 @@ fn look(from: &str, n: usize, high: usize, at: Option<f64>) -> Option<(u64, Bitm
             method::<SetId>(t, 24)(t, &MAJOR, &kind(0x7364_6976));
             method::<SetId>(t, 24)(t, &SUB, &kind(22));
             let set = method::<unsafe extern "system" fn(H, u32, *const u32, H) -> i32>(r, 7)(r, PICTURE, null(), t);
-            let got = method::<unsafe extern "system" fn(H, u32, *mut H) -> i32>(r, 6)(r, PICTURE, &mut now);
             let mut len = Variant { vt: 0, pad: [0; 3], v: 0, more: 0 };
             method::<unsafe extern "system" fn(H, u32, *const GUID, *mut Variant) -> i32>(r, 12)(r, u32::MAX, &LENGTH, &mut len);
-            if set >= 0 && got >= 0 {
-                let (mut size, mut step) = (0u64, 0u32);
-                method::<unsafe extern "system" fn(H, *const GUID, *mut u64) -> i32>(now, 8)(now, &SIZE, &mut size);
-                method::<unsafe extern "system" fn(H, *const GUID, *mut u32) -> i32>(now, 7)(now, &STRIDE, &mut step);
-                let (w, h) = ((size >> 32) as usize, (size & 0xFFFF_FFFF) as usize);
-                if w > 0 && h > 0 && w * h < 60_000_000 {
-                    out = Some((len.v.max(0) as u64 / 10_000_000, stills(r, w, h, step as i32, len.v, n, high, at)));
+            if set >= 0 {
+                if let Some((w, h, step)) = layout(r) {
+                    out = Some((len.v.max(0) as u64 / 10_000_000, stills(r, w, h, step, len.v, n, high, at)));
                 }
             }
         }
-        for o in [now, t, r, a] {
+        for o in [t, r, a] {
             release(o);
         }
         out
     }
 }
 
+/// How frames come: width, height, and bytes from one row to the next.
+unsafe fn layout(r: H) -> Option<(usize, usize, i32)> {
+    let mut now = null_mut();
+    if method::<unsafe extern "system" fn(H, u32, *mut H) -> i32>(r, 6)(r, PICTURE, &mut now) < 0 {
+        return None;
+    }
+    let (mut size, mut step) = (0u64, 0u32);
+    method::<unsafe extern "system" fn(H, *const GUID, *mut u64) -> i32>(now, 8)(now, &SIZE, &mut size);
+    method::<unsafe extern "system" fn(H, *const GUID, *mut u32) -> i32>(now, 7)(now, &STRIDE, &mut step);
+    release(now);
+    let (w, h) = ((size >> 32) as usize, (size & 0xFFFF_FFFF) as usize);
+    (w > 0 && h > 0 && w * h < 60_000_000).then_some((w, h, step as i32))
+}
+
 #[allow(clippy::too_many_arguments)]
-unsafe fn stills(r: H, w: usize, h: usize, step: i32, len: i64, n: usize, high: usize, at: Option<f64>) -> Bitmap {
+unsafe fn stills(r: H, mut w: usize, mut h: usize, mut step: i32, len: i64, n: usize, high: usize, at: Option<f64>) -> Bitmap {
     let sh = if at.is_some() { high.min(h) } else { high };
     let sw = if at.is_some() { (sh * w / h).max(1) } else { (sh * w / h).clamp(60, 270) };
     let mut all = Bitmap { w: sw * n + 4 * (n - 1), h: sh, px: vec![0xFF10_1014; (sw * n + 4 * (n - 1)) * sh] };
@@ -127,6 +136,12 @@ unsafe fn stills(r: H, w: usize, h: usize, step: i32, len: i64, n: usize, high: 
         for _ in 0..40 {
             let (mut which, mut flags, mut time) = (0u32, 0u32, 0i64);
             let ok = method::<unsafe extern "system" fn(H, u32, u32, *mut u32, *mut u32, *mut i64, *mut H) -> i32>(r, 9)(r, PICTURE, 0, &mut which, &mut flags, &mut time, &mut s);
+            // Only now does the decoder know how it really lays out its frames.
+            if flags & 0x20 != 0 {
+                if let Some(n) = layout(r) {
+                    (w, h, step) = n;
+                }
+            }
             // Failed, or at the end.
             if ok < 0 || !s.is_null() || flags & 3 != 0 {
                 break;

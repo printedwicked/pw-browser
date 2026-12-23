@@ -609,10 +609,11 @@ pub fn view(n: usize) {
         SendMessageW(GetDlgItem(h, VIEW), 0x14E, n, 0);
         // Icons, kept in order; or rows.
         SetWindowLongPtrW(list, -16, GetWindowLongPtrW(list, -16) & !3 | (n == 0) as isize);
-        let (new, w) = st(|s| (s.reel, shape(s))).unwrap_or((null_mut(), (1, 1)));
+        let (new, w, dpi) = st(|s| (s.reel, shape(s), s.dpi)).unwrap_or((null_mut(), (1, 1), 1.0));
+        let more = |v: f32| (v * dpi) as i32;
         SendMessageW(list, 0x1003, 0, new as isize);
         if n > 0 {
-            SendMessageW(list, 0x1035, 0, ((w.1 + 52) << 16 | (w.0 + 18)) as isize);
+            SendMessageW(list, 0x1035, 0, ((w.1 + more(56.0)) << 16 | (w.0 + more(14.0))) as isize);
         }
         if let Some(o) = old.filter(|o| !o.is_null()) {
             ImageList_Destroy(o);

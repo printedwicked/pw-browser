@@ -212,7 +212,7 @@ pub fn run(address: Option<&str>, snap: Option<&str>) {
         let lesson = address.and_then(|a| a.strip_prefix("lesson:")).and_then(|n| n.parse::<usize>().ok()).filter(|_| snap.is_some());
         wire::load_sites();
         // `drag:`, `mock:` or `map:` before an address does that to the page before the picture is taken.
-        let (act, address) = match address.and_then(|a| a.split_once(':')).filter(|a| snap.is_some() && ["drag", "mock", "map", "thumbs", "form", "tabs", "press"].contains(&a.0)) {
+        let (act, address) = match address.and_then(|a| a.split_once(':')).filter(|a| snap.is_some() && ["drag", "mock", "map", "wait", "thumbs", "form", "tabs", "press"].contains(&a.0)) {
             Some((a, rest)) => (a.to_string(), Some(rest)),
             None => (String::new(), address),
         };
@@ -1800,7 +1800,7 @@ impl Browser {
         if !self.rate.is_empty() {
             let small = Font { family: "Segoe UI".into(), size10: 120, weight: 600, italic: false };
             let tw = (crate::layout::Metrics::width(&mut gdi, &self.rate, &small) * self.dpi) as i32;
-            let (pad, bh, edge) = (self.px(8.0), self.px(24.0), w - self.px(12.0));
+            let (pad, bh, edge) = (self.px(8.0), self.px(24.0), self.dock().map_or(w - self.px(12.0), |d| d.0 - self.px(8.0)));
             let r = Px(edge - tw - 2 * pad, h - bh, edge, h);
             unsafe { GdiFlush() };
             c.fill(r, all, Rgba(28, 25, 21, 255), 0.0);
@@ -2443,6 +2443,7 @@ unsafe fn rehearse(h: H) -> bool {
             PostMessageW(h, MSG_MAP, 1, 0);
             wait(15000, "")
         }
+        "wait" => wait(9000, ""),
         "thumbs" => {
             PostMessageW(h, MSG_MAP, 1, 0);
             wait(9000, "thumbs2")
