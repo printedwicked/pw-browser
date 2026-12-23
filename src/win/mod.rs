@@ -446,6 +446,9 @@ impl Browser {
         self.away(move |send| {
             match bench::relief(&src, &from, &|s| send(News::Relief(s.into(), None))) {
                 Ok(p) => {
+                    // The dock is small, and redrawn often.
+                    let k = 400.0 / p.w.max(p.h).max(400) as f32;
+                    let p = raster::scale(&p, (p.w as f32 * k) as usize, (p.h as f32 * k) as usize);
                     send(News::Relief("Done. Click to see it.".into(), Some(p)));
                     "Depth map ready. It's on the bench, and the 16-bit file is in Pictures.".into()
                 }
@@ -1427,6 +1430,7 @@ unsafe fn save(hwnd: H, path: &str) {
     let mut bits = null_mut();
     let bmp = CreateDIBSection(dc, &info, 0, &mut bits, null_mut(), 0);
     if bits.is_null() {
+        eprintln!("nothing to picture: the window is {w} by {h}");
         return;
     }
     SelectObject(dc, bmp);
@@ -1627,6 +1631,8 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
                 }
                 if let Some(path) = with(|b| b.snap.take()).flatten() {
                     let m = map::OPEN.load(SeqCst) as H;
+                    // Back from the taskbar if someone put it away; a minimised window has no picture.
+                    ShowWindow(h, 4);
                     save(if m.is_null() { h } else { m }, &path);
                     DestroyWindow(h);
                 }
