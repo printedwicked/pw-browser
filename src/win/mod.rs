@@ -204,6 +204,8 @@ struct Browser {
     reading: (u64, u64),
     /// Claude mode: `pwb drive` commands are obeyed only while this is on. Off at every start.
     driven: bool,
+    /// The same in private mode: its own tick, gone with every switch in or out.
+    driven_here: bool,
     dock_open: bool,
     relief: (String, Option<Arc<Bitmap>>),
     /// A picture pressed on, where, and whether it's being carried.
@@ -325,6 +327,7 @@ pub fn run(address: Option<&str>, snap: Option<&str>) {
                 thinking: false,
                 reading: (0, 0),
                 driven: false,
+                driven_here: false,
                 dock_open: true,
                 relief: (String::new(), None),
                 lift: None,
@@ -480,9 +483,15 @@ impl Browser {
 
     // ---- private mode
 
+    fn may_drive(&self) -> bool {
+        if private::on() { self.driven_here } else { self.driven }
+    }
+
     fn flip_private(&mut self) {
         let on = !private::on();
         private::ON.store(on, SeqCst);
+        self.driven_here = false;
+        panel::label_drive(self.may_drive());
         // The spider stops at once; its pane goes with the next message.
         self.crawl = None;
         unsafe { PostMessageW(self.hwnd, MSG_FORGET, 0, 0) };
@@ -818,6 +827,18 @@ impl Browser {
         self.page.as_ref().map_or(vec![], |p| crate::site::video_pages(&p.dom, &p.base))
     }
 
+    /// Put every video this page lists in line, for private mode.
+    fn line_up(&mut self) -> String {
+        let list = self.listed();
+        let n = private::later_all(&list);
+        match (n, list.len() - n) {
+            (0, 0) => "This page lists no videos.".into(),
+            (0, _) => format!("All {} of these are in line or saved already.", list.len()),
+            (n, 0) => format!("{n} videos in line. They'll come one at a time while private mode is on."),
+            (n, old) => format!("{n} more videos in line; {old} were there already."),
+        }
+    }
+
     /// Follow a choice from a menu. The numbers are the menu's own.
     fn chose(&mut self, n: usize) {
         let from = self.here();
@@ -854,13 +875,8 @@ impl Browser {
             }
             11 => self.look_for(true),
             12 => {
-                let list = self.listed();
-                let n = private::later_all(&list);
-                self.say(match (n, list.len() - n) {
-                    (0, _) => "All of these are in line or saved already.".into(),
-                    (n, 0) => format!("{n} videos in line. They'll come one at a time while private mode is on."),
-                    (n, old) => format!("{n} more videos in line; {old} were there already."),
-                });
+                let s = self.line_up();
+                self.say(s);
             }
             6 => {
                 let list = self.page.as_ref().map_or(vec![], |p| p.videos.clone());
@@ -2010,7 +2026,7 @@ impl Browser {
         } else if self.is_mine() {
             c.border(f, all, [1.0; 4], [BRASS; 4], (f.3 - f.1) as f32 / 2.0);
         }
-        for (b, word, on) in [(Hot::Save, if private::on() { "Pin" } else { "Save" }, false), (Hot::Video, "Video", self.page.as_ref().map_or(false, |p| !p.videos.is_empty())), (Hot::Crawl, "Crawl", self.crawl.is_some()), (Hot::Map, "Map", false), (Hot::Claude, if self.driven { "Driving" } else { "Claude" }, self.driven || !panel::hwnd().is_null()), (Hot::Inspect, "Inspect", false)] {
+        for (b, word, on) in [(Hot::Save, if private::on() { "Pin" } else { "Save" }, false), (Hot::Video, "Video", self.page.as_ref().map_or(false, |p| !p.videos.is_empty())), (Hot::Crawl, "Crawl", self.crawl.is_some()), (Hot::Map, "Map", false), (Hot::Claude, if self.may_drive() { "Driving" } else { "Claude" }, self.may_drive() || !panel::hwnd().is_null()), (Hot::Inspect, "Inspect", false)] {
             let r = self.button(b);
             if on {
                 c.fill(r, all, BRASS, self.dpi * 6.0);

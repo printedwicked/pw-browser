@@ -22,7 +22,7 @@ Not there yet: attaching files to forms, `::before` and `::after`, words and mas
 | | |
 |---|---|
 | Inspect (F12) | every request, editable and re-sendable to sites on the My sites list only; hold mode; a lesson |
-| Claude (F2) | side panel through the Claude Code sign-in on this computer; restyles a site, keeps, finds and opens pages |
+| Claude (F2) | side panel through the Claude Code sign-in on this computer; restyles a site, keeps, finds and opens pages. Driving in private mode needs its own tick, off again after every switch |
 | Save, `shelf`, `digest` | pages read for 30 seconds or kept, searchable; a daily digest, readable aloud; full copy to PW Archive |
 | Map | a site as a tree, layers up and down; drag branches into a ZIM (`src/zim.rs`, checked with libzim); videos over 90 seconds on top, with length and size, as rows or thumbnails |
 | Crawl (Ctrl+K) | a spider walks the page and marks what it finds; beside it, the pages you've read and kept drawn as a brain. *Follow the site* sends it on from page to page |

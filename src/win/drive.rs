@@ -21,11 +21,13 @@ pwb drive picture <out.bmp>  save what the window shows
 pwb drive save               keep this page in PW Archive
 pwb drive crawl              let the spider out on this page, or put it away (crawl follow: on through the site)
 pwb drive look <file.css>    save a redesign for this site (or: look off, to remove it)
+pwb drive later              private mode: put every video this page lists in line
 pwb drive find <words>       pages he kept or spent time on
 pwb drive status
 
 Works only while the browser is open and 'Let Claude drive' is ticked in its Claude panel.
-The person ticks it; no command can.";
+The person ticks it; no command can. Private mode has its own tick, off again after every switch.
+There, only open, read, click, back, reload, scroll, log, picture, later and status work.";
 
 // ---- the sending side
 
@@ -112,19 +114,24 @@ pub unsafe fn answer(h: H, l: isize) -> isize {
 }
 
 unsafe fn obey(h: H, line: &str) -> Option<Result<String, String>> {
-    if !with(|b| b.driven)? {
+    let private = super::private::on();
+    if !with(|b| b.may_drive())? {
+        if private {
+            return Some(Err("The browser is in private mode, which has a tick of its own: the person ticks 'Let Claude drive in private mode' in the Claude panel (F2).".into()));
+        }
         return Some(Err("Claude mode is off. The person at the computer ticks 'Let Claude drive' in the browser's Claude panel.".into()));
     }
-    if super::private::on() {
-        return Some(Err("The browser is in private mode.".into()));
-    }
     let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
+    // What reaches past these pages, into the everyday side or out of private mode's own list, stays shut.
+    if private && !["open", "read", "click", "back", "reload", "scroll", "log", "picture", "later", "status"].contains(&word) {
+        return Some(Err(format!("`{word}` is not for private mode.")));
+    }
     let rest = rest.trim();
     let going = |ok: bool, why: &str| if ok { Ok("going".to_string()) } else { Err(why.to_string()) };
     Some(match word {
         "open" => {
-            let to = url::from_typed(rest);
-            let web = to.starts_with("http://") || to.starts_with("https://") || to == "about:home";
+            let to = if rest == "about:private" { rest.into() } else { url::from_typed(rest) };
+            let web = to.starts_with("http://") || to.starts_with("https://") || to == if private { "about:private" } else { "about:home" };
             if web && !rest.is_empty() {
                 with(|b| b.open(&to))?;
             }
@@ -138,6 +145,7 @@ unsafe fn obey(h: H, line: &str) -> Option<Result<String, String>> {
             })?;
             going(can, "There's nothing to go back to.")
         }
+        "later" if private => Ok(with(|b| b.line_up())?),
         "crawl" => {
             let open = with(|b| b.crawl.is_some())?;
             if rest == "follow" && open {

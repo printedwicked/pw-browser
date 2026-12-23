@@ -1,7 +1,7 @@
 //! The side panel: talk to Claude about the page that's open. Lives on the right of the browser window.
 
 use super::ffi::*;
-use super::{brain, with};
+use super::{brain, private, with};
 use std::cell::RefCell;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicIsize, Ordering::SeqCst};
@@ -62,14 +62,14 @@ pub fn toggle(main: H, focus: bool) {
         make("BUTTON", "Send", 0x0001_0000, 0, SEND);
         make("BUTTON", "Keep page", 0x0001_0000, 0, KEEP);
         make("BUTTON", "Original look", 0x0001_0000, 0, LOOK);
-        make("BUTTON", "Let Claude drive from your other chats", 0x0001_0003, 0, DRIVE);
+        make("BUTTON", drive_words(), 0x0001_0003, 0, DRIVE);
         make("BUTTON", "Set up Claude", 0x0001_0000, 0, SETUP);
         SendMessageW(GetDlgItem(h, TALK), 0xC5, 4 << 20, 0);
         OPEN.store(h as isize, SeqCst);
         with(|b| b.resized());
         with(|b| {
             put(TALK, &b.chat_text());
-            SendMessageW(GetDlgItem(h, DRIVE), 0xF1, b.driven as usize, 0);
+            SendMessageW(GetDlgItem(h, DRIVE), 0xF1, b.may_drive() as usize, 0);
         });
         end();
         ShowWindow(h, 5);
@@ -100,6 +100,20 @@ pub fn refresh(text: &str, busy: bool) {
         end();
         EnableWindow(GetDlgItem(hwnd(), SEND), !busy as i32);
         ShowWindow(GetDlgItem(hwnd(), SETUP), if brain::ready() && !text.contains("needs you to sign in") { 0 } else { 5 });
+    }
+}
+
+fn drive_words() -> &'static str {
+    if private::on() { "Let Claude drive in private mode (it sees these pages)" } else { "Let Claude drive from your other chats" }
+}
+
+/// Private mode has a tick of its own.
+pub fn label_drive(on: bool) {
+    if !hwnd().is_null() {
+        unsafe {
+            put(DRIVE, drive_words());
+            SendMessageW(GetDlgItem(hwnd(), DRIVE), 0xF1, on as usize, 0);
+        }
     }
 }
 
@@ -202,7 +216,7 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
                 (DRIVE, 0) => {
                     let on = SendMessageW(GetDlgItem(h, DRIVE), 0xF0, 0, 0) == 1;
                     with(|b| {
-                        b.driven = on;
+                        if private::on() { b.driven_here = on } else { b.driven = on }
                         b.redraw()
                     });
                 }
