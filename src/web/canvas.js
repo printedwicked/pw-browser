@@ -62,6 +62,7 @@ const padOf = (c) => { if (!c._cx) c.getContext('2d'); if (c._3d) $.glShow(c._pa
 // What drawImage can take: the picture's name on the other side, and its size.
 const sourceOf = (o) => {
   if (o instanceof HTMLCanvasElement || o instanceof OffscreenCanvas) { return ['canvas:' + padOf(o), o.width, o.height]; }
+  if (o instanceof HTMLMediaElement) return o._live ? $.filmFrame(o[ID]) : null;
   if (o instanceof ImageBitmap) return [o._k, o.width, o.height];
   if (o instanceof HTMLImageElement) { if (o._st === 2) throw new DOMException("The HTMLImageElement provided is in the 'broken' state.", 'InvalidStateError'); return o._sz ? [o._pic, ...o._sz] : null; }
   return null;

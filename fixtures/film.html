@@ -1,0 +1,31 @@
+<!doctype html><title>film</title>
+<style>body{font:15px sans-serif;margin:10px;background:#fff}.row{display:flex;gap:10px}.box{position:relative;width:320px}video{width:320px;height:180px;background:#000}.bar{position:absolute;left:0;right:0;bottom:4px;color:#fff;background:#0008}pre{font-size:12px;margin:4px 0}canvas{border:1px solid red}</style>
+<div class=row><div class=box><video id=a muted></video><div class=bar>▶ page's own bar</div></div>
+<div class=box><video id=b src="film-v.mp4" muted autoplay loop></video></div><canvas id=c width=160 height=90></canvas></div>
+<pre id=o></pre>
+<script>
+const o=document.getElementById('o'),log=[];const say=(t)=>{log.push(t);o.textContent=log.join('\n')};
+const a=document.getElementById('a'),b=document.getElementById('b');
+addEventListener('error',e=>say('ERR '+e.message));
+const seen={a:[],b:[]};
+for(const [k,v] of [['a',a],['b',b]])for(const t of ['loadstart','loadedmetadata','loadeddata','canplay','play','playing','waiting','seeked','ended','error','resize'])v.addEventListener(t,()=>{seen[k].push(t+'@'+v.currentTime.toFixed(2)+(t=='error'?':'+v.error?.code+' '+v.error?.message:''))});
+say('types '+['video/mp4; codecs="avc1.640028"','audio/mp4; codecs="mp4a.40.2"','video/webm; codecs="vp9"','video/mp4; codecs="av01.0.08M.08"','audio/webm; codecs="opus"','video/mp4; codecs="hvc1.1.6.L93.B0"','video/x-nope'].map(t=>+MediaSource.isTypeSupported(t)).join(' ')+' hls='+a.canPlayType('application/vnd.apple.mpegurl'));
+const ms=new MediaSource();a.src=URL.createObjectURL(ms);
+const once=(x,t)=>new Promise(r=>x.addEventListener(t,r,{once:true}));
+(async()=>{
+ await once(ms,'sourceopen');say('open '+ms.readyState);
+ const v=ms.addSourceBuffer('video/mp4; codecs="avc1.42c01e"'),s=ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+ for(const [x,f] of [[v,'film-v.mp4'],[s,'film-a.mp4']]){const d=new Uint8Array(await (await fetch(f)).arrayBuffer());
+  for(let i=0;i<d.length;i+=9000){x.appendBuffer(d.subarray(i,i+9000));await once(x,'updateend')}
+  say(f+' '+d.length+' buffered '+[...Array(x.buffered.length).keys()].map(i=>x.buffered.start(i).toFixed(2)+'-'+x.buffered.end(i).toFixed(2)))}
+ ms.endOfStream();say('state '+ms.readyState+' len '+ms.duration.toFixed(2)+' size '+a.videoWidth+'x'+a.videoHeight+' ready '+a.readyState);
+ a.muted=false;await a.play().then(()=>say('LOUD PLAYED?!'),e=>say('loud: '+e.name));
+ a.muted=true;await a.play();say('playing at '+a.currentTime.toFixed(2)+' paused '+a.paused);
+ await new Promise(r=>setTimeout(r,1000));say('1s later '+a.currentTime.toFixed(2));
+ document.getElementById('c').getContext('2d').drawImage(a,0,0,160,90);
+ const p=document.getElementById('c').getContext('2d').getImageData(80,45,1,1).data;say('pixel '+p.join());
+ v.remove(0,.5);await once(v,'updateend');say('after remove '+v.buffered.start(0).toFixed(2));
+ a.currentTime=1.5;await once(a,'seeked');say('seeked '+a.currentTime.toFixed(2));a.pause();
+})().catch(e=>say('FAIL '+e.name+' '+e.message));
+setTimeout(()=>{say('a: '+seen.a.join(' '));say('b: '+seen.b.join(' ')+' now '+b.currentTime.toFixed(2)+' len '+b.duration)},6500);
+</script>

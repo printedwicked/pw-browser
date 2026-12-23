@@ -718,7 +718,7 @@ impl Page {
         }));
         let api = vm.new_obj();
         vm.fns(api, NATIVES);
-        let ready = vm.script(concat!(include_str!("events.js"), include_str!("dom.js"), include_str!("canvas.js"), include_str!("webgl.js"), include_str!("net.js"), include_str!("main.js")), "browser", crate::js::parse::Goal::Script, true).and_then(|f| vm.call(f, Undef, &[Obj(api)]));
+        let ready = vm.script(concat!(include_str!("events.js"), include_str!("dom.js"), include_str!("media.js"), include_str!("canvas.js"), include_str!("webgl.js"), include_str!("net.js"), include_str!("main.js")), "browser", crate::js::parse::Goal::Script, true).and_then(|f| vm.call(f, Undef, &[Obj(api)]));
         if let Err(e) = ready { let t = vm.describe(e); web(&mut vm).out.tell(Tell::Log("error".into(), format!("browser: {t}"))); return; }
         let now = Instant::now();
         let mut p = Page { vm, stop, shown: true, last: now, sent: now - Duration::from_secs(1) };

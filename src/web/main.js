@@ -62,8 +62,10 @@ class Document extends Node {
   get dir() { return this.documentElement.dir; }
   set dir(v) { this.documentElement.dir = v; }
   get designMode() { return 'off'; }
-  get fullscreenElement() { return null; }
-  get fullscreenEnabled() { return false; }
+  get fullscreenElement() { return fullOn; }
+  get webkitFullscreenElement() { return fullOn; }
+  get fullscreenEnabled() { return true; }
+  get webkitFullscreenEnabled() { return true; }
   get pointerLockElement() { return null; }
   write(...a) { const f = fragmentOf(a.join('')); each(f, (e) => { e._ran = undefined; }); if (current?.isConnected) current.after(f); else this.body?.append(f); }
   writeln(...a) { this.write(...a, '\n'); }
@@ -72,7 +74,8 @@ class Document extends Node {
   execCommand() { return false; }
   queryCommandSupported() { return false; }
   getSelection() { return selection; }
-  exitFullscreen() { return Promise.resolve(); }
+  exitFullscreen() { goFull(null); return Promise.resolve(); }
+  webkitExitFullscreen() { goFull(null); }
   exitPointerLock() {}
   startViewTransition(f) { const p = Promise.resolve().then(typeof f === 'function' ? f : f?.update); return { finished: p, ready: p, updateCallbackDone: p, skipTransition() {} }; }
 }
@@ -469,6 +472,7 @@ const act = (n, e, x, y, m, trusted) => {
     if (/^(checkbox|radio)$/.test(c.type) || c instanceof HTMLButtonElement) userClick(c, x, y, 0, 0, trusted); else setFocus(c);
   } else if (n.localName === 'summary' && n.parentElement?.localName === 'details') n.parentElement.open = !n.parentElement.open;
   else if (n instanceof HTMLSelectElement) $.tell('choose', n[ID]);
+  else if (n instanceof HTMLMediaElement && n.controls && $.attr(n[ID], '#film') === 'live') { if (n.paused) n.play().catch(() => {}); else n.pause(); }
   else return false;
   return true;
 };
@@ -516,13 +520,16 @@ const hooks = {
   hash() { moved($.url()); },
   leave() { fire(g, new kinds.PageTransitionEvent('pagehide')); shown = false; fire(document, new Event('visibilitychange', { bubbles: true })); saveNow(); },
   rejection(reason, promise) { if (fire(g, new kinds.PromiseRejectionEvent('unhandledrejection', { cancelable: true, promise, reason }))) $.log('error', 'Unhandled promise rejection: ' + $.why(reason)); },
-  down(n, x, y, k, c, button, m) { const e = wrap(n); if (!(e instanceof Element)) return; const go = both(e, 'down', mouse(x, y, m, { button, buttons: 1 << button, pressure: 0.5 })) && !button; if (go && e.type === 'range') slide(e, x); if (go) { const f = e.closest('input, textarea, select, button, a[href], [tabindex], label'); if (!(f instanceof HTMLLabelElement)) setFocus(f); } },
+  film(n, what, x) { const e = wrap(n); if (e instanceof HTMLMediaElement) e._news(what, x); },
+  unfull() { goFull(null); },
+  down(n, x, y, k, c, button, m) { acted = true; const e = wrap(n); if (!(e instanceof Element)) return; const go = both(e, 'down', mouse(x, y, m, { button, buttons: 1 << button, pressure: 0.5 })) && !button; if (go && e.type === 'range') slide(e, x); if (go) { const f = e.closest('input, textarea, select, button, a[href], [tabindex], label'); if (!(f instanceof HTMLLabelElement)) setFocus(f); } },
   up(n, x, y, k, c, button, m) { const e = wrap(n); sliding = null; if (e instanceof Element) { both(e, 'up', mouse(x, y, m, { button })); if (e._dirty && e.type === 'range') changed(e); } },
   click(n, x, y, k, c, button, m) { const e = wrap(n); if (!(e instanceof Element)) return; if (button === 2) fire(e, real(new MouseEvent('contextmenu', mouse(x, y, m, { button })))); else userClick(e, x, y, button, m, true); },
   dbl(n, x, y, k, c, button, m) { const e = wrap(n); if (e instanceof Element) fire(e, real(new MouseEvent('dblclick', mouse(x, y, m, { detail: 2 })))); },
   move(n, x, y, k, c, buttons, m) { const e = wrap(n), o = mouse(x, y, m, { buttons, detail: 0 }); if (!(e instanceof Element)) return; if (over !== e) crossed(e, o); both(e, 'move', o); if (sliding && buttons & 1) slide(sliding, x); },
   wheel(n, x, y, k, c, b, m, v) { const e = wrap(n); if (e instanceof Element) return !fire(e, real(new WheelEvent('wheel', mouse(x, y, m, { deltaY: +v })))); },
   keydown(n, x, y, key, code, keyCode, m) {
+    acted = true;
     const e = keyTarget(n);
     if (!fire(e, real(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, composed: true, view: g, key, code, keyCode, repeat: !!(m & 8), ...mods(m) })))) return true;
     if (key === 'Enter' && e instanceof HTMLInputElement && typable(e)) {
@@ -550,7 +557,8 @@ hide(Navigator.prototype, {
   doNotTrack: '1', globalPrivacyControl: true, webdriver: false, pdfViewerEnabled: false, plugins: [], mimeTypes: [], javaEnabled: () => false, vibrate: () => false,
   sendBeacon(u, d) { fetch(u, { method: 'POST', body: d, mode: 'no-cors', credentials: 'include' }).catch(() => {}); return true; },
   clipboard: { writeText: denied, readText: denied, write: denied, read: denied }, permissions: { query: async () => Object.assign(new EventTarget(), { state: 'denied' }) },
-  storage: { estimate: async () => ({ usage: 0, quota: 5e6 }), persist: async () => false, persisted: async () => false }, userActivation: { isActive: true, hasBeenActive: true },
+  storage: { estimate: async () => ({ usage: 0, quota: 5e6 }), persist: async () => false, persisted: async () => false }, userActivation: { get isActive() { return acted; }, get hasBeenActive() { return acted; } },
+  mediaSession: { metadata: null, playbackState: 'none', setActionHandler() {}, setPositionState() {} }, mediaCapabilities: { decodingInfo: async (c) => { const t = [c?.video?.contentType, c?.audio?.contentType].filter(Boolean), supported = t.every((x) => $.filmPlayable(S(x))); return { supported, smooth: supported, powerEfficient: supported }; } },
 });
 const screen = { get width() { return Math.round(view()[0]); }, get height() { return Math.round(view()[1]); }, get availWidth() { return this.width; }, get availHeight() { return this.height; }, availLeft: 0, availTop: 0, colorDepth: 24, pixelDepth: 24, orientation: Object.assign(new EventTarget(), { type: 'landscape-primary', angle: 0 }) };
 function Image(w, h) { const e = document.createElement('img'); if (w !== undefined) e.width = w; if (h !== undefined) e.height = h; return e; }
@@ -565,12 +573,13 @@ handled(g, NAMES);
 const ctors = {
   Window, Navigator, Location, History, Storage, EventTarget, Event, ...kinds, DOMException, Node, Element, HTMLElement, SVGElement, SVGGraphicsElement, SVGSVGElement, ...classes, CharacterData, Text, Comment, Attr, Document, HTMLDocument, DocumentFragment, ShadowRoot, NodeList, HTMLCollection, DOMTokenList, CSSStyleDeclaration, CSSStyleSheet, DOMRect, DOMRectReadOnly, DOMPoint, DOMMatrix, Animation,
   MutationObserver, IntersectionObserver, ResizeObserver, PerformanceObserver, Performance, NodeFilter, TreeWalker, Range, Selection, DOMParser, XMLSerializer, CustomElementRegistry, MediaQueryList, Headers, Request, Response, AbortController, AbortSignal, XMLHttpRequest, XMLHttpRequestEventTarget, Blob, File, FileReader, FormData, ReadableStream, WritableStream, TransformStream, TextDecoder, TextEncoder, TextDecoderStream, URL, URLSearchParams,
+  MediaSource, SourceBuffer, SourceBufferList, TimeRanges, MediaError, TextTrack, TextTrackList, TextTrackCue, VTTCue,
   MessageChannel, MessagePort, BroadcastChannel, CanvasRenderingContext2D, OffscreenCanvasRenderingContext2D, CanvasGradient, CanvasPattern, OffscreenCanvas, WebGLRenderingContext, WebGL2RenderingContext, ...glClasses, WebGLActiveInfo, WebGLShaderPrecisionFormat, ImageBitmap, ImageData, TextMetrics, Path2D,
 };
 for (const [n, C] of Object.entries(ctors)) if (!Object.hasOwn(C.prototype, Symbol.toStringTag)) dp(C.prototype, Symbol.toStringTag, { value: n, configurable: true });
 hide(g, ctors);
 hide(g, {
-  window: g, self: g, frames: g, parent: g, top: g, document, history: new History(), navigator, clientInformation: navigator, screen, console, performance, crypto, localStorage, sessionStorage, customElements: new CustomElementRegistry(), CSS, Image, Audio, Option, XMLDocument: Document, webkitURL: URL, StyleSheet: CSSStyleSheet,
+  window: g, self: g, frames: g, parent: g, top: g, document, history: new History(), navigator, clientInformation: navigator, screen, console, performance, crypto, localStorage, sessionStorage, customElements: new CustomElementRegistry(), CSS, Image, Audio, Option, XMLDocument: Document, webkitURL: URL, WebKitMediaSource: MediaSource, StyleSheet: CSSStyleSheet,
   fetch, setTimeout, setInterval, clearTimeout, clearInterval: clearTimeout, requestAnimationFrame, cancelAnimationFrame, requestIdleCallback, cancelIdleCallback: clearTimeout, queueMicrotask, btoa, atob, structuredClone, createImageBitmap, getComputedStyle, reportError: fail, matchMedia: (q) => new MediaQueryList(S(q)), getSelection: () => selection,
   postMessage(d) { post(g, structuredClone(d), { origin: location.origin, source: g }); },
   scrollTo(a, b) { const o = whereTo(a, b), s = scroll(); $.scroll(+(o.left ?? s[0]) || 0, +(o.top ?? s[1]) || 0); }, scrollBy(a, b) { const o = whereTo(a, b), s = scroll(); $.scroll(s[0] + (+o.left || 0), s[1] + (+o.top || 0)); },

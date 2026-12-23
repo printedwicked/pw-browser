@@ -390,7 +390,8 @@ class Element extends Node {
   releasePointerCapture() {}
   hasPointerCapture() { return false; }
   requestPointerLock() {}
-  requestFullscreen() { return Promise.reject(new TypeError('Fullscreen is not available')); }
+  requestFullscreen() { return askFull(this); }
+  webkitRequestFullscreen() { return askFull(this); }
   checkVisibility() { return !!$.rect(this[ID]); }
 }
 handled(Element.prototype, NAMES);
@@ -420,6 +421,7 @@ const setAttr = (e, k, v) => {
   if (k.startsWith('on')) { const h = handlers.get(e); if (h) delete h[k.slice(2)]; if (v !== null) want(k.slice(2)); }
   if (e._ce?.seen.includes(k)) call(e, 'attributeChangedCallback', k, old, v, null);
   if (t === 'canvas' && (k === 'width' || k === 'height')) { e._reset(); return; }
+  if ((t === 'video' || t === 'audio') && k === 'src') { if (v === null) e._close(); else e._new(); return; }
   if (v === null || old === v) return;
   if (t === 'img' && (k === 'src' || k === 'srcset')) loadPicture(e);
   else if (t === 'script' && k === 'src' && e.isConnected) runScript(e);
@@ -617,15 +619,6 @@ const HTMLImageElement = make('HTMLImageElement', 'img', class extends HTMLEleme
   decode() { const bad = () => new DOMException('The source image cannot be decoded.', 'EncodingError'); return this._st === 1 ? Promise.resolve() : this._st === 2 ? Promise.reject(bad()) : new Promise((y, n) => { this.addEventListener('load', () => y(), { once: true }); this.addEventListener('error', () => n(bad()), { once: true }); }); }
 }, { src: 'u', alt: 's', srcset: 's', sizes: 's', loading: ['s', 'loading', 'eager'], decoding: ['s', 'decoding', 'auto'], crossOrigin: 's', useMap: 's', isMap: 'b', referrerPolicy: 's', fetchPriority: 's' });
 hide(HTMLImageElement.prototype, { _pic: undefined, _st: 0, _sz: null, _far: false });
-// The window plays nothing itself: a player sees one that never gets going.
-const HTMLMediaElement = make('HTMLMediaElement', '', class extends HTMLElement {
-  get paused() { return true; } get ended() { return false; } get seeking() { return false; } get duration() { return NaN; } get readyState() { return 0; } get networkState() { return 0; } get error() { return null; } get textTracks() { return []; } get buffered() { return { length: 0, start() {}, end() {} }; }
-  play() { return Promise.reject(new DOMException('This browser downloads video instead of playing it.', 'NotSupportedError')); }
-  pause() {} load() {} canPlayType() { return ''; } addTextTrack() { return {}; }
-}, { src: 'u', autoplay: 'b', loop: 'b', controls: 'b', muted: 'b', preload: 's', crossOrigin: 's' });
-hide(HTMLMediaElement.prototype, { volume: 1, currentTime: 0, playbackRate: 1, defaultPlaybackRate: 1, srcObject: null });
-make('HTMLVideoElement', 'video', class extends HTMLMediaElement { get videoWidth() { return 0; } get videoHeight() { return 0; } requestVideoFrameCallback() { return 0; } cancelVideoFrameCallback() {} }, { width: 'n', height: 'n', poster: 'u', playsInline: 'b' });
-make('HTMLAudioElement', 'audio', class extends HTMLMediaElement {});
 plain('HTMLSourceElement', 'source', { src: 'u', srcset: 's', type: 's', media: 's', sizes: 's' });
 plain('HTMLTrackElement', 'track', { src: 'u', kind: 's', label: 's' });
 make('HTMLIFrameElement', 'iframe', class extends HTMLElement { get contentWindow() { return null; } get contentDocument() { return null; } }, { src: 'u', srcdoc: 's', name: 's', allow: 's', width: 's', height: 's', allowFullscreen: 'b', loading: 's' });

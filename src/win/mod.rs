@@ -15,6 +15,7 @@ mod inspect;
 mod live;
 mod load;
 mod map;
+mod media;
 mod net;
 mod panel;
 mod player;
@@ -48,6 +49,8 @@ const TABS: f32 = 36.0;
 const MSG_READY: u32 = 0x8001;
 const MSG_INSPECT: u32 = 0x8004;
 const MSG_ASK: u32 = 0x8005;
+const MSG_FILL: u32 = 0x8150;
+thread_local!(static FILL: std::cell::Cell<Option<(isize, RECT)>> = const { std::cell::Cell::new(None) });
 const MSG_PANEL: u32 = 0x8006;
 const MSG_MAP: u32 = 0x8007;
 const MSG_MENU: u32 = 0x8008;
@@ -192,6 +195,8 @@ struct Browser {
     hit: usize,
     /// The page has been laid out anew since the last look.
     moved_on: bool,
+    /// The page has the whole screen: the window's style and place to go back to.
+    full: Option<(isize, RECT)>,
     /// How fast bytes are moving, in words.
     rate: String,
     /// The film pressed on, and one to open in the player.
@@ -318,6 +323,7 @@ pub fn run(address: Option<&str>, snap: Option<&str>) {
                 hits: vec![],
                 hit: 0,
                 moved_on: false,
+                full: None,
                 rate: String::new(),
                 film: None,
                 play: None,
@@ -391,6 +397,9 @@ impl Browser {
         (v * self.dpi).round() as i32
     }
     fn top(&self) -> i32 {
+        if self.full.is_some() {
+            return 0;
+        }
         self.px(BAR + TABS)
     }
     /// Screen pixels per CSS pixel on the page.
@@ -698,6 +707,10 @@ impl Browser {
         let (px, py) = (x as f32 / s + self.scroll.0, (y - self.top()) as f32 / s + self.scroll.1);
         let (v, p) = (self.view.as_ref()?, self.page.as_ref()?);
         let n = v.boxes.iter().rev().find(|b| self.under(b.1, b.2, px, py) && p.dom.tag(b.0) == Some("video"))?.0;
+        // The page has something of its own on top, such as its own play button.
+        if self.live.is_some() && self.node_at(x, y).is_some_and(|m| m != n) {
+            return None;
+        }
         if !layout::plays(&p.dom, n) {
             return None;
         }
@@ -772,7 +785,7 @@ impl Browser {
 
     /// The relief dock: bottom right of the page, or folded to a tab.
     fn dock(&self) -> Option<Px> {
-        if private::on() || self.size.0 < self.px(500.0) {
+        if self.full.is_some() || private::on() || self.size.0 < self.px(500.0) {
             return None;
         }
         let (w, h) = if self.dock_open { (self.px(200.0), self.px(172.0)) } else { (self.px(92.0), self.px(28.0)) };
@@ -816,6 +829,32 @@ impl Browser {
     /// The video pages this page lists.
     fn listed(&self) -> Vec<(String, String)> {
         self.page.as_ref().map_or(vec![], |p| crate::site::video_pages(&p.dom, &p.base))
+    }
+
+    /// Give the page the whole screen, or put the window back as it was.
+    fn fill_screen(&mut self, on: bool) {
+        if on == self.full.is_some() {
+            return;
+        }
+        let h = self.hwnd as usize;
+        unsafe {
+            ShowWindow(self.edit, if on { 0 } else { 5 });
+            let (style, r) = if let Some((style, r)) = self.full.take() {
+                (style, r)
+            } else {
+                let mut r = RECT::default();
+                GetWindowRect(self.hwnd, &mut r);
+                let style = GetWindowLongPtrW(self.hwnd, -16);
+                self.full = Some((style, r));
+                let mut m = [40u32, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                GetMonitorInfoW(MonitorFromWindow(self.hwnd, 2), m.as_mut_ptr());
+                let m = m.map(|v| v as i32);
+                (style & !0x00CF_0000, RECT { left: m[1], top: m[2], right: m[3], bottom: m[4] })
+            };
+            // Resizing comes back to this very object, so it waits for this turn to end.
+            FILL.with(|f| f.set(Some((style, r))));
+            PostMessageW(h as H, MSG_FILL, 0, 0);
+        }
     }
 
     /// Follow a choice from a menu. The numbers are the menu's own.
@@ -1969,6 +2008,9 @@ impl Browser {
     }
 
     fn paint_bar(&mut self, c: &mut Canvas, dc: H) {
+        if self.full.is_some() {
+            return;
+        }
         let (w, h) = self.size;
         let all = Px(0, 0, w, h);
         let top = self.top();
@@ -2272,6 +2314,11 @@ impl Browser {
             (0x46, true, _) => self.look_for(true),
             (0x72, ..) => self.next_hit(if shift { -1 } else { 1 }),
             (0x1B, ..) if self.seeking => self.look_for(false),
+            (0x1B, ..) if self.full.is_some() => {
+                self.fill_screen(false);
+                self.tell_page("unfull", 0, None, 0);
+            }
+            (0x7A, ..) => self.fill_screen(self.full.is_none()),
             (0x4C, true, _) | (0x75, ..) => unsafe {
                 PostMessageW(self.hwnd, MSG_READY + 1, 0, 0);
             },
@@ -2590,6 +2637,14 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
         }
         MSG_VIDEO => {
             menu(h, true);
+            return 0;
+        }
+        MSG_FILL => {
+            if let Some((style, r)) = FILL.with(|f| f.take()) {
+                SetWindowLongPtrW(h, -16, style);
+                SetWindowPos(h, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, 0x24);
+                with(|b| b.redraw());
+            }
             return 0;
         }
         MSG_ASK => {
