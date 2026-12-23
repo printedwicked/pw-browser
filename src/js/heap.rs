@@ -212,7 +212,7 @@ pub struct OMap { pub items: Vec<Option<(Val, Val)>>, pub at: Map<MapKey, u32>, 
 #[derive(PartialEq, Eq, Hash, Clone)]
 pub enum MapKey { N(u64), T(Flat), O(u32), Y(u32), B(Big), K(u8) }
 pub struct Saved { pub frame: super::vm::Frame, pub stack: Vec<Val>, pub tries: Vec<super::vm::Try> }
-pub struct Gen { pub saved: Option<Saved>, pub running: bool, pub done: bool, pub promise: O, pub queue: std::collections::VecDeque<(u8, Val, O)>, pub started: bool }
+pub struct Gen { pub saved: Option<Box<Saved>>, pub running: bool, pub done: bool, pub promise: O, pub queue: std::collections::VecDeque<(u8, Val, O)>, pub started: bool }
 #[derive(Clone, Copy, PartialEq)]
 pub enum Pst { Pending, Done, Failed }
 pub struct Prom { pub st: Pst, pub val: Val, pub then: Vec<(Val, Val, O)>, pub handled: bool }

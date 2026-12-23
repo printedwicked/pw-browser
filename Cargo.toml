@@ -9,4 +9,6 @@ description = "A web browser engine written from scratch. No dependencies."
 
 [profile.release]
 opt-level = 3
+lto = "fat"
+codegen-units = 1
 

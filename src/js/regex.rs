@@ -8,7 +8,7 @@ type Ranges = Vec<(u32, u32)>;
 fn table() -> &'static HashMap<&'static str, Ranges> {
     static T: OnceLock<HashMap<&'static str, Ranges>> = OnceLock::new();
     T.get_or_init(|| {
-        include_str!("unicode.txt").lines().filter_map(|l| l.split_once(' ')).map(|(n, r)| {
+        include_str!("unicode.txt").lines().filter(|l| !l.starts_with("alias")).filter_map(|l| l.split_once(' ')).map(|(n, r)| {
             let mut last = 0;
             (n, r.split(',').filter(|x| !x.is_empty()).map(|x| { let (a, b) = x.split_once('-').unwrap_or((x, "0")); let p = |s| u32::from_str_radix(s, 36).unwrap_or(0); let s = last + p(a); last = s + p(b); (s, last) }).collect())
         }).collect()
@@ -52,10 +52,10 @@ fn property(s: &str) -> Option<Ranges> {
         ("IDST", "IDS_Trinary_Operator"), ("IDC", "ID_Continue"), ("IDS", "ID_Start"), ("Ideo", "Ideographic"), ("Join_C", "Join_Control"), ("LOE", "Logical_Order_Exception"), ("Lower", "Lowercase"), ("NChar", "Noncharacter_Code_Point"), ("Pat_Syn", "Pattern_Syntax"), ("Pat_WS", "Pattern_White_Space"), ("QMark", "Quotation_Mark"), ("RI", "Regional_Indicator"), ("STerm", "Sentence_Terminal"),
         ("SD", "Soft_Dotted"), ("Term", "Terminal_Punctuation"), ("UIdeo", "Unified_Ideograph"), ("Upper", "Uppercase"), ("VS", "Variation_Selector"), ("space", "White_Space"), ("XIDC", "XID_Continue"), ("XIDS", "XID_Start"),
     ];
-    let scripts: &[(&str, &str)] = &[("Latn", "Latin"), ("Grek", "Greek"), ("Cyrl", "Cyrillic"), ("Hani", "Han"), ("Hira", "Hiragana"), ("Kana", "Katakana"), ("Arab", "Arabic"), ("Hebr", "Hebrew"), ("Thai", "Thai"), ("Hang", "Hangul"), ("Deva", "Devanagari"), ("Zyyy", "Common"), ("Zinh", "Inherited"), ("Qaai", "Inherited"), ("Armn", "Armenian"), ("Geor", "Georgian")];
     let general = |v: &str| gc.iter().find(|g| g.0 == v || g.1 == v).map(|g| norm(g.2.split(' ').flat_map(|c| table()[c].clone()).collect()));
     if let Some((k, v)) = s.split_once('=') {
-        let v2 = scripts.iter().find(|x| x.0 == v).map_or(v, |x| x.1);
+        let list = include_str!("unicode.txt").rsplit("\nalias ").next().unwrap_or("");
+        let v2 = list.split(',').filter_map(|x| x.split_once('=')).find(|x| x.0 == v).map_or(v, |x| x.1);
         return match k {
             "General_Category" | "gc" => general(v),
             "Script" | "sc" => table().get(format!("sc={v2}").as_str()).cloned(),
@@ -128,11 +128,13 @@ impl P<'_> {
             v.push(c);
             if !self.eat('|') { break; }
         }
-        for n in all { self.name_used(n, v.len() > 1)?; }
+        all.sort();
+        all.dedup();
+        for n in all { self.name_used(n)?; }
         self.depth -= 1;
         Ok(if v.len() == 1 { v.remove(0) } else { N::Alt(v) })
     }
-    fn name_used(&mut self, n: String, _multi: bool) -> R<()> {
+    fn name_used(&mut self, n: String) -> R<()> {
         if let Some(a) = self.alt.last_mut() { if a.contains(&n) { return Err("Duplicate capture group name".into()); } a.push(n); }
         Ok(())
     }
@@ -214,7 +216,7 @@ impl P<'_> {
                         let n = self.group_name()?;
                         self.caps += 1;
                         let id = self.caps;
-                        self.name_used(n.clone(), false)?;
+                        self.name_used(n.clone())?;
                         self.names.push((n, id));
                         let a = self.alt()?;
                         if !self.eat(')') { return Err("Unterminated group".into()); }

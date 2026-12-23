@@ -30,7 +30,7 @@ pub type Cache = std::cell::OnceCell<Rc<Code>>;
 pub struct ClassInfo { pub ctor: Option<Rc<Func>>, pub code: Cache, pub derived: bool, pub name: Key, pub start: u32, pub end: u32 }
 pub struct Code {
     pub ops: Vec<Op>, pub consts: Vec<Val>, pub ics: Vec<Cell<Ic>>, pub funcs: Vec<(Rc<Func>, Key, Cache)>, pub classes: Vec<ClassInfo>, pub enters: Vec<Vec<u32>>, pub tpls: Vec<(Rc<(Vec<Option<Key>>, Vec<Key>)>, Cell<O>)>,
-    pub nparams: u32, pub nlocals: u32, pub rest: Option<u32>, pub args: Option<u32>, pub f: Rc<Func>, pub unit: Rc<Unit>, pub lines: Vec<(u32, u32, u32)>, pub scope: u32,
+    pub nparams: u32, pub nlocals: u32, pub rest: Option<u32>, pub args: Option<u32>, pub f: Rc<Func>, pub unit: Rc<Unit>, pub lines: Vec<(u32, u32, u32)>, pub start: u32, pub scope: u32,
 }
 impl Code {
     pub fn pos(&self, pc: usize) -> (u32, u32) { let i = self.lines.partition_point(|x| x.0 as usize <= pc); if i == 0 { (self.f.start, self.f.start) } else { let l = self.lines[i - 1]; (l.1, l.2) } }
@@ -52,10 +52,11 @@ pub struct Comp<'a> {
 }
 
 pub fn compile(h: &mut Heap, unit: &Rc<Unit>, f: &Rc<Func>, want_value: bool) -> Rc<Code> {
-    let code = Code { ops: vec![], consts: vec![], ics: vec![], funcs: vec![], classes: vec![], enters: vec![], tpls: vec![], nparams: f.params.len() as u32, nlocals: 0, rest: None, args: None, f: f.clone(), unit: unit.clone(), lines: vec![], scope: f.scope };
+    let code = Code { ops: vec![], consts: vec![], ics: vec![], funcs: vec![], classes: vec![], enters: vec![], tpls: vec![], nparams: f.params.len() as u32, nlocals: 0, rest: None, args: None, f: f.clone(), unit: unit.clone(), lines: vec![], start: 0, scope: f.scope };
     let mut c = Comp { h, unit: unit.clone(), f: f.clone(), scope: f.scope, c: code, top: f.params.len() as u32, ctl: vec![], cv: None, inited: Default::default(), enters: vec![], switchy: vec![], last_label: Cell::new(usize::MAX) };
     c.function(want_value);
     c.c.nlocals = c.c.nlocals.max(c.top);
+    c.c.start = c.c.enters[0].is_empty() as u32;
     Rc::new(c.c)
 }
 
@@ -63,6 +64,7 @@ impl Comp<'_> {
     fn op(&mut self, o: Op) -> usize {
         // Join the commonest pairs into one step.
         if let (Op::GetProp(ic), Some(&Op::Get(s))) = (o, self.c.ops.last()) { if s < 65536 && !self.is_target() { let n = self.c.ops.len() - 1; self.c.ops[n] = Op::GetProp1(s as u16, ic); return n; } }
+        if let (Op::Get(b), Some(&Op::Get(a))) = (o, self.c.ops.last()) { if a < 65536 && b < 65536 && !self.is_target() { let n = self.c.ops.len() - 1; self.c.ops[n] = Op::Get2(a as u16, b as u16); return n; } }
         self.c.ops.push(o);
         self.c.ops.len() - 1
     }
@@ -216,11 +218,11 @@ impl Comp<'_> {
         let s = f.scope as usize;
         let kind = self.unit.scopes.borrow()[s].kind;
         let (nenv, vars) = { let sc = self.unit.scopes.borrow(); (sc[s].nenv, sc[s].vars.clone()) };
+        self.c.enters.push(vec![]);
+        self.enters.push((f.scope, 0));
+        self.op(Op::Enter(0));
         if want_value { self.cv = Some(self.temp(1)); self.op(Op::Undef); let c = self.cv.unwrap_or(0); self.op(Op::Put(c)); }
         if nenv > 0 && kind != SK::Module { self.op(Op::PushEnv(nenv)); }
-        self.c.enters.push(vec![]);
-        self.enters.push((f.scope, self.c.enters.len() - 1));
-        self.op(Op::Enter(self.c.enters.len() as u32 - 1));
         // Plain parameters keep the slot they arrive in.
         let mut slot_of: std::collections::HashMap<Key, u32> = Default::default();
         for (i, p) in f.params.iter().enumerate() {

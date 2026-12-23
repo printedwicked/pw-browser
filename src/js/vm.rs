@@ -15,7 +15,8 @@ impl Frame {
 }
 #[derive(Clone, Copy)]
 pub struct Try { pub pc: u32, pub sp: u32, pub env: E }
-pub enum Out { Ret(Val), Yield(Val, Saved), Raw(Val, Saved), Await(Val, Saved), Start(Saved) }
+pub enum Out { Ret(Val), Yield(Val, Box<Saved>), Raw(Val, Box<Saved>), Await(Val, Box<Saved>), Start(Box<Saved>) }
+enum Flow { At(usize), Jump(u32), Load, Out(Out) }
 
 impl Vm {
     // ---- calling ----
@@ -110,7 +111,7 @@ impl Vm {
         self.stack.resize(base + code.nlocals as usize, Undef);
         if let Some((s, v)) = rest { self.stack[base + s as usize] = v; }
         if let Some((s, v)) = args { self.stack[base + s as usize] = v; }
-        self.frames.push(Frame { code, pc: 0, base: base as u32, env, this, nt, func: o, tries: self.tries.len() as u32, mode: 0, gen: NIL, ctor });
+        self.frames.push(Frame { pc: code.start, code, base: base as u32, env, this, nt, func: o, tries: self.tries.len() as u32, mode: 0, gen: NIL, ctor });
         Ok(())
     }
     fn arguments(&mut self, v: Vec<Val>, f: O, strict: bool) -> Val {
@@ -198,17 +199,17 @@ impl Vm {
     }
 
     // ---- pausing and resuming ----
-    fn save(&mut self) -> Saved {
+    fn save(&mut self) -> Box<Saved> {
         let f = self.frames.pop().expect("frame");
         let stack = self.stack.split_off(f.base as usize - 2);
         let mut tries = self.tries.split_off(f.tries as usize);
         for t in &mut tries { t.sp -= f.base; }
-        Saved { frame: f, stack, tries }
+        Box::new(Saved { frame: f, stack, tries })
     }
     /// Continue a paused function: `mode` 0 sends a value in, 1 throws one, 2 asks it to return one.
     pub fn resume(&mut self, g: O, mode: u8, v: Val) -> R<Out> {
         let Kind::Gen(x) = &mut self.h.m(g).kind else { return Err(self.te("not a generator")) };
-        let Some(s) = x.saved.take() else { return Ok(Out::Ret(Undef)) };
+        let Some(s) = x.saved.take().map(|s| *s) else { return Ok(Out::Ret(Undef)) };
         let fresh = !std::mem::replace(&mut x.started, true);
         let mut f = s.frame;
         f.base = self.stack.len() as u32 + 2;
@@ -281,11 +282,23 @@ impl Vm {
             match op {
                 Op::Get(i) => push!(self.stack[base + i as usize]),
                 Op::Put(i) => { let v = pop!(); self.stack[base + i as usize] = v; }
-                Op::Get2(a, b) => { push!(self.stack[base + a as usize]); push!(self.stack[base + b as usize]); }
+                Op::Enter(i) => for &s in &code.enters[i as usize] { self.stack[base + s as usize] = Empty; },
+                Op::Get2(a, b) => {
+                    let (x, y) = (self.stack[base + a as usize], self.stack[base + b as usize]);
+                    // The next step often finishes the job: a sum, a comparison, an item read.
+                    if let (Num(m), Num(n)) = (x, y) {
+                        let r = match code.ops[pc] { Op::Add => Num(m + n), Op::Sub => Num(m - n), Op::Mul => Num(m * n), Op::JNLt(t) => { pc += 1; if !(m < n) { jump!(t); } continue; } _ => { push!(x); push!(y); continue; } };
+                        pc += 1;
+                        push!(r);
+                        continue;
+                    }
+                    if code.ops[pc] == Op::GetElem { if let Some(v) = self.elem_fast(x, y) { pc += 1; push!(v); continue; } }
+                    push!(x);
+                    push!(y);
+                }
                 Op::GetCk(i) => { let v = self.stack[base + i as usize]; if v == Empty { save!(); return Err(self.early(&code, pc)); } push!(v); }
                 Op::PutCk(i) => { if self.stack[base + i as usize] == Empty { save!(); return Err(self.early(&code, pc)); } let v = pop!(); self.stack[base + i as usize] = v; }
                 Op::Inc(i) => { let s = base + i as usize; if let Num(n) = self.stack[s] { self.stack[s] = Num(n + 1.0); } else { save!(); let v = self.stack[s]; let v = self.numeric(v)?; self.stack[s] = self.step(v, 1); } }
-                Op::Enter(i) => for &s in &code.enters[i as usize] { self.stack[base + s as usize] = Empty; },
                 Op::GetProp1(s, ic) => { let v = self.stack[base + s as usize]; let r = match self.quick(v, &code, ic) { Some(r) => r, None => { save!(); self.get_ic(v, &code, ic)? } }; push!(r); }
                 Op::GetProp(ic) => { let v = *top!(0); let r = match self.quick(v, &code, ic) { Some(r) => r, None => { save!(); self.get_ic(v, &code, ic)? } }; *top!(0) = r; }
                 Op::GetMethod(ic) => { let v = *top!(0); let r = match self.quick(v, &code, ic) { Some(r) => r, None => { save!(); self.get_ic(v, &code, ic)? } }; *top!(0) = r; push!(v); }
@@ -324,41 +337,44 @@ impl Vm {
                     let mut hit = false;
                     if let (Obj(o), Num(n)) = (o, i) {
                         let u = n as usize;
-                        if u as f64 == n { if let Kind::Array(a) = &mut self.h.objs[o.0 as usize].kind { if u < a.len() { if a[u] != Empty { a[u] = v; hit = true; } } else if u == a.len() { a.push(v); self.h.spent += 16; hit = true; } } }
+                        if u as f64 == n { if let (Kind::Typed { ty, buf, off, .. }, Num(x)) = (&self.h.objs[o.0 as usize].kind, v) { let (ty, buf, off) = (*ty, *buf, *off as usize); if ty.size() < 8 || ty == Ty::F64 { if let Some((.., len)) = self.typed(o) { if u < len { let raw = match ty { Ty::F64 => x.to_bits(), Ty::F32 => (x as f32).to_bits() as u64, Ty::C8 => x.clamp(0.0, 255.0).round_ties_even() as u64, _ => num::to_i32(x) as u32 as u64 }; self.write_raw(buf, off + u * ty.size(), ty, raw, true); hit = true; } } } } else if let Kind::Array(a) = &mut self.h.objs[o.0 as usize].kind { if u < a.len() { if a[u] != Empty { a[u] = v; hit = true; } } else if u == a.len() { a.push(v); self.h.spent += 16; hit = true; } } }
                     }
                     if !hit { save!(); self.put_elem(o, i, v, code.f.strict)?; }
                     push!(v);
                 }
-                Op::InitElem => { let v = pop!(); let i = pop!(); if let Obj(o) = *top!(0) { save!(); let key = self.to_key(i)?; self.create(o, key, v)?; } }
                 Op::GetEnv(d, i) => { let mut e = self.frames[fi].env; for _ in 0..d { e = self.h.envs[e.0 as usize].up; } push!(self.h.envs[e.0 as usize].vars[i as usize]); }
                 Op::GetEnvCk(d, i) => { let mut e = self.frames[fi].env; for _ in 0..d { e = self.h.envs[e.0 as usize].up; } let v = self.h.envs[e.0 as usize].vars[i as usize]; if v == Empty { save!(); return Err(self.early(&code, pc)); } push!(v); }
                 Op::PutEnv(d, i) => { let v = pop!(); let mut e = self.frames[fi].env; for _ in 0..d { e = self.h.envs[e.0 as usize].up; } self.h.envs[e.0 as usize].vars[i as usize] = v; }
                 Op::PutEnvCk(d, i) => { let mut e = self.frames[fi].env; for _ in 0..d { e = self.h.envs[e.0 as usize].up; } if self.h.envs[e.0 as usize].vars[i as usize] == Empty { save!(); return Err(self.early(&code, pc)); } let v = pop!(); self.h.envs[e.0 as usize].vars[i as usize] = v; }
                 Op::PushEnv(n) => { let e = self.h.env(self.frames[fi].env, n as usize); self.frames[fi].env = e; }
                 Op::PopEnv => { let e = self.frames[fi].env; self.frames[fi].env = self.h.envs[e.0 as usize].up; }
-                Op::CopyEnv => { let e = self.frames[fi].env; let (up, vars) = { let x = &self.h.envs[e.0 as usize]; (x.up, x.vars.clone()) }; let n = self.h.env(up, 0); self.h.spent += vars.len() * 16; self.h.envs[n.0 as usize].vars = vars; self.frames[fi].env = n; }
-                Op::GetImport(i) => { save!(); let m = code.unit.module.unwrap_or(0); let v = self.import_value(m, i)?; push!(v); }
-                Op::ConstErr(ic) => { save!(); let key = code.ics[ic as usize].get().key; if key == k::empty { return Err(self.error(super::ErrT::Reference, "Unsupported reference to 'super'")); } return Err(self.te("Assignment to constant variable.")); }
-
                 Op::Const(i) => push!(code.consts[i as usize]),
-                Op::Int(i) => push!(Num(i as f64)),
+                Op::Int(i) => {
+                    if let Some(Num(n)) = self.stack.last_mut() {
+                        let m = i as f64;
+                        match code.ops[pc] {
+                            Op::Add => { *n += m; pc += 1; continue; }
+                            Op::Sub => { *n -= m; pc += 1; continue; }
+                            Op::Mul => { *n *= m; pc += 1; continue; }
+                            Op::Or => { *n = (num::to_i32(*n) | i) as f64; pc += 1; continue; }
+                            Op::And => { *n = (num::to_i32(*n) & i) as f64; pc += 1; continue; }
+                            Op::JNLt(t) => { let r = *n < m; self.stack.pop(); pc += 1; if !r { jump!(t); } continue; }
+                            Op::JNSeq(t) => { let r = *n == m; self.stack.pop(); pc += 1; if !r { jump!(t); } continue; }
+                            Op::JSeq(t) => { let r = *n == m; self.stack.pop(); pc += 1; if r { jump!(t); } continue; }
+                            _ => {}
+                        }
+                    }
+                    push!(Num(i as f64));
+                }
                 Op::Undef => push!(Undef),
                 Op::Null => push!(Null),
                 Op::True => push!(Bool(true)),
                 Op::False => push!(Bool(false)),
-                Op::Hole => push!(Empty),
                 Op::This => push!(self.frames[fi].this),
-                Op::Callee => push!(Obj(self.frames[fi].func)),
-                Op::NewTarget => push!(self.frames[fi].nt),
-                Op::Meta => { save!(); let m = code.unit.module.unwrap_or(0); let v = self.import_meta(m)?; push!(v); }
                 Op::Pop => { self.stack.pop(); }
                 Op::Dup => push!(*top!(0)),
                 Op::Dup2 => { let (a, b) = (*top!(1), *top!(0)); push!(a); push!(b); }
                 Op::Swap => { let n = self.stack.len(); self.stack.swap(n - 1, n - 2); }
-                Op::Rot3 => { let n = self.stack.len(); self.stack[n - 3..].rotate_right(1); }
-                Op::Rot4 => { let n = self.stack.len(); self.stack[n - 4..].rotate_right(1); }
-                Op::Nop => {}
-
                 Op::Add => {
                     let b = pop!();
                     let a = *top!(0);
@@ -373,15 +389,12 @@ impl Vm {
                 Op::Mul => arith!(|x: f64, y: f64| x * y, 0),
                 Op::Div => arith!(|x: f64, y: f64| x / y, 0),
                 Op::Mod => arith!(|x: f64, y: f64| if x > 0.0 && y > 0.0 && x <= 4294967295.0 && y <= 4294967295.0 && x == (x as u32) as f64 && y == (y as u32) as f64 { (x as u32 % y as u32) as f64 } else { x % y }, 0),
-                Op::Exp => { let b = pop!(); let a = pop!(); save!(); let r = self.arith(op, a, b)?; push!(r); }
                 Op::And => bits!(|x: i32, y: i32| x & y),
                 Op::Or => bits!(|x: i32, y: i32| x | y),
                 Op::Xor => bits!(|x: i32, y: i32| x ^ y),
                 Op::Shl => bits!(|x: i32, y: i32| x.wrapping_shl(y as u32)),
                 Op::Shr => bits!(|x: i32, y: i32| x.wrapping_shr(y as u32)),
                 Op::Ushr => { let b = pop!(); let a = pop!(); let r = if let (Num(x), Num(y)) = (a, b) { Num((num::to_i32(x) as u32).wrapping_shr(num::to_i32(y) as u32) as f64) } else { save!(); self.arith(op, a, b)? }; push!(r); }
-                Op::Eq => { let b = pop!(); let a = pop!(); save!(); let r = self.loose(a, b)?; push!(Bool(r)); }
-                Op::Ne => { let b = pop!(); let a = pop!(); save!(); let r = self.loose(a, b)?; push!(Bool(!r)); }
                 Op::Seq => { let b = pop!(); let a = pop!(); let r = self.strict_eq(a, b); push!(Bool(r)); }
                 Op::Sne => { let b = pop!(); let a = pop!(); let r = self.strict_eq(a, b); push!(Bool(!r)); }
                 Op::Lt => { let r = less!(<, 0); push!(Bool(r)); }
@@ -394,17 +407,11 @@ impl Vm {
                 Op::JNGe(t) => if !less!(>=, 3) { jump!(t); },
                 Op::JNSeq(t) => { let b = pop!(); let a = pop!(); if !self.strict_eq(a, b) { jump!(t); } }
                 Op::JSeq(t) => { let b = pop!(); let a = pop!(); if self.strict_eq(a, b) { jump!(t); } }
-                Op::In => { let b = pop!(); let a = pop!(); save!(); let Obj(o) = b else { let (x, y) = (self.show(a, 0), self.show(b, 0)); return Err(self.te(&format!("Cannot use 'in' operator to search for '{x}' in {y}"))); }; let key = self.to_key(a)?; let r = self.has(o, key)?; push!(Bool(r)); }
-                Op::Inst => { let b = pop!(); let a = pop!(); save!(); let r = self.instance_of(a, b)?; push!(Bool(r)); }
                 Op::Not => { let v = *top!(0); let r = !self.truthy(v); *top!(0) = Bool(r); }
                 Op::Neg => { let v = *top!(0); let r = if let Num(n) = v { Num(-n) } else { save!(); match self.numeric(v)? { Num(n) => Num(-n), Big(b) => { let x = self.h.get_big(b).neg(); self.h.big(x) } v => v } }; *top!(0) = r; }
-                Op::Plus => { let v = *top!(0); if !matches!(v, Num(_)) { save!(); let n = self.to_num(v)?; *top!(0) = Num(n); } }
-                Op::BitNot => { let v = *top!(0); save!(); let r = match self.numeric(v)? { Num(n) => Num(!num::to_i32(n) as f64), Big(b) => { let x = self.h.get_big(b).neg().sub(&super::big::Big::from_u64(1)); self.h.big(x) } v => v }; *top!(0) = r; }
-                Op::Typeof => { let v = *top!(0); let r = self.type_of(v); *top!(0) = r; }
                 Op::IncV => { let v = *top!(0); let r = if let Num(n) = v { Num(n + 1.0) } else { save!(); let v = self.numeric(v)?; self.step(v, 1) }; *top!(0) = r; }
                 Op::DecV => { let v = *top!(0); let r = if let Num(n) = v { Num(n - 1.0) } else { save!(); let v = self.numeric(v)?; self.step(v, -1) }; *top!(0) = r; }
                 Op::ToNum => { let v = *top!(0); if !matches!(v, Num(_)) { save!(); let r = self.numeric(v)?; *top!(0) = r; } }
-
                 Op::Jmp(t) => jump!(t),
                 Op::JmpT(t) => { let v = pop!(); if self.truthy(v) { jump!(t); } }
                 Op::JmpF(t) => { let v = pop!(); if !self.truthy(v) { jump!(t); } }
@@ -413,14 +420,12 @@ impl Vm {
                 Op::KeepNN(t) => { if !top!(0).nullish() { jump!(t); } else { self.stack.pop(); } }
                 Op::Nullish(t) => if top!(0).nullish() { self.stack.pop(); jump!(t); },
                 Op::NotUndef(t) => if *top!(0) != Undef { jump!(t); } else { self.stack.pop(); },
-
                 Op::Call(n) => {
                     save!();
                     safe!();
                     // A built-in finishes here; a script function becomes the new top frame.
                     if self.begin(n as usize)? { load!(); }
                 }
-                Op::CallArr => { save!(); let a = pop!(); let n = self.spill(a); if self.begin(n)? { load!(); } }
                 Op::New(n) => {
                     save!();
                     safe!();
@@ -429,13 +434,86 @@ impl Vm {
                     if !self.is_ctor(f) { let v = self.not_func(f); let v = self.rename(v, "a function", "a constructor"); return Err(v); }
                     if let Obj(o) = f { if self.build(o, n as usize, f)? { load!(); } }
                 }
+                Op::Ret => {
+                    let v = pop!();
+                    let f = self.frames.pop().expect("frame");
+                    let v = if f.ctor && !matches!(v, Obj(_)) { f.this } else { v };
+                    self.stack.truncate(f.base as usize - 2);
+                    self.tries.truncate(f.tries as usize);
+                    if self.frames.len() < floor { return Ok(Out::Ret(v)); }
+                    push!(v);
+                    load!();
+                }
+                Op::Closure(i) => { let v = self.closure(&code, i as usize, fi); push!(v); }
+                Op::Object => { let o = self.new_obj(); push!(Obj(o)); }
+                Op::Array(n) => { let v = self.stack.split_off(self.stack.len() - n as usize); let a = self.array(v); push!(a); }
+                Op::Str => { let v = *top!(0); if !matches!(v, Str(_)) { save!(); let s = self.to_str(v)?; *top!(0) = Str(s); } }
+                Op::GetGlobal(ic) | Op::TypeofGlobal(ic) => {
+                    let c = code.ics[ic as usize].get();
+                    if c.shape == LEX { let v = self.lexv[c.slot as usize].0; if v != Empty { push!(v); continue; } }
+                    else if c.shape == GLOB { let g = &self.h.objs[self.global.0 as usize]; if let Some(d) = &g.dict { if d.keys.get(c.slot as usize).is_some_and(|x| x.0 == c.key) { push!(g.slots[c.slot as usize]); continue; } } }
+                    save!();
+                    let v = self.get_global(&code, ic, matches!(op, Op::TypeofGlobal(_)))?;
+                    push!(v);
+                }
+                Op::Next(s, t) => {
+                    let at = base + s as usize;
+                    if let (Num(i), Obj(o)) = (self.stack[at + 1], self.stack[at]) {
+                        let v = if let Kind::Array(a) = &self.h.objs[o.0 as usize].kind { a.get(i as usize).copied() } else { let n = self.len(o)?; if i < n { Some(self.get(o, Key::int(i as u32))?) } else { None } };
+                        match v { Some(v) => { self.stack[at + 1] = Num(i + 1.0); push!(if v == Empty { self.get(o, Key::int(i as u32))? } else { v }); } None => { self.stack[at + 2] = Bool(true); pc = t as usize; } }
+                        continue;
+                    }
+                    save!();
+                    match self.iter_step(at)? { Some(v) => push!(v), None => pc = t as usize }
+                }
+                _ => {
+                    save!();
+                    match self.rare(op, &code, pc, fi, base)? {
+                        Flow::At(p) => pc = p,
+                        Flow::Jump(t) => jump!(t),
+                        Flow::Load => load!(),
+                        Flow::Out(o) => return Ok(o),
+                    }
+                }
+            }
+        }
+    }
+    /// Everything that doesn't run often enough to belong in the main loop.
+    #[inline(never)]
+    fn rare(&mut self, op: Op, code: &Rc<Code>, pc: usize, fi: usize, base: usize) -> R<Flow> {
+        let mut pc = pc;
+        macro_rules! pop { () => { match self.stack.pop() { Some(v) => v, None => Undef } } }
+        macro_rules! push { ($v:expr) => { { let v = $v; self.stack.push(v) } } }
+        macro_rules! top { ($n:expr) => { { let i = self.stack.len() - 1 - $n; &mut self.stack[i] } } }
+        macro_rules! save { () => { self.frames[fi].pc = pc as u32 } }
+        match op {
+                Op::InitElem => { let v = pop!(); let i = pop!(); if let Obj(o) = *top!(0) { save!(); let key = self.to_key(i)?; self.create(o, key, v)?; } }
+                Op::CopyEnv => { let e = self.frames[fi].env; let (up, vars) = { let x = &self.h.envs[e.0 as usize]; (x.up, x.vars.clone()) }; let n = self.h.env(up, 0); self.h.spent += vars.len() * 16; self.h.envs[n.0 as usize].vars = vars; self.frames[fi].env = n; }
+                Op::GetImport(i) => { save!(); let m = code.unit.module.unwrap_or(0); let v = self.import_value(m, i)?; push!(v); }
+                Op::ConstErr(ic) => { save!(); let key = code.ics[ic as usize].get().key; if key == k::empty { return Err(self.error(super::ErrT::Reference, "Unsupported reference to 'super'")); } return Err(self.te("Assignment to constant variable.")); }
+                Op::Hole => push!(Empty),
+                Op::Callee => push!(Obj(self.frames[fi].func)),
+                Op::NewTarget => push!(self.frames[fi].nt),
+                Op::Meta => { save!(); let m = code.unit.module.unwrap_or(0); let v = self.import_meta(m)?; push!(v); }
+                Op::Rot3 => { let n = self.stack.len(); self.stack[n - 3..].rotate_right(1); }
+                Op::Rot4 => { let n = self.stack.len(); self.stack[n - 4..].rotate_right(1); }
+                Op::Nop => {}
+                Op::Exp => { let b = pop!(); let a = pop!(); save!(); let r = self.arith(op, a, b)?; push!(r); }
+                Op::Eq => { let b = pop!(); let a = pop!(); save!(); let r = self.loose(a, b)?; push!(Bool(r)); }
+                Op::Ne => { let b = pop!(); let a = pop!(); save!(); let r = self.loose(a, b)?; push!(Bool(!r)); }
+                Op::In => { let b = pop!(); let a = pop!(); save!(); let Obj(o) = b else { let (x, y) = (self.show(a, 0), self.show(b, 0)); return Err(self.te(&format!("Cannot use 'in' operator to search for '{x}' in {y}"))); }; let key = self.to_key(a)?; let r = self.has(o, key)?; push!(Bool(r)); }
+                Op::Inst => { let b = pop!(); let a = pop!(); save!(); let r = self.instance_of(a, b)?; push!(Bool(r)); }
+                Op::Plus => { let v = *top!(0); if !matches!(v, Num(_)) { save!(); let n = self.to_num(v)?; *top!(0) = Num(n); } }
+                Op::BitNot => { let v = *top!(0); save!(); let r = match self.numeric(v)? { Num(n) => Num(!num::to_i32(n) as f64), Big(b) => { let x = self.h.get_big(b).neg().sub(&super::big::Big::from_u64(1)); self.h.big(x) } v => v }; *top!(0) = r; }
+                Op::Typeof => { let v = *top!(0); let r = self.type_of(v); *top!(0) = r; }
+                Op::CallArr => { save!(); let a = pop!(); let n = self.spill(a); if self.begin(n)? { return Ok(Flow::Load); } }
                 Op::NewArr => {
                     save!();
                     let a = pop!();
                     let n = self.spill(a);
                     let f = self.stack[self.stack.len() - n - 2];
                     if !self.is_ctor(f) { let s = self.show(f, 0); return Err(self.te(&format!("{s} is not a constructor"))); }
-                    if let Obj(o) = f { if self.build(o, n, f)? { load!(); } }
+                    if let Obj(o) = f { if self.build(o, n, f)? { return Ok(Flow::Load); } }
                 }
                 Op::Super(_) | Op::SuperArr => {
                     save!();
@@ -460,22 +538,10 @@ impl Vm {
                 Op::Eval(n, scope) => {
                     save!();
                     let at = self.stack.len() - n as usize - 2;
-                    if self.stack[at] == self.eval_fn() { let v = if n > 0 { self.stack[at + 2] } else { Undef }; let r = self.direct_eval(v, scope)?; self.stack.truncate(at); push!(r); } else if self.begin(n as usize)? { load!(); }
+                    if self.stack[at] == self.eval_fn() { let v = if n > 0 { self.stack[at + 2] } else { Undef }; let r = self.direct_eval(v, scope)?; self.stack.truncate(at); push!(r); } else if self.begin(n as usize)? { return Ok(Flow::Load); }
                 }
                 Op::Import => { save!(); let o = pop!(); let s = pop!(); let url = code.unit.url.clone(); let v = self.import_call(s, o, &url)?; push!(v); }
-                Op::Ret => {
-                    let v = pop!();
-                    let f = self.frames.pop().expect("frame");
-                    let v = if f.ctor && !matches!(v, Obj(_)) { f.this } else { v };
-                    self.stack.truncate(f.base as usize - 2);
-                    self.tries.truncate(f.tries as usize);
-                    if self.frames.len() < floor { return Ok(Out::Ret(v)); }
-                    push!(v);
-                    load!();
-                }
-                Op::CtorRet(t) => { let v = *top!(0); if matches!(v, Obj(_)) { jump!(t); } else if v == Undef { self.stack.pop(); } else { save!(); return Err(self.te("Derived constructors may only return object or undefined")); } }
-
-                Op::Closure(i) => { let v = self.closure(&code, i as usize, fi); push!(v); }
+                Op::CtorRet(t) => { let v = *top!(0); if matches!(v, Obj(_)) { return Ok(Flow::Jump(t)); } else if v == Undef { self.stack.pop(); } else { save!(); return Err(self.te("Derived constructors may only return object or undefined")); } }
                 Op::Class(i) => { save!(); self.make_class(&code, i as usize, fi)?; }
                 Op::Method(m) => {
                     let f = pop!();
@@ -487,16 +553,13 @@ impl Vm {
                 Op::SetInit => { let f = pop!(); let (c, p) = (*top!(1), *top!(0)); if let (Obj(f), Obj(c), Obj(p)) = (f, c, p) { if let Kind::Func(x) = &mut self.h.m(f).kind { x.home = p; } if let Kind::Func(x) = &mut self.h.m(c).kind { x.init = f; } } }
                 Op::RunStatic => { let f = pop!(); save!(); let c = *top!(1); if let (Obj(f), Obj(c)) = (f, c) { if let Kind::Func(x) = &mut self.h.m(f).kind { x.home = c; } } self.call(f, c, &[])?; }
                 Op::NameKey => { let (key, f) = (*top!(1), *top!(0)); save!(); let key = self.to_key(key)?; let n = self.key_name(key, ""); if let Obj(o) = f { if self.h.o(o).lazy { if let Kind::Func(x) = &mut self.h.m(o).kind { x.name = n; } } else if let Kind::Func(_) = self.h.o(o).kind { let own = self.own(o, k::name)?; if own.is_none_or(|(v, f)| f & ACC == 0 && v == Str(self.h.atoms[0].s)) { self.define(o, k::name, Desc::data(n, CF))?; } } } }
-
-                Op::Object => { let o = self.new_obj(); push!(Obj(o)); }
-                Op::Array(n) => { let v = self.stack.split_off(self.stack.len() - n as usize); let a = self.array(v); push!(a); }
                 Op::Push => { let v = pop!(); if let Obj(o) = *top!(0) { if let Kind::Array(a) = &mut self.h.m(o).kind { a.push(v); self.h.spent += 16; } } }
                 Op::PushHole => if let Obj(o) = *top!(0) { if let Kind::Array(a) = &mut self.h.m(o).kind { a.push(Empty); } },
                 Op::PushAll => { let v = pop!(); save!(); let items = self.iterate(v)?; if let Obj(o) = *top!(0) { self.h.spent += items.len() * 16; if let Kind::Array(a) = &mut self.h.m(o).kind { a.extend(items); } } }
                 Op::Spread => { let v = pop!(); save!(); if let Obj(o) = *top!(0) { self.copy_props(o, v, &[])?; } }
                 Op::RestObj(n) => { let keys = self.stack.split_off(self.stack.len() - n as usize); let v = pop!(); save!(); let mut ks = vec![]; for x in keys { ks.push(self.to_key(x)?); } let o = self.new_obj(); self.copy_props(o, v, &ks)?; push!(Obj(o)); }
                 Op::SetProto => { let v = pop!(); if let (Obj(o), true) = (*top!(0), matches!(v, Obj(_) | Null)) { self.h.reproto(o, v.obj().unwrap_or(NIL)); } }
-                Op::Regex(i, _) => { save!(); let (Str(a), Str(b)) = (code.consts[i as usize], code.consts[i as usize + 1]) else { continue }; let (a, b) = (self.h.flat(a), self.h.flat(b)); let v = self.new_regex(a, b, self.p.regexp)?; push!(v); }
+                Op::Regex(i, _) => { save!(); let (Str(a), Str(b)) = (code.consts[i as usize], code.consts[i as usize + 1]) else { return Ok(Flow::At(pc)) }; let (a, b) = (self.h.flat(a), self.h.flat(b)); let v = self.new_regex(a, b, self.p.regexp)?; push!(v); }
                 Op::Template(i) => {
                     let (parts, cache) = &code.tpls[i as usize];
                     if cache.get() == NIL {
@@ -507,9 +570,7 @@ impl Vm {
                     }
                     push!(Obj(cache.get()));
                 }
-                Op::Str => { let v = *top!(0); if !matches!(v, Str(_)) { save!(); let s = self.to_str(v)?; *top!(0) = Str(s); } }
                 Op::Concat(n) => { let at = self.stack.len() - n as usize; let mut s = if n == 0 { self.h.atoms[0].s } else if let Str(s) = self.stack[at] { s } else { self.h.atoms[0].s }; for i in 1..n as usize { if let Str(b) = self.stack[at + i] { match self.h.concat(s, b) { Some(x) => s = x, None => { save!(); return Err(self.re("Invalid string length")); } } } } self.stack.truncate(at); push!(Str(s)); }
-
                 Op::ToKey => { let v = *top!(0); if !matches!(v, Str(_) | Sym(_) | Num(_)) { save!(); let key = self.to_key(v)?; *top!(0) = self.h.key_val(key); } }
                 Op::GetSuper => { let key = pop!(); let this = pop!(); save!(); let home = self.home(fi); let up = self.proto_of(home)?; let key = self.to_key(key)?; let v = self.get_from(up, key, this)?; push!(v); }
                 Op::PutSuper => { let v = pop!(); let key = pop!(); let this = pop!(); save!(); let home = self.home(fi); let up = self.proto_of(home)?; let key = self.to_key(key)?; let ok = if up == NIL { if let Obj(t) = this { self.set(t, key, v, this)? } else { false } } else { self.set(up, key, v, this)? }; if !ok && code.f.strict { let n = self.h.key_text(key); return Err(self.te(&format!("Cannot assign to read only property '{n}' of object"))); } push!(v); }
@@ -528,15 +589,6 @@ impl Vm {
                 Op::NewPriv(ic) => { let n = self.h.atoms[code.ics[ic as usize].get().key.0 as usize].text.clone(); let s = self.h.symbol(Some(n), PRIVATE); push!(Sym(s)); }
                 Op::DelElem => { let key = pop!(); let v = pop!(); save!(); if v.nullish() { return Err(self.te("Cannot convert undefined or null to object")); } let o = self.to_obj(v)?; let key = self.to_key(key)?; let r = self.delete(o, key)?; if !r && code.f.strict { let n = self.h.key_text(key); return Err(self.te(&format!("Cannot delete property '{n}' of object"))); } push!(Bool(r)); }
                 Op::DelGlobal(ic) => { let key = code.ics[ic as usize].get().key; let r = if self.lex.contains_key(&key) { false } else { self.delete(self.global, key)? }; push!(Bool(r)); }
-
-                Op::GetGlobal(ic) | Op::TypeofGlobal(ic) => {
-                    let c = code.ics[ic as usize].get();
-                    if c.shape == LEX { let v = self.lexv[c.slot as usize].0; if v != Empty { push!(v); continue; } }
-                    else if c.shape == GLOB { let g = &self.h.objs[self.global.0 as usize]; if let Some(d) = &g.dict { if d.keys.get(c.slot as usize).is_some_and(|x| x.0 == c.key) { push!(g.slots[c.slot as usize]); continue; } } }
-                    save!();
-                    let v = self.get_global(&code, ic, matches!(op, Op::TypeofGlobal(_)))?;
-                    push!(v);
-                }
                 Op::PutGlobal(ic) => {
                     let v = pop!();
                     save!();
@@ -555,18 +607,7 @@ impl Vm {
                 Op::DeclFn(ic) => { let v = pop!(); save!(); let key = code.ics[ic as usize].get().key; let g = self.global; let old = self.own(g, key)?; let ok = match old { Some((_, f)) if f & CF == 0 => { if f & ACC != 0 || f & (WR | EN) != WR | EN { return Err(self.te("Cannot redefine a global property")); } self.set(g, key, v, Obj(g))? } _ => self.define(g, key, Desc::data(v, WR | EN))? }; if !ok { return Err(self.te("Cannot define a global function")); } }
                 Op::DeclLex(ic, c) => { let key = code.ics[ic as usize].get().key; self.lexv.push((Empty, c)); self.lex.insert(key, self.lexv.len() as u32 - 1); }
                 Op::InitLex(ic) => { let v = pop!(); let key = code.ics[ic as usize].get().key; match self.lex.get(&key) { Some(&i) => self.lexv[i as usize].0 = v, None => { let g = self.global; self.set(g, key, v, Obj(g))?; } } }
-
                 Op::Iter(s, a) => { let v = pop!(); save!(); self.start_iter(v, base + s as usize, a)?; }
-                Op::Next(s, t) => {
-                    let at = base + s as usize;
-                    if let (Num(i), Obj(o)) = (self.stack[at + 1], self.stack[at]) {
-                        let v = if let Kind::Array(a) = &self.h.objs[o.0 as usize].kind { a.get(i as usize).copied() } else { let n = self.len(o)?; if i < n { Some(self.get(o, Key::int(i as u32))?) } else { None } };
-                        match v { Some(v) => { self.stack[at + 1] = Num(i + 1.0); push!(if v == Empty { self.get(o, Key::int(i as u32))? } else { v }); } None => { self.stack[at + 2] = Bool(true); pc = t as usize; } }
-                        continue;
-                    }
-                    save!();
-                    match self.iter_step(at)? { Some(v) => push!(v), None => pc = t as usize }
-                }
                 Op::Step(s) => { save!(); let at = base + s as usize; let v = if self.stack[at + 2] == Bool(true) { None } else { self.iter_step(at)? }; push!(v.unwrap_or(Undef)); }
                 Op::RestArr(s) => { save!(); let at = base + s as usize; let mut v = vec![]; while self.stack[at + 2] != Bool(true) { match self.iter_step(at)? { Some(x) => { v.push(x); self.h.temps.push(x); } None => break } } let a = self.array(v); push!(a); }
                 Op::Close(s) => { save!(); let at = base + s as usize; if self.stack[at + 2] != Bool(true) { self.stack[at + 2] = Bool(true); let it = self.stack[at]; if !matches!(self.stack[at + 1], Num(_)) { let f = self.method(it, k::return_)?; if f != Undef { let r = self.call(f, it, &[])?; if !matches!(r, Obj(_)) { let s = self.show(r, 0); return Err(self.te(&format!("{s} is not an object"))); } } } } }
@@ -580,7 +621,7 @@ impl Vm {
                 Op::ForIn(s) => { let v = pop!(); save!(); let v = self.for_in(v)?; self.stack[base + s as usize] = v; }
                 Op::ForInNext(s, t) => {
                     save!();
-                    let Obj(it) = self.stack[base + s as usize] else { pc = t as usize; continue };
+                    let Obj(it) = self.stack[base + s as usize] else { pc = t as usize; return Ok(Flow::At(pc)) };
                     let mut got = None;
                     loop {
                         let Kind::ForIn(f) = &mut self.h.m(it).kind else { break };
@@ -591,16 +632,15 @@ impl Vm {
                     }
                     match got { Some(key) => { let v = self.h.key_val(key); push!(v); } None => pc = t as usize }
                 }
-
                 Op::Try(t) => { let env = self.frames[fi].env; self.tries.push(Try { pc: t, sp: self.stack.len() as u32, env }); }
                 Op::EndTry => { self.tries.pop(); }
                 Op::Throw => { let v = pop!(); save!(); return Err(v); }
                 Op::Rethrow(s) => if self.stack[base + s as usize] == Num(1.0) { save!(); return Err(self.stack[base + s as usize + 1]); },
                 Op::Kind(..) => {}
-                Op::Yield => { let v = pop!(); save!(); return Ok(Out::Yield(v, self.save())); }
-                Op::YieldRaw => { let v = pop!(); self.stack.pop(); save!(); return Ok(Out::Raw(v, self.save())); }
-                Op::Await => { let v = pop!(); save!(); return Ok(Out::Await(v, self.save())); }
-                Op::GenStart | Op::ModStart => { save!(); return Ok(Out::Start(self.save())); }
+                Op::Yield => { let v = pop!(); save!(); return Ok(Flow::Out(Out::Yield(v, self.save()))); }
+                Op::YieldRaw => { let v = pop!(); self.stack.pop(); save!(); return Ok(Flow::Out(Out::Raw(v, self.save()))); }
+                Op::Await => { let v = pop!(); save!(); return Ok(Flow::Out(Out::Await(v, self.save()))); }
+                Op::GenStart | Op::ModStart => { save!(); return Ok(Flow::Out(Out::Start(self.save()))); }
                 Op::IfRet(t) => { if self.frames[fi].mode != 2 { pc = t as usize; } self.frames[fi].mode = 0; }
                 Op::Deleg(a) => {
                     // iterator, next, mode, received
@@ -619,14 +659,15 @@ impl Vm {
                     save!();
                     let r = pop!();
                     let mode = *top!(0);
-                    if mode == Num(3.0) { let n = self.stack.len(); self.stack.truncate(n - 3); push!(r); self.frames[fi].mode = 2; pc = t as usize; continue; }
+                    if mode == Num(3.0) { let n = self.stack.len(); self.stack.truncate(n - 3); push!(r); self.frames[fi].mode = 2; pc = t as usize; return Ok(Flow::At(pc)); }
                     let Obj(o) = r else { return Err(self.te("iterator result is not an object")) };
                     let d = self.get(o, k::done)?;
                     if self.truthy(d) { let v = self.get(o, k::value)?; let n = self.stack.len(); self.stack.truncate(n - 3); push!(v); self.frames[fi].mode = if mode == Num(2.0) { 2 } else { 0 }; pc = t as usize; }
                     else if a { let v = self.get(o, k::value)?; push!(v); } else { push!(r); }
                 }
-            }
+            _ => {}
         }
+        Ok(Flow::At(pc))
     }
     fn array_result(&mut self, _base: usize, it: Val) -> R<Val> { let _ = it; Ok(Undef) }
     fn rename(&mut self, v: Val, a: &str, b: &str) -> Val { if let Obj(o) = v { if let Ok(Some((Str(s), _))) = self.own(o, k::message) { let t = self.h.flat(s).to_string().replace(a, b); return self.te(&t); } } v }
@@ -670,13 +711,16 @@ impl Vm {
                 if c.key == k::length { if let Kind::Array(a) = &x.kind { return Some(Num(a.len() as f64)); } }
                 None
             }
-            Str(s) => if c.key == k::length { Some(Num(self.h.slen(s) as f64)) } else { None },
+            Str(s) => if c.shape == TEXT && c.epoch == self.h.epoch { Some(self.h.objs[c.holder.0 as usize].slots[c.slot as usize]) } else if c.key == k::length { Some(Num(self.h.slen(s) as f64)) } else { None },
             _ => None,
         }
     }
     fn get_ic(&mut self, v: Val, code: &Code, ic: u32) -> R<Val> {
         let c = code.ics[ic as usize].get();
-        let Obj(start) = v else { return self.get_v(v, c.key) };
+        let Obj(start) = v else {
+            if let (Str(_), false, None) = (v, c.key == k::length, c.key.idx()) { let p = self.p.string; if let Some((i, f)) = self.h.find(p, c.key) { if f & ACC == 0 { code.ics[ic as usize].set(Ic { shape: TEXT, slot: i, holder: p, epoch: self.h.epoch, ..c }); } } }
+            return self.get_v(v, c.key);
+        };
         if c.key.idx().is_some() { return self.get_from(start, c.key, v); }
         let shape = self.h.o(start).shape;
         // Only plain chains can be remembered: nothing on the way may answer for itself.
@@ -955,3 +999,5 @@ impl Vm {
 }
 const LEX: u32 = u32::MAX - 1;
 const GLOB: u32 = u32::MAX - 2;
+/// A remembered method of strings.
+const TEXT: u32 = u32::MAX - 3;

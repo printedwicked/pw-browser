@@ -557,9 +557,12 @@ impl<'a> Parser<'a> {
             init = Some(Box::new(self.node(start.start, v?)));
         } else if !self.is(";") {
             self.cover = None;
-            let e = self.lhs();
-            let mut e = e?;
-            if self.is("of") || self.is("in") {
+            let had = self.scopes.len();
+            let first = self.lhs();
+            let ok = first.is_ok();
+            if !ok { self.cur = sc; self.scopes.truncate(had); }
+            let mut e = first.unwrap_or(Node { pos: start.start, k: K::Empty });
+            if ok && (self.is("of") || self.is("in")) {
                 if self.is("of") && (matches!(e.k, K::Ident(k::let_)) || (!is_await && start.s == "async" && !start.esc && matches!(e.k, K::Ident(_)))) { return self.unexpected(); }
                 self.no_in = false;
                 self.target(&e, true)?;
@@ -567,6 +570,7 @@ impl<'a> Parser<'a> {
             } else {
                 // Not a for-in or for-of after all: read the whole expression again.
                 self.lx.pos = start.start as usize;
+                self.cover = None;
                 self.tok = self.lx.next(self.h)?;
                 let r = self.expr();
                 self.no_in = false;
