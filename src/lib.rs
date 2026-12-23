@@ -4,6 +4,7 @@
 //! -> [`layout`] boxes -> [`raster`] pixels. The window, network and text drawing are in `win` (Windows only).
 
 pub mod blank;
+pub mod brotli;
 pub mod canvas;
 pub mod gpu;
 pub mod color;

@@ -290,6 +290,9 @@ pub fn stream(method: &str, address: &str, headers: &str, data: &[u8], referrer:
         } else {
             address.to_string()
         };
+        // Windows opens gzip itself. Brotli is opened here, once it's all there: some sites send it without being asked.
+        let br = head.lines().filter_map(|l| l.split_once(':')).any(|(k, v)| k.trim().eq_ignore_ascii_case("content-encoding") && v.trim().eq_ignore_ascii_case("br"));
+        let mut held = vec![];
         let mut size = 0u64;
         let mut chunk = vec![0u8; 65536];
         loop {
@@ -306,7 +309,18 @@ pub fn stream(method: &str, address: &str, headers: &str, data: &[u8], referrer:
             }
             size += got as u64;
             DOWN.fetch_add(got as u64, Relaxed);
-            take(status, &kind, &head, &chunk[..got as usize])?;
+            if br {
+                held.extend_from_slice(&chunk[..got as usize]);
+                if held.len() > MAX_BODY {
+                    return Err(format!("{name} sent more than this can open."));
+                }
+            } else {
+                take(status, &kind, &head, &chunk[..got as usize])?;
+            }
+        }
+        if !held.is_empty() {
+            let body = crate::brotli::open(&held, MAX_BODY).ok_or_else(|| format!("What {name} sent came damaged."))?;
+            take(status, &kind, &head, &body)?;
         }
         Ok(Reply { url: last, status, kind, body: vec![], head })
     }
