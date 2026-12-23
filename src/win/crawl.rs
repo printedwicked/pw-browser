@@ -626,7 +626,7 @@ pub fn try_step(main: H, n: u32) -> Option<u32> {
     // A point on the brain with nothing in front of it, and its address.
     let dot = || pane(|p| {
         let b = p.brain_box();
-        (b.1..b.3).step_by(4).flat_map(|y| (b.0..b.2).step_by(4).map(move |x| (x, y))).find_map(|(x, y)| p.brain.under(x as f32, y as f32, 5.0 * p.dpi).filter(|i| p.brain.nodes[*i].url.starts_with("http")).map(|i| (x, y, p.brain.nodes[i].url.clone())))
+        (b.1..b.3).step_by(4).flat_map(|y| (b.0..b.2).step_by(4).map(move |x| (x, y))).find_map(|(x, y)| p.brain.under(x as f32, y as f32, 5.0 * p.dpi).filter(|i| p.brain.nodes[*i].url.starts_with("http") && Some(*i) != p.brain.here).map(|i| (x, y, p.brain.nodes[i].url.clone())))
     }).flatten();
     let size = |w: f32, h: f32| unsafe {
         let k = with(|b| b.dpi).unwrap_or(1.0);
@@ -685,7 +685,9 @@ pub fn try_step(main: H, n: u32) -> Option<u32> {
         2 => {
             let was = WAS.with(|w| w.borrow().0.clone());
             say(&format!("a row opens its page: {}", here()), here() != was && here().starts_with("http"));
-            say("and the spider is let out there", walk(&|w| crawl::key(&w.here) == crawl::key(&here())));
+            let (loading, typing) = with(|b| (b.loading, b.typing.is_some())).unwrap_or((true, false));
+            let on = with(|b| b.crawl.as_ref().map_or(String::new(), |c| c.walk.here.clone())).unwrap_or_default();
+            say(&format!("and the spider is let out there (on {on}; loading {loading}, typing {typing})"), crawl::key(&on) == crawl::key(&here()));
             let at = here();
             if let Some((x, y, to)) = dot() {
                 for m in [0x0201, 0x0202, 0x0203, 0x0202] {
@@ -700,7 +702,7 @@ pub fn try_step(main: H, n: u32) -> Option<u32> {
         }
         3 => {
             let to = WAS.with(|w| w.borrow().0.clone());
-            say(&format!("a double click opens a point: {}", here()), crawl::key(&here()) == crawl::key(&to) || with(|b| b.history.len() > 2).unwrap_or(false));
+            say(&format!("a double click opens a point: {}", here()), crawl::key(&here()) == crawl::key(&to));
             size(700.0, 700.0);
             Some(1500)
         }
