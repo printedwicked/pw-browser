@@ -1,6 +1,7 @@
 //! Turning an address into a page: the HTML, every stylesheet it names, and its title.
 
 use super::net::{self, Reply};
+use super::{shelf, wire};
 use crate::dom::{Dom, NodeId};
 use crate::{html, url};
 
@@ -21,7 +22,10 @@ pub fn load(address: &str) -> Loaded {
         if address == "about:home" {
             return parse("about:home", HOME.to_string());
         }
-        let r = match net::fetch(&address, None) {
+        if let Some(html) = shelf::page(&address) {
+            return parse(&address, html);
+        }
+        let r = match page(&address) {
             Ok(r) => r,
             Err(e) => return problem(&address, "This page didn't load", &e),
         };
@@ -30,13 +34,38 @@ pub fn load(address: &str) -> Loaded {
         if text.trim().is_empty() {
             return problem(&r.url, "Nothing to show", &format!("The site answered with an empty page (status {}).", r.status));
         }
-        let l = parse(&r.url, text);
+        let mut l = parse(&r.url, text);
+        // A saved redesign goes in last, before anything is drawn.
+        l.css.push_str(&shelf::look(&r.url));
         match refresh(&l.dom).map(|u| url::join(&l.base, &u)).filter(|u| *u != l.url && u.starts_with("http") && hop < 3) {
             Some(next) => address = next,
             None => return l,
         }
     }
     problem(&address, "This page didn't load", "It kept sending the browser somewhere else.")
+}
+
+/// Fetch a page. In hold mode, pages on the owner's own sites wait in the Inspect window on the way out and on the way in.
+fn page(address: &str) -> Result<Reply, String> {
+    if !wire::HOLD.load(std::sync::atomic::Ordering::SeqCst) || !wire::mine(address) {
+        return net::fetch(address, None);
+    }
+    let text = wire::hold(false, net::plain(address)).ok_or("You dropped this request, so it was never sent.")?;
+    let raw = wire::read_request(&text)?;
+    if !wire::mine(&raw.url) {
+        return Err("The held request was pointed at a site that isn't on your My sites list, so it wasn't sent.".into());
+    }
+    let mut r = net::send(&raw.method, &raw.url, &raw.headers, raw.body.as_bytes(), None, 0)?;
+    if r.kind.contains("text") {
+        let shown = format!("{}\r\n\r\n{}", r.head.trim_end(), String::from_utf8_lossy(&r.body));
+        let back = wire::hold(true, shown.clone()).ok_or("You dropped this answer, so the page isn't shown.")?;
+        if back != shown {
+            let back = back.replace("\r\n", "\n");
+            r.body = back.split_once("\n\n").map_or(back.as_str(), |x| x.1).as_bytes().to_vec();
+            r.kind = "text/html".into();
+        }
+    }
+    Ok(r)
 }
 
 fn to_html(r: &Reply) -> Option<String> {
@@ -74,7 +103,7 @@ fn text_of(r: &Reply, head: &str) -> String {
 }
 
 fn parse(address: &str, text: String) -> Loaded {
-    let dom = html::parse(&text);
+    let dom = html::parse_document(&text);
     let base = dom.find_tag("base").first().and_then(|&b| dom.attr(b, "href")).map_or(address.to_string(), |h| url::join(address, h));
     // Stylesheets in document order; the external ones are fetched side by side.
     enum Part {

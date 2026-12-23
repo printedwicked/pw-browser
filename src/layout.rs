@@ -908,7 +908,7 @@ impl Engine<'_> {
             let x = match (f.m[3], f.m[1]) {
                 (None, None) => ((bw - f.w) / 2.0).max(0.0),
                 (None, Some(r)) => (bw - f.w - r).max(0.0),
-                (Some(l), _) if matches!(self.get(block, "text-align"), "-webkit-center") => l.max((bw - f.w) / 2.0),
+                (Some(l), _) if self.get(block, "text-align") == "-webkit-center" => l.max((bw - f.w) / 2.0),
                 (Some(l), _) => l,
             };
             let empty = f.h == 0.0;
@@ -2441,7 +2441,7 @@ mod tests {
     }
 
     fn page(body: &str, w: f32) -> Page {
-        let dom = html::parse(&format!("<style>body{{margin:0;line-height:1;font-size:10px}}p{{margin:10px 0}}</style><body>{body}</body>"));
+        let dom = html::parse_document(&format!("<style>body{{margin:0;line-height:1;font-size:10px}}p{{margin:10px 0}}</style><body>{body}</body>"));
         let vp = Viewport { width: w, height: 600.0 };
         let st = style::compute(&dom, &style::inline_sheets(&dom), vp);
         layout(&dom, &st, vp, &mut Fake)

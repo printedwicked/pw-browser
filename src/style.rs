@@ -19,11 +19,12 @@ figcaption, form, fieldset, blockquote, pre, address, hr, details, summary, lege
 dialog, area, param, source, track, audio { display: none }
 dialog[open] { display: block }
 li { display: list-item }
-table { display: table; border-spacing: 2px }
+table { display: table; border-spacing: 2px; text-align: left }
 tr { display: table-row }
 thead, tbody, tfoot { display: table-row-group }
 td, th { display: table-cell; padding: 1px }
-th, center { text-align: center }
+th { text-align: center }
+center { text-align: -webkit-center }
 caption { display: block; text-align: center }
 col, colgroup { display: none }
 button, input, select, textarea { display: inline-block; font-size: 13.33px; font-weight: normal; line-height: normal; text-align: left; letter-spacing: normal; text-transform: none; color: #000 }

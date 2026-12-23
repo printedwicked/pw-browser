@@ -1,6 +1,7 @@
 //! Fetching pages and pictures. HTTP and TLS are Windows' own (WinHTTP), and so are the picture decoders (WIC).
 
 use super::ffi::*;
+use super::wire::{self, Trade};
 use crate::raster::Bitmap;
 use crate::url;
 use std::ptr::{null, null_mut};
@@ -13,6 +14,15 @@ pub struct Reply {
     pub status: u32,
     pub kind: String,
     pub body: Vec<u8>,
+    /// Status line and headers, as received.
+    pub head: String,
+}
+
+const ACCEPT: &str = "Accept: text/html,application/xhtml+xml,text/css,image/webp,image/*,*/*;q=0.8\r\nAccept-Language: en-US,en;q=0.9\r\n";
+
+/// The plain request for a page, as text that can be edited before it goes.
+pub fn plain(address: &str) -> String {
+    format!("GET {address}\n{}\n", ACCEPT.replace("\r\n", "\n"))
 }
 
 fn session() -> H {
@@ -57,8 +67,43 @@ pub fn fetch(address: &str, referrer: Option<&str>) -> Result<Reply, String> {
             "css" => "text/css",
             _ => "text/plain",
         };
-        return Ok(Reply { url: address.into(), status: 200, kind: kind.into(), body });
+        return Ok(Reply { url: address.into(), status: 200, kind: kind.into(), body, head: String::new() });
     }
+    // Site rules. A page on one of the owner's own sites gets everything; any other page is locked down: nothing it
+    // asks for carries or keeps cookies, or says where the visit came from.
+    let page = referrer.unwrap_or(address);
+    if wire::mine(page) || page.starts_with("file:") {
+        send("GET", address, ACCEPT, b"", referrer, 0)
+    } else {
+        send("GET", address, ACCEPT, b"", None, NO_COOKIES)
+    }
+}
+
+pub const NO_COOKIES: u32 = 1;
+pub const NO_REDIRECTS: u32 = 2;
+
+/// One request over the network, written to the Inspect log. Requests that don't follow redirects are the ones sent by hand.
+pub fn send(method: &str, address: &str, headers: &str, body: &[u8], referrer: Option<&str>, off: u32) -> Result<Reply, String> {
+    let clock = std::time::Instant::now();
+    let mut sent = String::new();
+    let out = exchange(method, address, headers, body, referrer, off, &mut sent);
+    let mut t = Trade { method: method.into(), url: address.into(), ms: clock.elapsed().as_millis(), by_hand: off & NO_REDIRECTS != 0, ..Trade::default() };
+    let lines = if sent.is_empty() { headers.to_string() } else { sent };
+    t.sent = format!("{method} {address}\r\n{}\r\n\r\n{}", lines.trim_end(), String::from_utf8_lossy(body));
+    match &out {
+        Ok(r) => {
+            t.status = r.status;
+            t.size = r.body.len();
+            t.answer = format!("{}\r\n\r\n{}", r.head.trim_end(), wire::readable(&r.kind, &r.body));
+        }
+        Err(e) => t.answer = e.clone(),
+    }
+    wire::record(t);
+    out
+}
+
+/// One request over the network, written down nowhere.
+pub fn exchange(method: &str, address: &str, headers: &str, data: &[u8], referrer: Option<&str>, off: u32, sent: &mut String) -> Result<Reply, String> {
     let (scheme, host, path) = url::split(address).ok_or("That isn't a web address.")?;
     let secure = match scheme {
         "https" => true,
@@ -87,7 +132,7 @@ pub fn fetch(address: &str, referrer: Option<&str>) -> Result<Reply, String> {
         let from = referrer.filter(|r| r.starts_with("http")).map(wide);
         let req = Handle(WinHttpOpenRequest(
             conn.0,
-            wide("GET").as_ptr(),
+            wide(method).as_ptr(),
             wide(&clean).as_ptr(),
             null(),
             from.as_ref().map_or(null(), |v| v.as_ptr()),
@@ -98,10 +143,20 @@ pub fn fetch(address: &str, referrer: Option<&str>) -> Result<Reply, String> {
         if req.0.is_null() {
             return Err(why(GetLastError(), name));
         }
-        let head = wide("Accept: text/html,application/xhtml+xml,text/css,image/webp,image/*,*/*;q=0.8\r\nAccept-Language: en-US,en;q=0.9");
-        if WinHttpSendRequest(req.0, head.as_ptr(), u32::MAX, null(), 0, 0, 0) == 0 || WinHttpReceiveResponse(req.0, null_mut()) == 0 {
-            return Err(why(GetLastError(), name));
+        if off != 0 {
+            WinHttpSetOption(req.0, 63, &off as *const u32 as _, 4);
         }
+        let head = wide(headers);
+        let n = data.len() as u32;
+        let ok = WinHttpSendRequest(req.0, head.as_ptr(), u32::MAX, data.as_ptr() as _, n, n, 0) != 0 && WinHttpReceiveResponse(req.0, null_mut()) != 0;
+        let code = GetLastError();
+        // What really went out, cookies included; its first line repeats the method and path.
+        let real = raw_headers(req.0, 0x8000_0000);
+        *sent = real.split_once("\r\n").map_or(String::new(), |x| x.1.trim_end().to_string());
+        if !ok {
+            return Err(why(code, name));
+        }
+        let head = raw_headers(req.0, 0);
         let (mut status, mut n) = (0u32, 4u32);
         WinHttpQueryHeaders(req.0, 19 | 0x2000_0000, null(), &mut status as *mut u32 as _, &mut n, null_mut());
         let mut buf = vec![0u16; 1024];
@@ -136,8 +191,21 @@ pub fn fetch(address: &str, referrer: Option<&str>) -> Result<Reply, String> {
                 return Err("That file is too large to show.".into());
             }
         }
-        Ok(Reply { url: last, status, kind, body })
+        Ok(Reply { url: last, status, kind, body, head })
     }
+}
+
+unsafe fn raw_headers(req: H, which: u32) -> String {
+    let mut n = 0u32;
+    WinHttpQueryHeaders(req, 22 | which, null(), null_mut(), &mut n, null_mut());
+    if n == 0 || n > 1 << 20 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; n as usize / 2 + 1];
+    if WinHttpQueryHeaders(req, 22 | which, null(), buf.as_mut_ptr() as _, &mut n, null_mut()) == 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..n as usize / 2])
 }
 
 fn why(code: u32, host: &str) -> String {
@@ -153,7 +221,7 @@ fn why(code: u32, host: &str) -> String {
 fn data_url(u: &str) -> Option<Reply> {
     let (meta, data) = u.strip_prefix("data:")?.split_once(',')?;
     let body = if meta.ends_with(";base64") { base64(&url::decode(data))? } else { url::decode(data).into_bytes() };
-    Some(Reply { url: u.into(), status: 200, kind: meta.trim_end_matches(";base64").to_ascii_lowercase(), body })
+    Some(Reply { url: u.into(), status: 200, kind: meta.trim_end_matches(";base64").to_ascii_lowercase(), body, head: String::new() })
 }
 
 fn base64(s: &str) -> Option<Vec<u8>> {

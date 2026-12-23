@@ -18,6 +18,37 @@ pub fn parse(input: &str) -> Dom {
     Parser { src: input, pos: 0, dom: Dom::default(), open: vec![Dom::ROOT] }.run()
 }
 
+/// Parse a whole page: like [`parse`], but always with an `<html>` holding a `<body>`, as every browser builds it.
+pub fn parse_document(input: &str) -> Dom {
+    let dom = parse(input);
+    if dom.find_tag("body").first().is_some() || dom.find_tag("frameset").first().is_some() {
+        return dom;
+    }
+    let html = dom.nodes[Dom::ROOT].children.iter().copied().find(|&c| dom.tag(c) == Some("html"));
+    let mut out = Dom::default();
+    let root = out.append(Dom::ROOT, html.map_or(NodeData::Element { tag: "html".into(), attrs: vec![] }, |h| dom.nodes[h].data.clone()));
+    let top: Vec<NodeId> = dom.nodes[Dom::ROOT].children.iter().flat_map(|&c| if Some(c) == html { dom.nodes[c].children.clone() } else { vec![c] }).collect();
+    let is_head = |c: NodeId| matches!(dom.tag(c), Some("head" | "title" | "meta" | "link" | "style" | "script" | "base")) || (!dom.is_element(c) && dom.text_content(c).trim().is_empty());
+    let split = top.iter().position(|&c| !is_head(c)).unwrap_or(top.len());
+    let body_at = |out: &mut Dom| out.append(root, NodeData::Element { tag: "body".into(), attrs: vec![] });
+    // Copy depth first: a parent always lands before its children.
+    let copy = |out: &mut Dom, from: NodeId, to: NodeId| {
+        let mut stack = vec![(from, to)];
+        while let Some((n, p)) = stack.pop() {
+            let id = out.append(p, dom.nodes[n].data.clone());
+            stack.extend(dom.nodes[n].children.iter().rev().map(|&c| (c, id)));
+        }
+    };
+    for &c in &top[..split] {
+        copy(&mut out, c, root);
+    }
+    let body = body_at(&mut out);
+    for &c in &top[split..] {
+        copy(&mut out, c, body);
+    }
+    out
+}
+
 struct Parser<'a> {
     src: &'a str,
     pos: usize,
@@ -45,7 +76,7 @@ impl<'a> Parser<'a> {
             } else if rest.starts_with('<') && rest[1..].starts_with(|c: char| c.is_ascii_alphabetic()) {
                 self.start_tag();
             } else {
-                let end = rest[1..].find('<').map_or(rest.len(), |i| i + 1);
+                let end = rest.char_indices().skip(1).find(|c| c.1 == '<').map_or(rest.len(), |c| c.0);
                 self.add_text(&decode_entities(&rest[..end]));
                 self.pos += end;
             }
@@ -211,6 +242,13 @@ const ENTITIES: &[(&str, &str)] = &[
     ("trade", "\u{2122}"), ("mdash", "\u{2014}"), ("ndash", "\u{2013}"), ("hellip", "\u{2026}"), ("lsquo", "\u{2018}"), ("rsquo", "\u{2019}"),
     ("ldquo", "\u{201c}"), ("rdquo", "\u{201d}"), ("bull", "\u{2022}"), ("middot", "\u{b7}"), ("times", "\u{d7}"), ("rarr", "\u{2192}"),
     ("larr", "\u{2190}"), ("raquo", "\u{bb}"), ("laquo", "\u{ab}"), ("deg", "\u{b0}"), ("sect", "\u{a7}"), ("frac12", "\u{bd}"),
+    ("minus", "\u{2212}"), ("uarr", "\u{2191}"), ("darr", "\u{2193}"), ("harr", "\u{2194}"), ("lsaquo", "\u{2039}"), ("rsaquo", "\u{203a}"),
+    ("sbquo", "\u{201a}"), ("bdquo", "\u{201e}"), ("euro", "\u{20ac}"), ("pound", "\u{a3}"), ("yen", "\u{a5}"), ("cent", "\u{a2}"),
+    ("para", "\u{b6}"), ("plusmn", "\u{b1}"), ("divide", "\u{f7}"), ("frac14", "\u{bc}"), ("frac34", "\u{be}"), ("check", "\u{2713}"),
+    ("ensp", "\u{2002}"), ("emsp", "\u{2003}"), ("thinsp", "\u{2009}"), ("shy", "\u{ad}"), ("zwj", "\u{200d}"), ("zwnj", "\u{200c}"),
+    ("eacute", "\u{e9}"), ("egrave", "\u{e8}"), ("agrave", "\u{e0}"), ("aacute", "\u{e1}"), ("oacute", "\u{f3}"), ("iacute", "\u{ed}"),
+    ("uacute", "\u{fa}"), ("ntilde", "\u{f1}"), ("ccedil", "\u{e7}"), ("uuml", "\u{fc}"), ("ouml", "\u{f6}"), ("auml", "\u{e4}"),
+    ("szlig", "\u{df}"), ("le", "\u{2264}"), ("ge", "\u{2265}"), ("ne", "\u{2260}"), ("asymp", "\u{2248}"), ("infin", "\u{221e}"),
 ];
 
 /// Replace `&amp;`, `&#169;`, `&#xA9;` and friends. Anything unrecognised is left as written.
@@ -295,6 +333,25 @@ mod tests {
         assert_eq!(outline("<p>1 < 2</b></p><span>ok"), "<p>\n  \"1 < 2\"\n<span>\n  \"ok\"\n");
         let dom = parse("<a href=\"?a=1&amp;b=2\">x</a>");
         assert_eq!(dom.attr(dom.find_tag("a")[0], "href"), Some("?a=1&b=2"));
+    }
+
+    #[test]
+    fn text_starting_with_a_wide_character() {
+        assert_eq!(outline("<b>\u{627}\u{644}</b>\u{65e5}<i>x"), "<b>\n  \"\u{627}\u{644}\"\n\"\u{65e5}\"\n<i>\n  \"x\"\n");
+    }
+
+    #[test]
+    fn a_document_always_has_a_body() {
+        let show = |h: &str| {
+            let d = parse_document(h);
+            assert!(d.nodes.iter().enumerate().skip(1).all(|(i, n)| n.parent.unwrap() < i));
+            let mut s = String::new();
+            d.outline(Dom::ROOT, 0, &mut s);
+            s
+        };
+        assert_eq!(show("<title>t</title><p>a<p>b"), "<html>\n  <title>\n    \"t\"\n  <body>\n    <p>\n      \"a\"\n    <p>\n      \"b\"\n");
+        assert_eq!(show("<html lang=en><head></head>hi"), "<html lang=\"en\">\n  <head>\n  <body>\n    \"hi\"\n");
+        assert_eq!(show("<body>x"), "<body>\n  \"x\"\n");
     }
 
     #[test]

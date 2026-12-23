@@ -1,27 +1,42 @@
 //! The browser window: toolbar, address bar, page, scrolling, links and history.
 
+mod archive;
+mod brain;
+pub mod drive;
 mod ffi;
+mod inspect;
 mod load;
 mod net;
+mod panel;
+mod shelf;
 mod text;
+mod wire;
 
 use crate::color::Rgba;
 use crate::css::Viewport;
 use crate::layout::{self, Font, Item, Page, Paint, Rect};
 use crate::raster::{self, Bitmap, Canvas, Px};
 use crate::style::{self, Styles};
-use crate::url;
+use crate::{memory, reader, talk, url};
 use ffi::*;
 use load::Loaded;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::Ordering::SeqCst;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use text::Gdi;
 
 const BAR: f32 = 48.0;
 const MSG_READY: u32 = 0x8001;
+const MSG_INSPECT: u32 = 0x8004;
+const MSG_ASK: u32 = 0x8005;
+const MSG_PANEL: u32 = 0x8006;
+const TIMER_SAID: usize = 4;
+const TIMER_READING: usize = 5;
+/// Seconds with a page in front of someone before it is remembered.
+const READ: u64 = 30;
 const TIMER_RELAYOUT: usize = 1;
 const TIMER_SNAP: usize = 2;
 /// Room for layout to walk very deep pages.
@@ -30,6 +45,12 @@ const STACK: usize = 256 << 20;
 enum News {
     Page(u64, Box<Loaded>),
     Picture(u64, String, Option<Bitmap>),
+    /// Something to tell the person, at the bottom of the window.
+    Said(String),
+    /// The archive wants its passphrase before it will save this (address, title).
+    AskKey(String, String),
+    /// Claude's answer, and the page it was asked about.
+    Heard(String, Result<String, String>),
 }
 
 struct Entry {
@@ -44,6 +65,9 @@ enum Hot {
     Forward,
     Reload,
     Home,
+    Save,
+    Claude,
+    Inspect,
     Thumb,
 }
 
@@ -78,6 +102,16 @@ struct Browser {
     press: Option<String>,
     drag: Option<(i32, f32)>,
     snap: Option<String>,
+    said: String,
+    /// The side panel's conversation: (from the owner, words).
+    chat: Vec<(bool, String)>,
+    thinking: bool,
+    /// Seconds this page has been in front, and those already written down.
+    reading: (u64, u64),
+    /// Claude mode: `pwb drive` commands are obeyed only while this is on. Off at every start.
+    driven: bool,
+    /// Inspect has opened by itself once this run.
+    inspected: bool,
 }
 
 thread_local!(static B: RefCell<Option<Browser>> = const { RefCell::new(None) });
@@ -90,6 +124,9 @@ fn with<R>(f: impl FnOnce(&mut Browser) -> R) -> Option<R> {
 /// Open the browser and stay until its window closes. With `snap`, save a picture of the loaded page there and close.
 pub fn run(address: Option<&str>, snap: Option<&str>) {
     unsafe {
+        // `lesson:3` with a snapshot walks the Inspect lesson to that step and pictures it.
+        let lesson = address.and_then(|a| a.strip_prefix("lesson:")).and_then(|n| n.parse::<usize>().ok()).filter(|_| snap.is_some());
+        wire::load_sites();
         SetProcessDpiAwarenessContext(-4);
         CoInitializeEx(null(), 2);
         let inst = GetModuleHandleW(null());
@@ -149,16 +186,48 @@ pub fn run(address: Option<&str>, snap: Option<&str>) {
                 press: None,
                 drag: None,
                 snap: snap.map(str::to_string),
+                said: String::new(),
+                chat: vec![],
+                thinking: false,
+                reading: (0, 0),
+                driven: false,
+                inspected: snap.is_some(),
             })
         });
         with(|b| {
             b.resized();
-            b.open(&url::from_typed(address.unwrap_or("about:home")));
+            if lesson.is_some() {
+                b.snap = None;
+            }
+            b.open(&url::from_typed(if lesson.is_some() { "about:home" } else { address.filter(|a| *a != "panel").unwrap_or("about:home") }));
         });
+        if let (Some(n), Some(path)) = (lesson, snap) {
+            inspect::rehearse(n, path);
+            PostMessageW(hwnd, MSG_INSPECT, 0, 0);
+        }
+        if snap.is_none() && !wire::lesson_seen() {
+            with(|b| b.inspected = true);
+            PostMessageW(hwnd, MSG_INSPECT, 0, 0);
+        }
         // A snapshot run shows its window without taking the keyboard from whatever is in use.
+        if snap.is_none() {
+            SetTimer(hwnd, TIMER_READING, 5000, null());
+        } else {
+            shelf::QUIET.store(true, SeqCst);
+        }
+        if snap.is_some() && address == Some("panel") {
+            PostMessageW(hwnd, MSG_PANEL, 0, 0);
+        }
         ShowWindow(hwnd, if snap.is_some() { 4 } else { 1 });
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+            if panel::takes(&m) {
+                continue;
+            }
+            let boxes = [wire::WATCHER.load(SeqCst) as H, archive::ASKING.load(SeqCst) as H];
+            if boxes.into_iter().any(|w| !w.is_null() && IsDialogMessageW(w, &mut m) != 0) {
+                continue;
+            }
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }
@@ -186,6 +255,213 @@ impl Browser {
     }
     fn redraw(&self) {
         unsafe { InvalidateRect(self.hwnd, null(), 0) };
+    }
+
+    fn is_mine(&self) -> bool {
+        self.history.get(self.at).map_or(false, |e| wire::mine(&e.url))
+    }
+
+    fn say(&mut self, s: String) {
+        self.said = s;
+        unsafe { SetTimer(self.hwnd, TIMER_SAID, 8000, null()) };
+        self.redraw();
+    }
+
+    // ---- remembering
+
+    fn words(&self) -> (String, Vec<reader::Link>) {
+        let (Some(p), Some((_, s))) = (&self.page, &self.styles) else { return (String::new(), vec![]) };
+        let shown = |n: usize| s.display(n);
+        reader::read(&p.dom, |n| shown(n) == "none", |n| !shown(n).starts_with("inline") && shown(n) != "contents")
+    }
+
+    fn entry(&self) -> Option<memory::Entry> {
+        let p = self.page.as_ref().filter(|p| p.url.starts_with("http") && !self.loading)?;
+        Some(memory::Entry { url: url::without_fragment(&p.url).to_string(), title: p.title.clone(), last: shelf::now(), words: self.words().0, ..Default::default() })
+    }
+
+    /// Every few seconds: count the time this page has really been in front of someone.
+    fn read_on(&mut self) {
+        let front = unsafe { GetForegroundWindow() } == self.hwnd;
+        if !front || self.loading || self.page.is_none() {
+            return;
+        }
+        self.reading.0 += 5;
+        // Written at half a minute, then once a minute.
+        if self.reading.0 == READ || (self.reading.0 > READ && self.reading.0 - self.reading.1 >= 60) {
+            if let Some(e) = self.entry() {
+                let _ = memory::add(&shelf::dir(), memory::Entry { spent: self.reading.0 - self.reading.1, ..e });
+            }
+            self.reading.1 = self.reading.0;
+        }
+    }
+
+    /// Put this page on the shelf.
+    fn keep(&mut self, note: &str) -> bool {
+        let Some(e) = self.entry() else { return false };
+        memory::add(&shelf::dir(), memory::Entry { kept: true, note: note.to_string(), ..e }).is_ok()
+    }
+
+    /// The Save button: on the shelf at once, and a full copy in PW Archive, which fetches the page itself.
+    fn keep_and_archive(&mut self) {
+        if !self.keep("") {
+            return self.say("Open a web page first, then press Save.".into());
+        }
+        let Some(p) = &self.page else { return };
+        let (url, title) = (p.url.clone(), p.title.clone());
+        self.say("Kept on your shelf. Sending a full copy to PW Archive...".into());
+        self.archive_as(url, title, None);
+    }
+
+    // ---- looks
+
+    fn here(&self) -> String {
+        self.page.as_ref().map_or(String::new(), |p| p.url.clone())
+    }
+
+    fn restyle(&mut self, css: Option<&str>) -> Result<String, String> {
+        let name = shelf::set_look(&self.here(), css)?;
+        self.remember();
+        self.start();
+        Ok(name)
+    }
+
+    /// Between the saved redesign and the site's own look.
+    fn flip_look(&mut self) {
+        if shelf::saved_look(&self.here()).is_none() {
+            return self.say("This site has no redesign yet. Ask Claude for one.".into());
+        }
+        shelf::LOOKS.fetch_xor(true, SeqCst);
+        self.remember();
+        self.start();
+    }
+
+    fn label_look(&self) {
+        let on = shelf::LOOKS.load(SeqCst) || shelf::saved_look(&self.here()).is_none();
+        panel::label_look(if on { "Original look" } else { "New look" });
+    }
+
+    // ---- talking
+
+    fn chat_text(&self) -> String {
+        if self.chat.is_empty() {
+            return "Ask about this page, or tell me what to do with it.\n\nTry:\n  restyle this page, darker and easier to read\n  keep this for later\n  find that brass supplier from last week\n  what's the catch in this deal?\n".to_string() + if brain::ready() { "" } else { "\nTo start, press Set up Claude above. It's one sign-in. Keeping and finding pages works without it.\n" };
+        }
+        let mut s: String = self.chat.iter().map(|(me, t)| format!("{}\n{t}\n\n", if *me { "YOU" } else { "CLAUDE" })).collect();
+        if self.thinking {
+            s.push_str("CLAUDE\nThinking...\n");
+        }
+        s
+    }
+
+    fn reply(&mut self, s: String) {
+        self.chat.push((false, s));
+        self.thinking = false;
+        panel::refresh(&self.chat_text(), false);
+    }
+
+    /// Something the owner typed in the panel.
+    fn tell(&mut self, said: &str) {
+        self.chat.push((true, said.to_string()));
+        let low = said.to_lowercase();
+        let low = low.trim_end_matches(['.', '!']);
+        // Keeping needs no thinking, and works before Claude is set up.
+        let verbs = ["keep this", "bookmark this", "bookmark", "save this", "add a bookmark", "add bookmark", "keep"];
+        if verbs.iter().any(|v| low == *v || low == format!("{v} page") || low == format!("{v} for later")) {
+            let ok = self.keep("");
+            return self.reply(if ok { "Kept. It's on your shelf and will be in your next digest." } else { "Open a web page first and I'll keep it." }.into());
+        }
+        let pages = memory::all(&shelf::dir());
+        let hits = memory::search(&pages, said);
+        if !brain::ready() {
+            let list: String = hits.iter().take(6).map(|e| format!("\n{}\n{}\n", e.title, e.url)).collect();
+            return self.reply(if list.is_empty() { brain::NOT_SET_UP.to_string() } else { format!("I can't talk until Claude is set up, but these pages you read match:\n{list}") });
+        }
+        let (words, links) = self.words();
+        let base = self.page.as_ref().map_or(String::new(), |p| p.base.clone());
+        let clean = |s: &str| s.replace("</page", "< /page").replace("</remembered", "< /remembered");
+        let mut ask = String::new();
+        if let (Some(p), Some((_, s))) = (&self.page, &self.styles) {
+            let list: String = links.iter().take(150).enumerate().map(|(i, l)| format!("[{}] {}\n", i + 1, url::join(&base, &l.href))).collect();
+            ask.push_str(&format!("<page>\nAddress: {}\nTitle: {}\n\nWords:\n{}\n\nLinks:\n{}\nOutline of its tags:\n{}\n</page>\n", p.url, clean(&p.title), clean(memory::cut(&words, 24_000)), clean(&list), clean(&talk::outline(&p.dom, |n| s.display(n) == "none", 24_000))));
+            if let Some(css) = shelf::saved_look(&p.url) {
+                ask.push_str(&format!("The redesign you gave this site before:\n{css}\n\n"));
+            }
+        }
+        ask.push_str("<remembered>\nPages he kept or spent time on that may matter here, best match first, then the newest:\n");
+        let mut seen = std::collections::HashSet::new();
+        for e in hits.into_iter().take(10).chain(pages.iter().take(40)) {
+            if seen.insert(e.url.as_str()) {
+                ask.push_str(&format!("{} | {} | {}{} | {}\n", clean(&e.title), e.url, memory::ago(e.last, shelf::now()), if e.kept { ", kept" } else { "" }, clean(memory::cut(&format!("{} {}", e.note, memory::opening(&e.words)), 160))));
+            }
+        }
+        ask.push_str("</remembered>\n\nThe conversation so far:\n");
+        for (me, t) in self.chat.iter().rev().take(9).collect::<Vec<_>>().into_iter().rev() {
+            ask.push_str(&format!("{}: {t}\n", if *me { "Him" } else { "You" }));
+        }
+        ask.push_str("\nAnswer his last message.");
+        self.thinking = true;
+        panel::refresh(&self.chat_text(), true);
+        let (tx, hwnd, page) = (self.tx.clone(), self.hwnd as usize, self.here());
+        std::thread::spawn(move || {
+            let _ = tx.send(News::Heard(page, brain::ask(talk::ROLE, &ask)));
+            unsafe { PostMessageW(hwnd as H, MSG_READY, 0, 0) };
+        });
+    }
+
+    /// Claude's answer. It can only do the few things checked here.
+    fn heard(&mut self, page: &str, r: Result<String, String>) {
+        let a = match r {
+            Ok(t) => talk::read_answer(&t),
+            Err(e) => return self.reply(e),
+        };
+        let mut say = a.say;
+        let mut add = |s: String| {
+            if !say.is_empty() {
+                say.push_str("\n\n");
+            }
+            say.push_str(&s);
+        };
+        let same = self.here() == page;
+        if let Some(n) = &a.keep {
+            add(if same && self.keep(n) { "(Kept on your shelf.)" } else { "(You've moved to another page, so I didn't keep it.)" }.into());
+        }
+        if a.look.is_some() || a.original {
+            match shelf::set_look(page, a.look.as_deref()) {
+                Ok(site) => add(if a.look.is_some() { format!("(Saved: {site} looks like this from now on. Press Original look to compare.)") } else { format!("({site} is back to its own look.)") }),
+                Err(e) => add(e),
+            }
+            if same {
+                self.remember();
+                self.start();
+            }
+        }
+        if let Some(to) = &a.open {
+            // Only somewhere he or the page already pointed: an address made up to carry something away goes nowhere.
+            let base = self.page.as_ref().map_or(String::new(), |p| p.base.clone());
+            let typed = self.chat.iter().any(|(me, t)| *me && t.contains(to.as_str()));
+            let known = typed || self.words().1.iter().any(|l| url::join(&base, &l.href) == *to) || memory::all(&shelf::dir()).iter().any(|e| e.url == *to);
+            if known && to.starts_with("http") {
+                self.open(to);
+            } else {
+                add(format!("(I didn't open {to}: it isn't a page you've been to or a link here.)"));
+            }
+        }
+        if say.is_empty() {
+            say = "Done.".into();
+        }
+        self.reply(say);
+    }
+
+    fn archive_as(&self, url: String, title: String, key: Option<String>) {
+        let (tx, hwnd) = (self.tx.clone(), self.hwnd as usize);
+        std::thread::spawn(move || {
+            let _ = tx.send(match archive::save(&url, &title, key.as_deref()) {
+                archive::Outcome::Said(s) => News::Said(s),
+                archive::Outcome::NeedKey => News::AskKey(url, title),
+            });
+            unsafe { PostMessageW(hwnd as H, MSG_READY, 0, 0) };
+        });
     }
 
     // ---- going places
@@ -279,6 +555,7 @@ impl Browser {
                         _ => p.url.clone(),
                     };
                     self.loading = false;
+                    self.reading = (0, 0);
                     self.pictures.clear();
                     self.scaled.clear();
                     self.styles = None;
@@ -295,6 +572,20 @@ impl Browser {
                     }
                     self.fetch_pictures();
                     self.show_address();
+                    self.label_look();
+                    // The owner's own sites open with Inspect showing.
+                    if !self.inspected && self.is_mine() {
+                        self.inspected = true;
+                        unsafe { PostMessageW(self.hwnd, MSG_INSPECT, 1, 0) };
+                    }
+                }
+                News::Said(s) => self.say(s),
+                News::Heard(page, r) => self.heard(&page, r),
+                News::AskKey(..) if archive::DECLINED.load(SeqCst) => self.say("Kept on your shelf.".into()),
+                News::AskKey(url, title) => {
+                    self.said.clear();
+                    archive::want(url, title);
+                    unsafe { PostMessageW(self.hwnd, MSG_ASK, 0, 0) };
                 }
                 News::Picture(id, src, pic) if id == self.ticket => {
                     self.left = self.left.saturating_sub(1);
@@ -421,20 +712,24 @@ impl Browser {
     // ---- the toolbar
 
     fn button(&self, h: Hot) -> Px {
-        let i = match h {
-            Hot::Back => 0,
-            Hot::Forward => 1,
-            Hot::Reload => 2,
-            _ => 3,
+        let s = self.px(34.0);
+        let right = |from: f32, w: f32| (self.size.0 - self.px(from), self.px(w));
+        let (x, w) = match h {
+            Hot::Back => (self.px(8.0), s),
+            Hot::Forward => (self.px(46.0), s),
+            Hot::Reload => (self.px(84.0), s),
+            Hot::Save => right(240.0, 62.0),
+            Hot::Claude => right(172.0, 74.0),
+            Hot::Inspect => right(92.0, 80.0),
+            _ => (self.px(122.0), s),
         };
-        let (s, x) = (self.px(34.0), self.px(8.0) + i * self.px(38.0));
         let y = (self.top() - s) / 2;
-        Px(x, y, x + s, y + s)
+        Px(x, y, x + w, y + s)
     }
 
     fn field(&self) -> Px {
         let y = self.px(7.0);
-        Px(self.px(168.0), y, (self.size.0 - self.px(12.0)).max(self.px(220.0)), self.top() - y)
+        Px(self.px(168.0), y, (self.size.0 - self.px(250.0)).max(self.px(220.0)), self.top() - y)
     }
 
     fn thumb(&self) -> Option<Px> {
@@ -455,6 +750,8 @@ impl Browser {
         if r.right <= 0 || r.bottom <= 0 {
             return;
         }
+        // The page and toolbar get what the side panel leaves.
+        r.right -= panel::place(r.right, r.bottom, self.dpi);
         let changed = self.size.0 != r.right;
         self.size = (r.right, r.bottom);
         let f = self.field();
@@ -617,9 +914,29 @@ impl Browser {
             let color = if live { Rgba(233, 223, 207, 255) } else { Rgba(96, 88, 78, 255) };
             gdi.draw(dc, g, &glyphs, color, (r.0 + r.2 - s) / 2, (r.1 + r.3 - s) / 2, k);
         }
+        // Brass edge: one of the owner's sites. Any other site is locked down.
+        if self.is_mine() {
+            c.border(f, all, [1.0; 4], [BRASS; 4], (f.3 - f.1) as f32 / 2.0);
+        }
+        for (b, word, on) in [(Hot::Save, "Save", false), (Hot::Claude, if self.driven { "Driving" } else { "Claude" }, self.driven || !panel::hwnd().is_null()), (Hot::Inspect, "Inspect", false)] {
+            let r = self.button(b);
+            if on {
+                c.fill(r, all, BRASS, self.dpi * 6.0);
+            } else {
+                c.border(r, all, [1.0; 4], [Rgba(110, 90, 56, 255); 4], self.dpi * 6.0);
+                if self.hot == b {
+                    c.fill(r, all, Rgba(217, 179, 106, 40), self.dpi * 6.0);
+                }
+            }
+            unsafe { GdiFlush() };
+            let f = Font { family: "Segoe UI".into(), size10: 130, weight: 600, italic: false };
+            let tw = (crate::layout::Metrics::width(&mut gdi, word, &f) * self.dpi) as i32;
+            gdi.draw(dc, word, &f, if on { BG } else { BRASS }, (r.0 + r.2 - tw) / 2, r.1 + self.px(8.0), RECT { left: r.0, top: r.1, right: r.2, bottom: r.3 });
+        }
         let note = match (&self.link, self.loading) {
             (Some(l), _) => l.clone(),
             (None, true) => "Loading...".into(),
+            _ if !self.said.is_empty() => self.said.clone(),
             _ if self.left > 0 => format!("Loading {} pictures...", self.left),
             _ => String::new(),
         };
@@ -659,7 +976,7 @@ impl Browser {
             return self.redraw();
         }
         let hit = |b: Px| x >= b.0 && x < b.2 && y >= b.1 && y < b.3;
-        let hot = [Hot::Back, Hot::Forward, Hot::Reload, Hot::Home].into_iter().find(|b| hit(self.button(*b)));
+        let hot = [Hot::Back, Hot::Forward, Hot::Reload, Hot::Home, Hot::Save, Hot::Claude, Hot::Inspect].into_iter().find(|b| hit(self.button(*b)));
         let hot = hot.or(self.thumb().filter(|t| hit(*t)).map(|_| Hot::Thumb)).unwrap_or(Hot::None);
         let link = self.link_at(x, y);
         unsafe { SetCursor(LoadCursorW(null_mut(), if link.is_some() { 32649 } else { 32512 } as *const u16)) };
@@ -687,6 +1004,14 @@ impl Browser {
                 self.start();
             }
             Hot::Home => self.open("about:home"),
+            Hot::Save => self.keep_and_archive(),
+            Hot::Claude => unsafe {
+                PostMessageW(self.hwnd, MSG_PANEL, 1, 0);
+            },
+            // Opened from the message loop: a new window can't be made while this one is busy.
+            Hot::Inspect => unsafe {
+                PostMessageW(self.hwnd, MSG_INSPECT, 0, 0);
+            },
             Hot::Thumb => {
                 self.drag = Some((y, self.scroll.1));
                 unsafe { SetCapture(self.hwnd) };
@@ -710,7 +1035,7 @@ impl Browser {
         let link = self.link_at(x, y);
         if let Some(l) = self.press.take().filter(|p| link.as_ref() == Some(p)) {
             let from_web = self.page.as_ref().map_or(false, |p| p.url.starts_with("http"));
-            if !(from_web && l.to_ascii_lowercase().starts_with("file:")) {
+            if !(from_web && ["file:", "about:"].iter().any(|s| l.to_ascii_lowercase().starts_with(s))) {
                 self.open(&l);
             }
         }
@@ -726,6 +1051,13 @@ impl Browser {
             (0x27, _, true) => self.step(1),
             (0x4C, true, _) | (0x75, ..) => unsafe {
                 PostMessageW(self.hwnd, MSG_READY + 1, 0, 0);
+            },
+            (0x7B, ..) => unsafe {
+                PostMessageW(self.hwnd, MSG_INSPECT, 0, 0);
+            },
+            (0x53, true, _) => self.keep_and_archive(),
+            (0x71, ..) => unsafe {
+                PostMessageW(self.hwnd, MSG_PANEL, 1, 0);
             },
             (0x74, ..) | (0x52, true, _) => {
                 self.remember();
@@ -849,7 +1181,7 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
         // Smallest window
         0x24 => {
             let p = l as *mut POINT;
-            *p.add(3) = POINT { x: 420, y: 320 };
+            *p.add(3) = POINT { x: 760, y: 420 };
             return 0;
         }
         0x0200 => {
@@ -922,6 +1254,24 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
             }
             return 0;
         }
+        MSG_INSPECT => {
+            inspect::open(h, w == 1);
+            return 0;
+        }
+        MSG_PANEL => {
+            panel::toggle(h, w == 1);
+            return 0;
+        }
+        MSG_ASK => {
+            archive::ask(h);
+            return 0;
+        }
+        // `pwb drive`
+        0x4A => return drive::answer(h, l),
+        0x0113 if w == TIMER_READING => {
+            with(|b| b.read_on());
+            return 0;
+        }
         0x0113 => {
             KillTimer(h, w);
             if w == TIMER_RELAYOUT {
@@ -932,6 +1282,11 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
                     }
                     b.redraw();
                 });
+            } else if w == TIMER_SAID {
+                with(|b| {
+                    b.said.clear();
+                    b.redraw()
+                });
             } else if w == TIMER_SNAP {
                 if let Some(path) = with(|b| b.snap.take()).flatten() {
                     save(h, &path);
@@ -941,6 +1296,8 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
             return 0;
         }
         0x02 => {
+            // Nothing may stay parked waiting for a window that is going away.
+            wire::release_all();
             PostQuitMessage(0);
             return 0;
         }
@@ -977,7 +1334,7 @@ unsafe extern "system" fn edit_box(h: H, m: u32, w: usize, l: isize) -> isize {
         }
         // No beep for keys handled above.
         (0x0102, 0x0D | 0x1B | 0x01) => return 0,
-        (0x0100, 0x74 | 0x21 | 0x22) => return SendMessageW(main, m, w, l),
+        (0x0100, 0x74 | 0x7B | 0x71 | 0x21 | 0x22) => return SendMessageW(main, m, w, l),
         (0x0104, 0x25 | 0x27) => return SendMessageW(main, m, w, l),
         (0x020A, _) => return SendMessageW(main, m, w, l),
         _ => {}

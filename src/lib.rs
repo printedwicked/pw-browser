@@ -9,8 +9,11 @@ pub mod dom;
 pub mod html;
 pub mod layout;
 pub mod length;
+pub mod memory;
 pub mod raster;
+pub mod reader;
 pub mod style;
+pub mod talk;
 pub mod url;
 #[cfg(windows)]
 pub mod win;

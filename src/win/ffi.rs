@@ -84,6 +84,16 @@ extern "system" {
     pub fn SetProcessDpiAwarenessContext(c: isize) -> i32;
     pub fn PrintWindow(h: H, dc: H, f: u32) -> i32;
     pub fn DestroyWindow(h: H) -> i32;
+    pub fn GetForegroundWindow() -> H;
+    pub fn SystemParametersInfoW(a: u32, n: u32, p: *mut c_void, f: u32) -> i32;
+    pub fn FindWindowW(class: *const u16, title: *const u16) -> H;
+    pub fn SendMessageTimeoutW(h: H, m: u32, w: usize, l: isize, f: u32, ms: u32, out: *mut usize) -> isize;
+    pub fn MessageBoxW(h: H, t: *const u16, c: *const u16, f: u32) -> i32;
+    pub fn EnableWindow(h: H, on: i32) -> i32;
+    pub fn IsDialogMessageW(h: H, m: *mut MSG) -> i32;
+    pub fn SetForegroundWindow(h: H) -> i32;
+    pub fn GetDlgItem(h: H, id: i32) -> H;
+    pub fn FillRect(dc: H, r: *const RECT, b: H) -> i32;
     pub fn TrackMouseEvent(t: *mut TRACKMOUSEEVENT) -> i32;
     pub fn CreateIconFromResourceEx(b: *const u8, n: u32, icon: i32, ver: u32, w: i32, h: i32, f: u32) -> H;
 }
@@ -157,4 +167,34 @@ pub unsafe fn release(o: H) {
     if !o.is_null() {
         method::<unsafe extern "system" fn(H) -> u32>(o, 2)(o);
     }
+}
+
+#[repr(C)]
+pub struct COPYDATASTRUCT {
+    pub dwData: usize,
+    pub cbData: u32,
+    pub lpData: *const c_void,
+}
+
+#[repr(C)]
+pub struct BLOB {
+    pub cbData: u32,
+    pub pbData: *mut u8,
+}
+
+#[link(name = "crypt32")]
+extern "system" {
+    pub fn CryptProtectData(a: *const BLOB, name: *const u16, salt: *const BLOB, r: *const c_void, p: *const c_void, f: u32, out: *mut BLOB) -> i32;
+    pub fn CryptUnprotectData(a: *const BLOB, name: *mut *mut u16, salt: *const BLOB, r: *const c_void, p: *const c_void, f: u32, out: *mut BLOB) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    pub fn LocalFree(p: *mut c_void) -> *mut c_void;
+    pub fn GetLocalTime(t: *mut u16);
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    pub fn ShellExecuteW(h: H, verb: *const u16, file: *const u16, args: *const u16, dir: *const u16, show: i32) -> H;
 }
