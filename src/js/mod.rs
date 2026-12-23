@@ -124,8 +124,9 @@ impl Vm {
     /// Run a script in the page's global scope and give back its last value.
     pub fn run_script(&mut self, src: &str, url: &str) -> R<Val> { self.script(src, url, parse::Goal::Script, false) }
     pub fn script(&mut self, src: &str, url: &str, goal: parse::Goal, native: bool) -> R<Val> {
-        let ctx = parse::Ctx { strict: false, scope: 0, can: (false, false, false), in_init: false };
-        let (f, scopes, _) = parse::program(&mut self.h, src, goal, vec![], ctx).map_err(|e| self.syntax(e, url, src))?;
+        let ctx = parse::Ctx { strict: false, scope: 0, can: (false, false, false), in_init: false, trusted: native };
+        let (f, scopes, info) = parse::program(&mut self.h, src, goal, vec![], ctx).map_err(|e| self.syntax(e, url, src))?;
+        self.leaks(&info.leaks, &scopes, 0, E(0))?;
         let unit = Rc::new(Unit::new(src.into(), url.into(), scopes, None, native));
         // Clashing `let`s are an error before anything runs.
         let names: Vec<(Key, VK)> = unit.scopes.borrow()[0].vars.iter().map(|v| (v.name, v.kind)).collect();
@@ -141,10 +142,8 @@ impl Vm {
         self.call(Obj(o), this, &[])
     }
     pub fn compile(&mut self, unit: &Rc<Unit>, f: &Rc<Func>, want: bool) -> Rc<compile::Code> {
-        if let Some(c) = f.code.get() { return c.clone(); }
         let c = compile::compile(&mut self.h, unit, f, want);
         for v in &c.consts { match v { Str(s) if self.h.strs[s.0 as usize].key != NOKEY.0 && Key(self.h.strs[s.0 as usize].key).idx().is_none() => {} Str(_) | Big(_) => self.roots.push(*v), _ => {} } }
-        let _ = f.code.set(c.clone());
         c
     }
     /// A script's `eval(...)`, seeing the variables around it.
@@ -157,11 +156,9 @@ impl Vm {
         let mut fs = scope;
         let kind = loop { let x = &scopes[fs as usize]; if let SK::Func(k) = x.kind { if k != FK::Arrow { break Some(k); } } if x.up == u32::MAX { break None; } fs = x.up; };
         let can = match kind { None => (false, false, false), Some(k) => (true, k != FK::Normal, k == FK::Derived) };
-        let at = scopes.len();
-        let ctx = parse::Ctx { strict: fr.code.f.strict, scope, can, in_init: kind == Some(FK::Init) };
-        let (f, scopes, _) = parse::program(&mut self.h, &src, parse::Goal::Eval, scopes, ctx).map_err(|e| self.syntax(e, "eval", &src))?;
-        // Private names must already exist around the call.
-        let _ = at;
+        let ctx = parse::Ctx { strict: fr.code.f.strict, scope, can, in_init: kind == Some(FK::Init), trusted: false };
+        let (f, scopes, info) = parse::program(&mut self.h, &src, parse::Goal::Eval, scopes, ctx).map_err(|e| self.syntax(e, "eval", &src))?;
+        self.leaks(&info.leaks, &scopes, scope, fr.env)?;
         let unit = Rc::new(Unit::new(src.as_str().into(), "eval".into(), scopes, unit.module, false));
         let f = Rc::new(f);
         let code = self.compile(&unit, &f, true);
@@ -170,6 +167,35 @@ impl Vm {
         self.stack.extend([Obj(o), fr.this]);
         self.push_frame(o, fr.this, fr.nt, 0, false)?;
         self.finish_frame()
+    }
+    /// Variables an old-style `eval` adds to the function around it, or to the page.
+    fn leaks(&mut self, names: &[Key], scopes: &[Scope], from: u32, env: E) -> R<()> {
+        for &n in names {
+            let (mut s, mut env) = (from, env);
+            loop {
+                let x = &scopes[s as usize];
+                let old = x.map.get(&n).map(|&v| x.vars[v as usize].kind);
+                if x.kind == SK::Global {
+                    if self.lex.contains_key(&n) { let m = format!("Identifier '{}' has already been declared", self.h.key_text(n)); return Err(self.se(&m)); }
+                    let g = self.global;
+                    if self.own(g, n)?.is_none() && !self.define(g, n, Desc::data(Undef, ALL))? { return Err(self.te("Cannot define a global variable")); }
+                    break;
+                }
+                if x.var_scope() && x.kind != SK::Eval || matches!(x.kind, SK::Eval) && !x.map.contains_key(&n) && x.up == u32::MAX {
+                    if old.is_some_and(|o| matches!(o, VK::Let | VK::Const | VK::Class)) { let m = format!("Identifier '{}' has already been declared", self.h.key_text(n)); return Err(self.se(&m)); }
+                    if let (None, Some(&w)) = (old, x.map.get(&k::with)) {
+                        let at = x.vars[w as usize].at as usize;
+                        let o = match self.h.envs[env.0 as usize].vars[at] { Obj(o) => o, _ => { let o = self.h.obj(NIL, Kind::Plain); self.h.envs[env.0 as usize].vars[at] = Obj(o); o } };
+                        if self.h.find(o, n).is_none() { self.h.add(o, n, Undef, ALL); }
+                    }
+                    break;
+                }
+                if old.is_some_and(|o| !matches!(o, VK::Catch | VK::Var)) { let m = format!("Identifier '{}' has already been declared", self.h.key_text(n)); return Err(self.se(&m)); }
+                if x.has_env() { env = self.h.envs[env.0 as usize].up; }
+                s = x.up;
+            }
+        }
+        Ok(())
     }
     pub fn home_of(&self, f: O) -> O { if let Kind::Func(c) = &self.h.o(f).kind { c.home } else { NIL } }
 

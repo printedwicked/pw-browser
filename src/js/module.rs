@@ -48,7 +48,7 @@ impl Vm {
             }
         };
         let id = self.modules.len() as u32;
-        let ctx = parse::Ctx { strict: true, scope: 0, can: (false, false, false), in_init: false };
+        let ctx = parse::Ctx { strict: true, scope: 0, can: (false, false, false), in_init: false, trusted: false };
         let json = url.split(['?', '#']).next().unwrap_or("").ends_with(".json");
         let text = if json { format!("export default {text}") } else { text };
         let (f, scopes, info) = parse::program(&mut self.h, &text, Goal::Module, vec![], ctx).map_err(|e| self.syntax(e, &url, &text))?;

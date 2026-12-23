@@ -3,7 +3,6 @@
 use super::ast::*;
 use super::heap::{k, Heap, Key};
 use super::lex::{self, Err, Lexer, Tok, L, T};
-use std::cell::OnceCell;
 use std::rc::Rc;
 
 pub struct Parser<'a> {
@@ -15,8 +14,8 @@ pub struct Parser<'a> {
     labels: Vec<(Key, bool)>, breaks: u32, loops: u32, depth: u32,
     /// `{a = 1}` or a repeated `__proto__`: fine in a pattern, wrong in an expression.
     cover: Option<(u32, &'static str)>,
-    not_arrow: super::heap::Map<u32, ()>, params_ctx: bool,
-    pub info: ModInfo,
+    not_arrow: super::heap::Map<u32, ()>, params_ctx: bool, self_named: bool, leaky: bool,
+    pub info: ModInfo, pub trusted: bool,
 }
 #[derive(Clone, Copy, PartialEq)]
 pub enum Goal { Script, Module, Eval }
@@ -24,13 +23,13 @@ pub enum Goal { Script, Module, Eval }
 type R<X> = L<X>;
 const LOWEST: u8 = 1;
 
-pub struct Ctx { pub strict: bool, pub scope: u32, pub can: (bool, bool, bool), pub in_init: bool }
+pub struct Ctx { pub strict: bool, pub scope: u32, pub can: (bool, bool, bool), pub in_init: bool, pub trusted: bool }
 
 pub fn program(h: &mut Heap, src: &str, goal: Goal, scopes: Vec<Scope>, ctx: Ctx) -> L<(Func, Vec<Scope>, ModInfo)> {
     let blank = Tok { t: T::Eof, s: "", a: k::empty, n: 0.0, nl: false, start: 0, end: 0, esc: false };
     let mut p = Parser {
         h, lx: Lexer::new(src), tok: blank, prev_end: 0, scopes, cur: ctx.scope, strict: ctx.strict || goal == Goal::Module, is_async: goal == Goal::Module, is_gen: false, no_in: false, module: goal == Goal::Module, in_static: false, in_init: ctx.in_init,
-        can: ctx.can, labels: vec![], breaks: 0, loops: 0, depth: 0, cover: None, not_arrow: Default::default(), params_ctx: false, info: ModInfo::default(),
+        can: ctx.can, labels: vec![], breaks: 0, loops: 0, depth: 0, cover: None, not_arrow: Default::default(), params_ctx: false, self_named: false, leaky: false, info: ModInfo::default(), trusted: ctx.trusted,
     };
     p.lx.html = goal != Goal::Module;
     let direct = p.scopes.len() > 1;
@@ -43,8 +42,9 @@ pub fn program(h: &mut Heap, src: &str, goal: Goal, scopes: Vec<Scope>, ctx: Ctx
     let scope = if goal == Goal::Eval {
         p.directives()?;
         // A strict eval, or one inside a function, keeps its variables to itself.
-        let own = p.strict || direct && p.func_scope() != 0;
-        p.open(if own { SK::Eval } else { SK::Block });
+        p.leaky = !p.strict;
+        let _ = direct;
+        p.open(SK::Eval);
         p.cur
     } else { p.directives()?; scope };
     let mut body = vec![];
@@ -59,7 +59,7 @@ pub fn program(h: &mut Heap, src: &str, goal: Goal, scopes: Vec<Scope>, ctx: Ctx
     let end = p.tok.end;
     p.close()?;
     let kind = if goal == Goal::Module { FK::Module } else { FK::Script };
-    let f = Func { name: k::empty, params: vec![], body, scope, kind, is_async: goal == Goal::Module, is_gen: false, strict: p.strict, len: 0, start: 0, end, simple: true, code: OnceCell::new() };
+    let f = Func { name: k::empty, params: vec![], body, scope, kind, is_async: goal == Goal::Module, is_gen: false, strict: p.strict, len: 0, start: 0, end, simple: true };
     Ok((f, p.scopes, p.info))
 }
 fn new_scope(up: u32, kind: SK) -> Scope { Scope { up, kind, vars: vec![], map: Default::default(), refs: Default::default(), hoisted: vec![], nenv: 0, eval: false } }
@@ -97,6 +97,8 @@ impl<'a> Parser<'a> {
         let up = self.scopes[i].up;
         let eval = self.scopes[i].eval;
         if let SK::Func(fk) = kind {
+            // Old-style eval can add variables here while running; they live on a hidden object.
+            if eval && !self.strict && fk != FK::Init { self.add(i, k::with, VK::Hidden); }
             if fk != FK::Arrow {
                 if (eval || self.scopes[i].refs.contains_key(&k::arguments)) && fk != FK::Init && self.scopes[i].map.get(&k::arguments).is_none_or(|&v| self.scopes[i].vars[v as usize].kind == VK::Var) {
                     match self.scopes[i].map.get(&k::arguments) { Some(&v) => self.scopes[i].vars[v as usize].kind = VK::Args, None => self.add(i, k::arguments, VK::Args) }
@@ -138,12 +140,14 @@ impl<'a> Parser<'a> {
                 loop {
                     let sc = &self.scopes[s];
                     let old = sc.map.get(&name).map(|&v| sc.vars[v as usize].kind);
+                    if sc.kind == SK::Eval && self.leaky { if old.is_some_and(lexical) { return dup(self); } self.scopes[s].hoisted.push(name); if !self.info.leaks.contains(&name) { self.info.leaks.push(name); } break; }
                     if sc.var_scope() { match old { Some(o) if lexical(o) => return dup(self), Some(_) => {} None => self.add(s, name, VK::Var) } break; }
                     if old.is_some_and(|o| lexical(o) || o == VK::Func) { return dup(self); }
                     self.scopes[s].hoisted.push(name);
                     s = self.scopes[s].up as usize;
                 }
             }
+            VK::Func if self.scopes[self.cur as usize].kind == SK::Eval && self.leaky => { let c = self.cur as usize; if self.scopes[c].map.contains_key(&name) { return dup(self); } self.scopes[c].hoisted.push(name); if !self.info.leaks.contains(&name) { self.info.leaks.push(name); } }
             VK::Func if self.scopes[self.cur as usize].var_scope() && self.scopes[self.cur as usize].kind != SK::Module => {
                 let c = self.cur as usize;
                 match self.scopes[c].map.get(&name).copied() { Some(v) if lexical(self.scopes[c].vars[v as usize].kind) => return dup(self), Some(v) => if self.scopes[c].vars[v as usize].kind == VK::Var { self.scopes[c].vars[v as usize].kind = VK::Func }, None => self.add(c, name, VK::Func) }
@@ -164,6 +168,7 @@ impl<'a> Parser<'a> {
                     loop {
                         let sc = &self.scopes[s];
                         let old = sc.map.get(&name).map(|&v| sc.vars[v as usize].kind);
+                        if sc.kind == SK::Eval && self.leaky { if old.is_none() && !self.info.leaks.contains(&name) { self.info.leaks.push(name); } break; }
                         if sc.var_scope() { if old.is_none() { self.add(s, name, VK::Var); self.scopes[s].refs.entry(name).or_insert(false); } break; }
                         if old.is_some_and(|o| o != VK::Func && o != VK::Catch) { break; }
                         s = sc.up as usize;
@@ -175,7 +180,9 @@ impl<'a> Parser<'a> {
     }
 
     // ---- statements ----
-    fn directives(&mut self) -> R<()> {
+    /// Read the string statements at the top. True if one of them is "use strict".
+    fn directives(&mut self) -> R<bool> {
+        let mut found = false;
         let (lx, tok, prev) = (self.lx.pos, self.tok, self.prev_end);
         let mut old = None;
         while self.tok.t == T::Str {
@@ -183,14 +190,14 @@ impl<'a> Parser<'a> {
             if t.esc { old = Some(t.start); }
             if !(self.is(";") || self.is("}") || self.tok.nl || self.tok.t == T::Eof) { break; }
             if ["(", "[", ".", "`", "+", "-", "*", "/", ",", "?", "?.", "==", "===", "&&", "||", "in", "instanceof", "="].iter().any(|s| self.is(s)) || self.tok.t == T::Tpl { break; }
-            if t.a == k::strict && t.n == 0.0 { self.strict = true; }
+            if t.a == k::strict && t.n == 0.0 { self.strict = true; found = true; }
             if self.is(";") { self.bump()?; }
         }
         if let (true, Some(p)) = (self.strict, old) { return self.fail_at(p, "Octal escape sequences are not allowed in strict mode"); }
         self.lx.pos = lx;
         self.tok = tok;
         self.prev_end = prev;
-        Ok(())
+        Ok(found)
     }
     fn item(&mut self) -> R<Node> {
         let pos = self.tok.start;
@@ -361,7 +368,7 @@ impl<'a> Parser<'a> {
                     self.declare(n, kind)?;
                     self.refer(n);
                     let mut val = self.node(t.start, K::Ident(n));
-                    if self.eat("=")? { let d = self.assign()?; val = self.node(t.start, K::Assign(AsOp::Set, Box::new(val), Box::new(d))); }
+                    if self.eat("=")? { let old = std::mem::take(&mut self.no_in); let d = self.assign(); self.no_in = old; val = self.node(t.start, K::Assign(AsOp::Set, Box::new(val), Box::new(d?))); }
                     v.push(Prop { key, val, t: PT::Short });
                 }
                 if !self.is("}") { self.want(",")?; }
@@ -622,17 +629,16 @@ impl<'a> Parser<'a> {
             }
             name = self.bump()?.a;
         } else if decl && !nameless { return self.unexpected(); }
-        let mut f = self.func_rest(FK::Normal, is_async, is_gen, start, name)?;
+        self.self_named = !decl;
+        let f = self.func_rest(FK::Normal, is_async, is_gen, start, name)?;
         if f.strict && !self.strict && (name == k::eval || name == k::arguments || lex::strict_reserved(&self.h.key_text(name))) { return self.fail_at(t.start, "Unexpected eval or arguments in strict mode"); }
-        if name != k::empty && !decl { self.self_name(&mut f); }
         Ok(f)
     }
-    /// `let f = function g() { g }`: the function can see its own name.
-    fn self_name(&mut self, _f: &mut Func) {}
     /// Parameters and body, from `(`.
     fn func_rest(&mut self, kind: FK, is_async: bool, is_gen: bool, start: u32, name: Key) -> R<Func> {
         let old = (self.strict, self.is_async, self.is_gen, self.can, self.no_in, self.in_static, self.in_init);
         let (labels, breaks, loops, cover) = (std::mem::take(&mut self.labels), std::mem::take(&mut self.breaks), std::mem::take(&mut self.loops), self.cover.take());
+        let self_named = std::mem::take(&mut self.self_named) && name != k::empty;
         self.is_async = is_async;
         self.is_gen = is_gen;
         self.no_in = false;
@@ -642,7 +648,7 @@ impl<'a> Parser<'a> {
         let scope = self.open(SK::Func(kind));
         self.want("(")?;
         let params = self.params(")")?;
-        let r = self.func_body(kind, params, scope, start, name);
+        let r = self.func_body(kind, params, scope, start, name, self_named);
         (self.strict, self.is_async, self.is_gen, self.can, self.no_in, self.in_static, self.in_init) = old;
         (self.labels, self.breaks, self.loops, self.cover) = (labels, breaks, loops, cover);
         let f = r?;
@@ -662,7 +668,7 @@ impl<'a> Parser<'a> {
         self.params_ctx = old;
         Ok(v)
     }
-    fn func_body(&mut self, kind: FK, params: Vec<Node>, scope: u32, start: u32, name: Key) -> R<Func> {
+    fn func_body(&mut self, kind: FK, params: Vec<Node>, scope: u32, start: u32, name: Key, self_named: bool) -> R<Func> {
         let simple = params.iter().all(|p| matches!(p.k, K::Ident(_)));
         let dup = self.cover.take();
         let len = params.iter().take_while(|p| !matches!(p.k, K::Assign(..) | K::Spread(_))).count() as u32;
@@ -677,7 +683,8 @@ impl<'a> Parser<'a> {
             body.push(self.node(pos, K::Return(Some(Box::new(e)))));
         } else {
             self.want("{")?;
-            self.directives()?;
+            let found = self.directives()?;
+            if found && !simple { return self.fail("Illegal 'use strict' directive in function with non-simple parameter list"); }
             if self.strict && !was {
                 if !simple { return self.fail("Illegal 'use strict' directive in function with non-simple parameter list"); }
                 for p in &params { if let K::Ident(n) = p.k { if n == k::eval || n == k::arguments || lex::strict_reserved(&self.h.key_text(n)) || n == k::yield_ { return self.fail_at(p.pos, "Unexpected eval or arguments in strict mode"); } } }
@@ -686,9 +693,10 @@ impl<'a> Parser<'a> {
             end = self.tok.end;
         }
         if let (Some((p, m)), true) = (dup, self.strict || !simple || !matches!(kind, FK::Normal)) { return self.fail_at(p, m); }
-        if name != k::empty && kind == FK::Normal && !self.scopes[scope as usize].map.contains_key(&name) && (self.scopes[scope as usize].refs.contains_key(&name) || self.scopes[scope as usize].eval) { self.add(scope as usize, name, VK::FnName); }
+        if self_named && !self.scopes[scope as usize].map.contains_key(&name) && (self.scopes[scope as usize].refs.contains_key(&name) || self.scopes[scope as usize].eval) { self.add(scope as usize, name, VK::FnName); }
+        if !simple { for v in &mut self.scopes[scope as usize].vars { if v.kind == VK::Param { v.kind = VK::Late; } } }
         self.close()?;
-        let f = Func { name, params, body, scope, kind, is_async: self.is_async, is_gen: self.is_gen, strict: self.strict, len, start, end, simple, code: OnceCell::new() };
+        let f = Func { name, params, body, scope, kind, is_async: self.is_async, is_gen: self.is_gen, strict: self.strict, len, start, end, simple };
         if !(kind == FK::Arrow && end == self.prev_end) { self.strict = was; self.bump()?; }
         Ok(f)
     }
@@ -713,7 +721,7 @@ impl<'a> Parser<'a> {
                 self.is_gen = false;
                 self.in_static = false;
                 self.bump()?;
-                let f = self.func_body(FK::Arrow, params, scope, start, k::empty)?;
+                let f = self.func_body(FK::Arrow, params, scope, start, k::empty, false)?;
                 self.cover = save.6;
                 Some(self.node(start, K::Func(Rc::new(f))))
             }
@@ -888,7 +896,7 @@ impl<'a> Parser<'a> {
             if !is_static { for m in &c.members { if let (PKey::Priv(n), false) = (&m.key, m.is_static) { let n = *n; let sc = self.cur as usize; self.scopes[sc].refs.insert(n, true); } } }
             self.close()?;
             if body.is_empty() { continue; }
-            let f = Some(Rc::new(Func { name: k::empty, params: vec![], body, scope: s, kind: FK::Init, is_async: false, is_gen: false, strict: true, len: 0, start: c.start, end: c.end, simple: true, code: OnceCell::new() }));
+            let f = Some(Rc::new(Func { name: k::empty, params: vec![], body, scope: s, kind: FK::Init, is_async: false, is_gen: false, strict: true, len: 0, start: c.start, end: c.end, simple: true }));
             if is_static { c.sinit = f } else { c.init = f }
         }
         self.cur = scope;
@@ -1229,7 +1237,7 @@ impl<'a> Parser<'a> {
                     self.lx.pos = pos as usize + 1;
                     let (b, f) = self.lx.regex()?;
                     let end = self.lx.pos;
-                    if let Err(m) = super::regex::Prog::new(&super::heap::Flat::new(&b), &f) { return self.fail_at(pos, &format!("Invalid regular expression: /{b}/{f}: {m}")); }
+                    if let (false, Err(m)) = (self.trusted, if self.trusted { Err(String::new()) } else { super::regex::Prog::new(&super::heap::Flat::new(&b), &f).map(|_| ()) }) { return self.fail_at(pos, &format!("Invalid regular expression: /{b}/{f}: {m}")); }
                     let (b, f) = (self.h.atom(&b), self.h.atom(&f));
                     self.tok.end = end as u32;
                     self.bump()?;

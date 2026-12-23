@@ -25,9 +25,11 @@ pub enum Op {
     Iter(u16, bool), Next(u16, u32), Step(u16), RestArr(u16), Close(u16), CloseQuiet(u16), CloseAsync(u16), CloseCheck(u16), AsyncNext(u16), AsyncStep(u16, u32), NeedObj, NeedCoerce, ForIn(u16), ForInNext(u16, u32),
     Try(u32), EndTry, Throw, Kind(u16, u32), Rethrow(u16), Ret, Yield, YieldRaw, Await, GenStart, ModStart, IfRet(u32), Deleg(bool), DelegDone(bool, u32),
 }
-pub struct ClassInfo { pub ctor: Option<Rc<Func>>, pub derived: bool, pub name: Key, pub start: u32, pub end: u32 }
+/// A function's instructions once made; kept by the code around it, so nothing holds on to itself.
+pub type Cache = std::cell::OnceCell<Rc<Code>>;
+pub struct ClassInfo { pub ctor: Option<Rc<Func>>, pub code: Cache, pub derived: bool, pub name: Key, pub start: u32, pub end: u32 }
 pub struct Code {
-    pub ops: Vec<Op>, pub consts: Vec<Val>, pub ics: Vec<Cell<Ic>>, pub funcs: Vec<(Rc<Func>, Key)>, pub classes: Vec<ClassInfo>, pub enters: Vec<Vec<u32>>, pub tpls: Vec<(Rc<(Vec<Option<Key>>, Vec<Key>)>, Cell<O>)>,
+    pub ops: Vec<Op>, pub consts: Vec<Val>, pub ics: Vec<Cell<Ic>>, pub funcs: Vec<(Rc<Func>, Key, Cache)>, pub classes: Vec<ClassInfo>, pub enters: Vec<Vec<u32>>, pub tpls: Vec<(Rc<(Vec<Option<Key>>, Vec<Key>)>, Cell<O>)>,
     pub nparams: u32, pub nlocals: u32, pub rest: Option<u32>, pub args: Option<u32>, pub f: Rc<Func>, pub unit: Rc<Unit>, pub lines: Vec<(u32, u32, u32)>, pub scope: u32,
 }
 impl Code {
@@ -85,12 +87,12 @@ impl Comp<'_> {
 
     // ---- variables ----
     /// Where a name lives, seen from here. The list holds any `with` objects to try first.
-    fn find(&self, name: Key) -> (Loc, Option<(u32, u32, VK)>, Vec<u16>) {
+    fn find(&self, name: Key) -> (Loc, Option<(u32, u32, VK)>, Vec<(u16, u32)>) {
         let sc = self.unit.scopes.borrow();
         let (mut s, mut depth, mut outside, mut withs) = (self.scope, 0u16, false, vec![]);
         loop {
             let x = &sc[s as usize];
-            if x.kind == SK::With && name != k::with { withs.push(depth); }
+            if x.kind == SK::With && name != k::with { withs.push((depth, 0)); }
             if let Some(&i) = x.map.get(&name).filter(|_| x.kind != SK::Global && !(x.kind == SK::With)) {
                 let v = &x.vars[i as usize];
                 let info = Some((s, i, v.kind));
@@ -98,13 +100,14 @@ impl Comp<'_> {
                 if v.captured { return (Loc::Env(depth, v.at), info, withs); }
                 if !outside { return (Loc::Local(v.at), info, withs); }
             }
+            if matches!(x.kind, SK::Func(_)) && name != k::with { if let Some(&i) = x.map.get(&k::with) { withs.push((depth, x.vars[i as usize].at)); } }
             if x.has_env() { depth += 1; }
             if matches!(x.kind, SK::Func(_)) { outside = true; }
             s = x.up;
             if s == u32::MAX { return (Loc::Global, None, withs); }
         }
     }
-    fn lexical(kind: VK) -> bool { matches!(kind, VK::Let | VK::Const | VK::Class | VK::This | VK::Hidden) }
+    fn lexical(kind: VK) -> bool { matches!(kind, VK::Let | VK::Const | VK::Class | VK::This | VK::Hidden | VK::Late) }
     fn needs_check(&mut self, info: Option<(u32, u32, VK)>, local: bool) -> bool {
         let Some((s, i, kind)) = info else { return false };
         if !Self::lexical(kind) || kind == VK::Hidden { return false; }
@@ -116,12 +119,12 @@ impl Comp<'_> {
     fn get_var_as(&mut self, name: Key, type_of: bool) {
         let (loc, info, withs) = self.find(name);
         let mut ends = vec![];
-        for d in withs {
-            self.op(Op::GetEnv(d, 0));
+        for (d, i) in withs {
+            self.op(Op::GetEnv(d, i));
             let ic = self.ic(name);
             self.op(Op::HasWith(ic));
             let j = self.op(Op::JmpF(0));
-            self.op(Op::GetEnv(d, 0));
+            self.op(Op::GetEnv(d, i));
             self.op(Op::GetProp(ic));
             ends.push(self.op(Op::Jmp(0)));
             self.patch(j);
@@ -139,12 +142,12 @@ impl Comp<'_> {
     fn put_var(&mut self, name: Key) {
         let (loc, info, withs) = self.find(name);
         let mut ends = vec![];
-        for d in withs {
-            self.op(Op::GetEnv(d, 0));
+        for (d, i) in withs {
+            self.op(Op::GetEnv(d, i));
             let ic = self.ic(name);
             self.op(Op::HasWith(ic));
             let j = self.op(Op::JmpF(0));
-            self.op(Op::GetEnv(d, 0));
+            self.op(Op::GetEnv(d, i));
             self.op(Op::Swap);
             self.op(Op::PutProp(ic));
             self.op(Op::Pop);
@@ -196,7 +199,7 @@ impl Comp<'_> {
         for n in body {
             let mut n = n;
             while let K::Label(_, b) = &n.k { n = b; }
-            if let K::FuncDecl(f) = &n.k { let name = f.name; self.closure(f, None); self.init_var(if name == k::default { k::star } else { name }, VK::Func); }
+            if let K::FuncDecl(f) = &n.k { let name = f.name; self.closure(f, None); let name = if name == k::default { k::star } else { name }; if self.f.kind == FK::Script && self.scope == self.f.scope && self.scope != 0 { let (l, _, w) = self.find(name); if !(w.is_empty() && matches!(l, Loc::Global)) { self.put_var(name); continue; } } self.init_var(name, VK::Func); }
         }
     }
     fn leave(&mut self, top: u32) {
@@ -222,36 +225,35 @@ impl Comp<'_> {
         let mut slot_of: std::collections::HashMap<Key, u32> = Default::default();
         for (i, p) in f.params.iter().enumerate() {
             let n = match &p.k { K::Ident(n) => Some(*n), K::Assign(_, t, _) => if let K::Ident(n) = t.k { Some(n) } else { None }, K::Spread(t) => { self.c.rest = Some(i as u32); if let K::Ident(n) = t.k { Some(n) } else { None } } _ => None };
-            if let Some(n) = n { slot_of.insert(n, i as u32); }
+            if let (Some(n), true) = (n, f.simple) { slot_of.insert(n, i as u32); }
         }
         for (i, v) in vars.iter().enumerate() {
             if kind == SK::Global || v.kind == VK::Import { continue; }
             if v.captured { if matches!(v.kind, VK::Var | VK::Func | VK::Catch) { self.op(Op::Undef); self.op(Op::PutEnv(0, v.at)); } continue; }
             let at = match slot_of.get(&v.name) { Some(&s) => s, None => self.temp(1) };
+            if v.kind == VK::Late { self.c.enters[0].push(at); }
             self.unit.scopes.borrow_mut()[s].vars[i].at = at;
         }
         for v in &vars {
             match v.kind {
                 VK::Args => { let t = self.temp(1); self.c.args = Some(t); self.op(Op::Get(t)); self.init_var(k::arguments, VK::Args); }
                 VK::FnName => { self.op(Op::Callee); self.init_var(v.name, VK::FnName); }
+                VK::Hidden if v.name == k::with => { self.op(Op::Undef); self.op(Op::PutEnv(0, v.at)); }
                 VK::This if !v.captured => { self.op(Op::Hole); let at = self.unit.scopes.borrow()[s].vars.iter().find(|x| x.name == k::this).map_or(0, |x| x.at); self.op(Op::Put(at)); }
                 _ => {}
             }
         }
         for (i, p) in f.params.iter().enumerate() {
             let p = if let K::Spread(t) = &p.k { t } else { p };
-            if let K::Ident(n) = p.k { if !matches!(self.find(n).0, Loc::Local(s) if s == i as u32) { self.op(Op::Get(i as u32)); self.init_var(n, VK::Param); } continue; }
+            if let K::Ident(n) = p.k { if !matches!(self.find(n).0, Loc::Local(s) if s == i as u32) { self.op(Op::Get(i as u32)); self.init_var(n, VK::Late); } continue; }
             self.op(Op::Get(i as u32));
-            self.bind(p, Some(VK::Param));
+            self.bind(p, Some(VK::Late));
         }
         if kind == SK::Global {
             for v in &vars { let ic = self.ic(v.name); match v.kind { VK::Let | VK::Class => { self.op(Op::DeclLex(ic, false)); } VK::Const => { self.op(Op::DeclLex(ic, true)); } VK::Var => { self.op(Op::DeclVar(ic)); } _ => {} } }
         }
         self.functions(&f.body, false);
         if f.kind == FK::Module { self.op(Op::ModStart); } else if f.is_gen { self.op(Op::GenStart); }
-        // An eval's own scope sits inside the code's scope.
-        let inner = if f.kind == FK::Script { let sc = self.unit.scopes.borrow(); (s + 1 < sc.len() && matches!(sc[s].kind, SK::Block | SK::Eval)).then_some(()) } else { None };
-        let _ = inner;
         for n in &f.body { self.stmt(n); }
         match self.cv { Some(c) => { self.op(Op::Get(c)); } None => { self.op(Op::Undef); } }
         if f.kind == FK::Derived { self.ctor_ret(); }
@@ -259,19 +261,20 @@ impl Comp<'_> {
     }
     fn ctor_ret(&mut self) { let j = self.op(Op::CtorRet(0)); self.get_var(k::this); self.patch(j); }
     fn closure(&mut self, f: &Rc<Func>, name: Option<Key>) {
-        self.c.funcs.push((f.clone(), name.unwrap_or(if f.name == k::star { k::default } else { f.name })));
+        self.c.funcs.push((f.clone(), name.unwrap_or(if f.name == k::star { k::default } else { f.name }), Cache::new()));
         let i = self.c.funcs.len() as u32 - 1;
         self.op(Op::Closure(i));
     }
     /// An expression whose value takes `name` if it is a nameless function.
     fn named(&mut self, n: &Node, name: Key) {
         match &n.k {
+            K::Paren(e) => self.named(e, name),
             K::Func(f) if f.name == k::empty => self.closure(f, Some(name)),
             K::Class(c) if c.name.is_none() => self.class(c, name),
             _ => self.expr(n),
         }
     }
-    fn nameless(n: &Node) -> bool { matches!(&n.k, K::Func(f) if f.name == k::empty) || matches!(&n.k, K::Class(c) if c.name.is_none()) }
+    fn nameless(n: &Node) -> bool { if let K::Paren(e) = &n.k { return Self::nameless(e); } matches!(&n.k, K::Func(f) if f.name == k::empty) || matches!(&n.k, K::Class(c) if c.name.is_none()) }
     fn prop_key(&mut self, key: &PKey) {
         match key { PKey::Name(n) => self.key(*n), PKey::Computed(e) => { self.expr(e); self.op(Op::ToKey); } PKey::Priv(n) | PKey::Hidden(n) => self.get_var(*n) }
     }
@@ -279,7 +282,7 @@ impl Comp<'_> {
         let top = self.enter(c.scope, &[]);
         for &p in &c.privs { let ic = self.ic(p); self.op(Op::NewPriv(ic)); self.init_var(p, VK::Hidden); }
         if let Some(b) = &c.base { self.expr(b); }
-        self.c.classes.push(ClassInfo { ctor: c.ctor.clone(), derived: c.base.is_some(), name: c.name.filter(|n| *n != k::star).unwrap_or(if name == k::star { k::default } else { name }), start: c.start, end: c.end });
+        self.c.classes.push(ClassInfo { ctor: c.ctor.clone(), code: Cache::new(), derived: c.base.is_some(), name: c.name.filter(|n| *n != k::star).unwrap_or(if name == k::star { k::default } else { name }), start: c.start, end: c.end });
         self.mark(c.start, c.start);
         let i = self.c.classes.len() as u32 - 1;
         self.op(Op::Class(i));
@@ -772,7 +775,7 @@ impl Comp<'_> {
             K::Ident(a) if !self.find(*a).2.is_empty() => {
                 let (_, _, withs) = self.find(*a);
                 let mut ends = vec![];
-                for d in withs { self.op(Op::GetEnv(d, 0)); let ic = self.ic(*a); self.op(Op::HasWith(ic)); let j = self.op(Op::JmpF(0)); self.op(Op::GetEnv(d, 0)); self.op(Op::GetMethod(ic)); ends.push(self.op(Op::Jmp(0))); self.patch(j); }
+                for (d, i) in withs { self.op(Op::GetEnv(d, i)); let ic = self.ic(*a); self.op(Op::HasWith(ic)); let j = self.op(Op::JmpF(0)); self.op(Op::GetEnv(d, i)); self.op(Op::GetMethod(ic)); ends.push(self.op(Op::Jmp(0))); self.patch(j); }
                 self.get_var(*a);
                 self.op(Op::Undef);
                 self.patch_all(ends);
@@ -858,7 +861,7 @@ impl Comp<'_> {
                             K::Member(o, a, opt) if !matches!(o.k, K::Super) => { self.link(o, &mut chain); if *opt { chain.push(self.op(Op::Nullish(0))); } self.key(*a); self.op(Op::DelElem); }
                             K::Index(o, i, opt) if !matches!(o.k, K::Super) => { self.link(o, &mut chain); if *opt { chain.push(self.op(Op::Nullish(0))); } self.expr(i); self.op(Op::DelElem); }
                             K::Member(..) | K::Index(..) => { self.this(); let ic = self.ic(k::empty); self.op(Op::ConstErr(ic)); }
-                            K::Ident(a) => { let (l, _, w) = self.find(*a); if let Some(&d) = w.first() { self.op(Op::GetEnv(d, 0)); self.key(*a); self.op(Op::DelElem); } else if matches!(l, Loc::Global) { let ic = self.ic(*a); self.op(Op::DelGlobal(ic)); } else { self.op(Op::False); } }
+                            K::Ident(a) => { let (l, _, w) = self.find(*a); let mut ends = vec![]; for (d, i) in w { self.op(Op::GetEnv(d, i)); let ic = self.ic(*a); self.op(Op::HasWith(ic)); let j = self.op(Op::JmpF(0)); self.op(Op::GetEnv(d, i)); self.key(*a); self.op(Op::DelElem); ends.push(self.op(Op::Jmp(0))); self.patch(j); } if matches!(l, Loc::Global) { let ic = self.ic(*a); self.op(Op::DelGlobal(ic)); } else { self.op(Op::False); } self.patch_all(ends); }
                             _ => { self.effect(e); self.op(Op::True); }
                         }
                         if !chain.is_empty() { let j = self.op(Op::Jmp(0)); self.patch_all(chain); self.op(Op::True); self.patch(j); }

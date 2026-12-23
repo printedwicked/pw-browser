@@ -372,7 +372,7 @@ impl Vm {
                 Op::Sub => arith!(|x: f64, y: f64| x - y, 0),
                 Op::Mul => arith!(|x: f64, y: f64| x * y, 0),
                 Op::Div => arith!(|x: f64, y: f64| x / y, 0),
-                Op::Mod => arith!(|x: f64, y: f64| if x >= 0.0 && y > 0.0 && x <= 4294967295.0 && y <= 4294967295.0 && x == (x as u32) as f64 && y == (y as u32) as f64 { (x as u32 % y as u32) as f64 } else { x % y }, 0),
+                Op::Mod => arith!(|x: f64, y: f64| if x > 0.0 && y > 0.0 && x <= 4294967295.0 && y <= 4294967295.0 && x == (x as u32) as f64 && y == (y as u32) as f64 { (x as u32 % y as u32) as f64 } else { x % y }, 0),
                 Op::Exp => { let b = pop!(); let a = pop!(); save!(); let r = self.arith(op, a, b)?; push!(r); }
                 Op::And => bits!(|x: i32, y: i32| x & y),
                 Op::Or => bits!(|x: i32, y: i32| x | y),
@@ -475,7 +475,7 @@ impl Vm {
                 }
                 Op::CtorRet(t) => { let v = *top!(0); if matches!(v, Obj(_)) { jump!(t); } else if v == Undef { self.stack.pop(); } else { save!(); return Err(self.te("Derived constructors may only return object or undefined")); } }
 
-                Op::Closure(i) => { let (f, name) = code.funcs[i as usize].clone(); let v = self.closure(&code, &f, name, fi); push!(v); }
+                Op::Closure(i) => { let v = self.closure(&code, i as usize, fi); push!(v); }
                 Op::Class(i) => { save!(); self.make_class(&code, i as usize, fi)?; }
                 Op::Method(m) => {
                     let f = pop!();
@@ -677,6 +677,7 @@ impl Vm {
     fn get_ic(&mut self, v: Val, code: &Code, ic: u32) -> R<Val> {
         let c = code.ics[ic as usize].get();
         let Obj(start) = v else { return self.get_v(v, c.key) };
+        if c.key.idx().is_some() { return self.get_from(start, c.key, v); }
         let shape = self.h.o(start).shape;
         // Only plain chains can be remembered: nothing on the way may answer for itself.
         let mut o = start;
@@ -772,13 +773,14 @@ impl Vm {
     }
 
     // ---- making functions and classes ----
-    fn closure(&mut self, code: &Rc<Code>, f: &Rc<super::ast::Func>, name: Key, fi: usize) -> Val {
-        let c = self.compile(&code.unit, f, false);
+    fn closure(&mut self, code: &Rc<Code>, i: usize, fi: usize) -> Val {
+        let (f, name, cache) = &code.funcs[i];
+        let c = match cache.get() { Some(c) => c.clone(), None => { let c = self.compile(&code.unit, f, false); let _ = cache.set(c.clone()); c } };
         let fr = &self.frames[fi];
         let (env, this, nt) = (fr.env, fr.this, fr.nt);
         let arrow = f.kind == FK::Arrow;
         let (home, func) = if arrow { (self.home_of(fr.func), fr.cfunc(self)) } else { (NIL, NIL) };
-        let name = self.key_name(name, "");
+        let name = self.key_name(*name, "");
         let proto = match (f.is_async, f.is_gen) { (false, false) => self.p.function, (true, false) => self.p.async_fn, (false, true) => self.p.gen_fn, _ => self.p.async_gen_fn };
         let o = self.h.obj(proto, Kind::Func(Box::new(Closure { code: c, env, home, init: NIL, this: if arrow { this } else { Undef }, nt: if arrow { nt } else { Undef }, func, name, src: (f.start, f.end) })));
         self.h.m(o).lazy = true;
@@ -796,19 +798,21 @@ impl Vm {
                 pp = match self.get(bo, k::prototype)? { Obj(p) => p, Null => NIL, v => { let s = self.show(v, 0); return Err(self.te(&format!("Class extends value does not have valid prototype property {s}"))); } };
             }
         }
-        let f = match &info.ctor {
-            Some(f) => f.clone(),
-            None => {
+        let cached = info.code.get().cloned();
+        let f = match (&info.ctor, &cached) {
+            (_, Some(c)) => c.f.clone(),
+            (Some(f), _) => f.clone(),
+            _ => {
                 let mut sc = code.unit.scopes.borrow_mut();
                 let kind = if info.derived { FK::Derived } else { FK::Ctor };
                 let mut s = super::ast::Scope { up: u32::MAX, kind: super::ast::SK::Func(kind), vars: vec![], map: Default::default(), refs: Default::default(), hoisted: vec![], nenv: 0, eval: false };
                 if info.derived { s.map.insert(k::this, 0); s.vars.push(super::ast::V { name: k::this, kind: super::ast::VK::This, captured: false, at: 0 }); }
                 sc.push(s);
-                Rc::new(super::ast::Func { name: info.name, params: vec![], body: vec![], scope: sc.len() as u32 - 1, kind, is_async: false, is_gen: false, strict: true, len: 0, start: info.start, end: info.start, simple: true, code: Default::default() })
+                Rc::new(super::ast::Func { name: info.name, params: vec![], body: vec![], scope: sc.len() as u32 - 1, kind, is_async: false, is_gen: false, strict: true, len: 0, start: info.start, end: info.start, simple: true })
             }
         };
         let proto = self.h.obj(pp, Kind::Plain);
-        let c = self.compile(&code.unit, &f, false);
+        let c = match cached { Some(c) => c, None => { let c = self.compile(&code.unit, &f, false); let _ = info.code.set(c.clone()); c } };
         let name = self.key_name(info.name, "");
         let env = self.frames[fi].env;
         let o = self.h.obj(cp, Kind::Func(Box::new(Closure { code: c, env, home: proto, init: NIL, this: Undef, nt: Undef, func: NIL, name, src: (info.start, info.end) })));

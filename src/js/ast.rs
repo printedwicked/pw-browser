@@ -50,11 +50,11 @@ pub struct Class { pub name: Option<Key>, pub scope: u32, pub base: Option<Node>
 pub enum FK { Normal, Arrow, Method, Get, Set, Ctor, Derived, Init, Module, Script }
 pub struct Func {
     pub name: Key, pub params: Vec<Node>, pub body: Vec<Node>, pub scope: u32, pub kind: FK, pub is_async: bool, pub is_gen: bool, pub strict: bool,
-    pub len: u32, pub start: u32, pub end: u32, pub simple: bool, pub code: OnceCell<Rc<super::compile::Code>>,
+    pub len: u32, pub start: u32, pub end: u32, pub simple: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum VK { Var, Let, Const, Func, Class, Param, Catch, FnName, Args, This, Import, Hidden }
+pub enum VK { Var, Let, Const, Func, Class, Param, Late, Catch, FnName, Args, This, Import, Hidden }
 #[derive(Debug, Clone)]
 pub struct V { pub name: Key, pub kind: VK, pub captured: bool, pub at: u32 }
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -66,7 +66,7 @@ impl Scope {
     pub fn has_env(&self) -> bool { self.nenv > 0 }
 }
 #[derive(Default, Debug)]
-pub struct ModInfo { pub requests: Vec<Key>, pub imports: Vec<(u32, Option<Key>, Key)>, pub exports: Vec<(Key, Key)>, pub again: Vec<(Key, u32, Option<Key>)>, pub stars: Vec<u32> }
+pub struct ModInfo { pub requests: Vec<Key>, pub imports: Vec<(u32, Option<Key>, Key)>, pub exports: Vec<(Key, Key)>, pub again: Vec<(Key, u32, Option<Key>)>, pub stars: Vec<u32>, pub leaks: Vec<Key> }
 impl std::fmt::Debug for Func { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "fn@{}", self.start) } }
 /// One script file, shared by every function in it.
 pub struct Unit { pub src: Rc<str>, pub url: Rc<str>, pub scopes: RefCell<Vec<Scope>>, pub module: Option<u32>, pub native: bool, lines: OnceCell<Vec<u32>> }

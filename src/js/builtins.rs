@@ -498,7 +498,7 @@ fn make_function(v: &mut Vm, a: A) -> R<Val> {
     let head = ["function", "function*", "async function", "async function*"][m as usize];
     let ps = parts.join(",");
     // Each part must stand on its own, so a stray bracket can't smuggle code out of the body.
-    let ctx = || super::parse::Ctx { strict: false, scope: 0, can: (false, false, false), in_init: false };
+    let ctx = || super::parse::Ctx { strict: false, scope: 0, can: (false, false, false), in_init: false, trusted: false };
     for t in [format!("({head} anonymous(\n) {{\n{body}\n}})"), format!("({head} anonymous({ps}\n) {{\n}})")] { super::parse::program(&mut v.h, &t, super::parse::Goal::Script, vec![], ctx()).map_err(|e| v.syntax(e, "Function", &t))?; }
     let f = v.script(&format!("({head} anonymous({ps}\n) {{\n{body}\n}})"), "Function", super::parse::Goal::Script, false)?;
     if let (Obj(o), true) = (f, a.nt != Undef && a.nt != Obj(a.f)) { let d = v.h.o(o).proto; let p = v.proto_from(a.nt, d)?; v.h.reproto(o, p); }
