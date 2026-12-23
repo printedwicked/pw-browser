@@ -27,7 +27,7 @@ class Document extends Node {
   adoptNode(n) { take(n); return n; }
   hasFocus() { return shown; }
   get activeElement() { return focused?.isConnected ? focused : this.body; }
-  elementFromPoint(x, y) { const s = scroll(); return wrap($.hitAt(+x + s[0], +y + s[1])); }
+  elementFromPoint(x, y) { return wrap($.hitAt(+x, +y)); }
   elementsFromPoint(x, y) { const l = []; for (let e = this.elementFromPoint(x, y); e; e = e.parentElement) l.push(e); return l; }
   get readyState() { return this === document ? ready : 'complete'; }
   get currentScript() { return current; }

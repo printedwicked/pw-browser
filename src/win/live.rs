@@ -22,6 +22,8 @@ pub struct Live {
     wants: u8,
     /// Nothing more is on its way.
     pub ready: bool,
+    /// Things keep moving, so a snapshot can't wait for stillness.
+    pub timed: bool,
     /// Something was shown and the page is waiting to hear it.
     owed: bool,
     /// Where the page thinks it is scrolled to, and how large its window is.
@@ -160,7 +162,7 @@ impl Browser {
         let start = web::Start { url: self.history.get(self.at).map_or(p.url.clone(), |e| e.url.clone()), base: p.base.clone(), dom: p.dom.clone(), sheets: p.sheets.clone(), look: p.look.clone(), view: vp, dark: false };
         let Some(page) = web::start(start, Arc::new(desk)) else { return };
         if let Some(e) = self.history.get_mut(self.at) { e.live = id; }
-        self.live = Some(Live { id, page, scale, wants: 0, ready: false, owed: false, scroll: (0.0, 0.0), view: (vp.width, vp.height), waiting: vec![], press: None, touched: None, errors: 0 });
+        self.live = Some(Live { id, page, scale, wants: 0, ready: false, timed: false, owed: false, scroll: (0.0, 0.0), view: (vp.width, vp.height), waiting: vec![], press: None, touched: None, errors: 0 });
     }
 
     /// After drawing: let the page know it was seen, and where the window now is.
@@ -257,7 +259,7 @@ impl Browser {
     pub(super) fn node_at(&self, x: i32, y: i32) -> Option<usize> {
         if y < self.top() || x >= self.size.0 - self.px(12.0) || self.in_dock(x, y) { return None; }
         let (px, py) = self.page_point(x, y);
-        layout::hit(self.view.as_ref()?, &self.styles.as_ref()?.1, px + self.scroll.0, py + self.scroll.1)
+        layout::hit(self.view.as_ref()?, &self.styles.as_ref()?.1, px, py, self.scroll)
     }
     /// Would the page show a hand here?
     pub(super) fn handy(&self, x: i32, y: i32) -> bool { self.live.is_some() && self.node_at(x, y).is_some_and(|n| self.styles.as_ref().and_then(|s| s.1.get(n, "cursor")) == Some("pointer")) }

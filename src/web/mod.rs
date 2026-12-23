@@ -99,7 +99,7 @@ pub fn start(s: Start, out: Arc<dyn Outside>) -> Option<Handle> {
 pub struct Web {
     pub dom: Dom, out: Arc<dyn Outside>, tx: Sender<Ask>, pub url: String, pub base: String, view: Viewport, scroll: (f32, f32),
     dirty: bool, css_dirty: bool, stale: bool, css: String, sheets: HashMap<String, String>, extra: HashMap<NodeId, String>, look: String,
-    styles: Option<Arc<Styles>>, boxes: HashMap<NodeId, Rect>, page: Option<layout::Page>, size: (f32, f32), cost: u32, asked: std::collections::HashSet<String>, queue: Arc<std::sync::Mutex<(Vec<String>, u32)>>, sizes: Arc<HashMap<String, (f32, f32)>>, pub pictures: HashMap<String, Arc<Bitmap>>, metrics: Option<Box<dyn Metrics>>,
+    styles: Option<Arc<Styles>>, boxes: HashMap<NodeId, Rect>, pinned: std::collections::HashSet<NodeId>, page: Option<layout::Page>, size: (f32, f32), cost: u32, asked: std::collections::HashSet<String>, queue: Arc<std::sync::Mutex<(Vec<String>, u32)>>, sizes: Arc<HashMap<String, (f32, f32)>>, pub pictures: HashMap<String, Arc<Bitmap>>, metrics: Option<Box<dyn Metrics>>,
     timers: BinaryHeap<std::cmp::Reverse<(Instant, u32)>>, dead: std::collections::HashSet<u32>, frame: bool, next: u32, flying: u32, wanted: bool,
     pads: HashMap<NodeId, Pad>, hook: Val, saved: Option<(String, String)>, modules: HashMap<String, String>, wants: u8, dark: bool,
 }
@@ -220,7 +220,8 @@ impl Web {
         let p = layout::layout(&self.dom, &st, self.view, m.as_mut());
         self.metrics = Some(m);
         self.boxes.clear();
-        for (n, r) in &p.boxes { join(&mut self.boxes, *n, *r); }
+        self.pinned.clear();
+        for (n, r, fixed) in &p.boxes { join(&mut self.boxes, *n, *r); if *fixed { self.pinned.insert(*n); } }
         self.size = (p.width, p.height);
         let shown: Vec<String> = p.items.iter().filter_map(|i| if let layout::Paint::Image { src, .. } = &i.paint { Some(src.clone()) } else { None }).collect();
         self.page = Some(p);
@@ -248,7 +249,7 @@ impl Web {
     }
     fn rect(&mut self, n: NodeId) -> Option<Rect> {
         self.measure();
-        if let Some(r) = self.boxes.get(&n) { return Some(*r); }
+        if let Some(r) = self.boxes.get(&n) { let (x, y) = if self.pinned.contains(&n) { self.scroll } else { (0.0, 0.0) }; return Some(Rect::new(r.x + x, r.y + y, r.w, r.h)); }
         // An inline element with only elements inside it covers what they cover.
         let mut all = HashMap::new();
         for c in self.dom.descendants(n) { if let Some(r) = self.boxes.get(&c) { join(&mut all, 0, *r); } }
@@ -325,7 +326,7 @@ const NATIVES: &[(&str, u32, F, i32)] = &[
     ("order", 2, |v, a| { let (x, y) = (node(v, a, 0), node(v, a, 1)); let w = web(v); let path = |mut n: NodeId| { let mut p = vec![n]; while let Some(q) = w.dom.nodes[n].parent { p.push(q); n = q; } p.reverse(); p }; let (p, q) = (path(x), path(y)); if p[0] != q[0] { return Ok(Num(1.0 + 32.0 + 4.0)); } let k = p.iter().zip(&q).take_while(|(a, b)| a == b).count(); Ok(Num(if k == p.len() && k == q.len() { 0.0 } else if k == p.len() { 20.0 } else if k == q.len() { 10.0 } else { let c = &w.dom.nodes[p[k - 1]].children; if c.iter().position(|&n| n == p[k]) < c.iter().position(|&n| n == q[k]) { 4.0 } else { 2.0 } })) }, 0),
     // ---- style and position
     ("rect", 1, |v, a| { let n = node(v, a, 0); Ok(match web(v).rect(n) { Some(r) => v.array(vec![Num(r.x as f64), Num(r.y as f64), Num(r.w as f64), Num(r.h as f64)]), None => Null }) }, 0),
-    ("hitAt", 2, |v, a| { let (x, y) = (num(v, a, 0), num(v, a, 1)); let w = web(v); w.measure(); let best = match (&w.page, &w.styles) { (Some(p), Some(s)) => layout::hit(p, s, x, y), _ => None }; Ok(id(best)) }, 0),
+    ("hitAt", 2, |v, a| { let (x, y) = (num(v, a, 0), num(v, a, 1)); let w = web(v); w.measure(); let best = match (&w.page, &w.styles) { (Some(p), Some(s)) => layout::hit(p, s, x, y, w.scroll), _ => None }; Ok(id(best)) }, 0),
     ("computed", 2, |v, a| {
         let n = node(v, a, 0);
         let p = text(v, a, 1)?;
@@ -557,7 +558,7 @@ impl Page {
         // Scripts run here, so what is written for browsers without them goes.
         for n in dom.find_tag("noscript") { dom.nodes[n].children.clear(); }
         vm.host = Some(Box::new(Web {
-            dom, out, tx, url: s.url, base: s.base, view: s.view, scroll: (0.0, 0.0), dirty: false, css_dirty: true, stale: true, css: String::new(), sheets: s.sheets, extra: HashMap::new(), look: s.look, styles: None, boxes: HashMap::new(), page: None, size: (0.0, 0.0), cost: 0, asked: Default::default(), queue: Default::default(), sizes: Arc::default(), pictures: HashMap::new(), metrics: None,
+            dom, out, tx, url: s.url, base: s.base, view: s.view, scroll: (0.0, 0.0), dirty: false, css_dirty: true, stale: true, css: String::new(), sheets: s.sheets, extra: HashMap::new(), look: s.look, styles: None, boxes: HashMap::new(), pinned: Default::default(), page: None, size: (0.0, 0.0), cost: 0, asked: Default::default(), queue: Default::default(), sizes: Arc::default(), pictures: HashMap::new(), metrics: None,
             timers: BinaryHeap::new(), dead: Default::default(), frame: false, next: 0, flying: 0, wanted: false, pads: HashMap::new(), hook: Undef, saved: None, modules: HashMap::new(), wants: 0, dark: s.dark,
         }));
         let api = vm.new_obj();

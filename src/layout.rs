@@ -71,6 +71,8 @@ pub enum Paint {
 #[derive(Debug, Clone)]
 pub struct Item {
     pub r: Rect,
+    /// Stays put in the window while the page scrolls under it.
+    pub fixed: bool,
     pub clip: Option<Rect>,
     pub paint: Paint,
 }
@@ -78,6 +80,7 @@ pub struct Item {
 #[derive(Debug, Clone)]
 pub struct Link {
     pub r: Rect,
+    pub fixed: bool,
     pub href: String,
 }
 
@@ -86,9 +89,9 @@ pub struct Page {
     pub items: Vec<Item>,
     pub links: Vec<Link>,
     /// Things that can be typed in, ticked or pressed, in painting order.
-    pub controls: Vec<(NodeId, Rect)>,
-    /// Every element's border box, in tree order. Lines of an inline element are joined into one box.
-    pub boxes: Vec<(NodeId, Rect)>,
+    pub controls: Vec<(NodeId, Rect, bool)>,
+    /// Every element's border box in painting order, one per line for inline ones. Last in each: is it fixed in the window?
+    pub boxes: Vec<(NodeId, Rect, bool)>,
     /// `id` and `name` targets with their vertical position.
     pub anchors: Vec<(String, f32)>,
     pub width: f32,
@@ -303,12 +306,12 @@ pub fn layout(dom: &Dom, styles: &Styles, vp: Viewport, metrics: &mut dyn Metric
     items.retain(|i| i.clip.map_or(true, |c| c.w > 0.0 && c.h > 0.0) && i.r.x.is_finite() && i.r.y.is_finite());
     let body = dom.find_tag("body").first().copied();
     let bg = |n: Option<NodeId>| n.and_then(|n| styles.get(n, "background-color")).and_then(color::parse).filter(|c| c.3 > 0);
-    let height = items.iter().filter(|i| i.clip.is_none()).map(|i| i.r.y + i.r.h).fold(page_h.min(f.h.max(1.0)), f32::max).min(2_000_000.0);
-    let width = items.iter().filter(|i| i.clip.is_none()).map(|i| i.r.x + i.r.w).fold(vp.width, f32::max).min(vp.width * 4.0);
+    let height = items.iter().filter(|i| i.clip.is_none() && !i.fixed).map(|i| i.r.y + i.r.h).fold(page_h.min(f.h.max(1.0)), f32::max).min(2_000_000.0);
+    let width = items.iter().filter(|i| i.clip.is_none() && !i.fixed).map(|i| i.r.x + i.r.w).fold(vp.width, f32::max).min(vp.width * 4.0);
     let (marks, links): (Vec<Link>, Vec<Link>) = f.links.into_iter().partition(|l| l.href.starts_with('\u{2}'));
-    let boxes: Vec<(NodeId, Rect)> = marks.into_iter().filter_map(|l| Some((l.href[1..].parse().ok()?, l.r))).collect();
+    let boxes: Vec<(NodeId, Rect, bool)> = marks.into_iter().filter_map(|l| Some((l.href[1..].parse().ok()?, l.r, l.fixed))).collect();
     let (controls, links): (Vec<Link>, Vec<Link>) = links.into_iter().partition(|l| l.href.starts_with('\u{1}'));
-    let controls = controls.into_iter().filter_map(|l| Some((l.href[1..].parse().ok()?, l.r))).collect();
+    let controls = controls.into_iter().filter_map(|l| Some((l.href[1..].parse().ok()?, l.r, l.fixed))).collect();
     Page { items, links, controls, boxes, anchors: f.anchors, width, height, background: bg(Some(root).filter(|&r| dom.is_element(r))).or(bg(body)).unwrap_or(Rgba(255, 255, 255, 255)) }
 }
 
@@ -776,17 +779,17 @@ impl Engine<'_> {
             let Some((x, w, text, l)) = r else { return };
             let (a, d) = e.m.vertical(&l.font);
             let r = Rect::new(x + dx, baseline - a - l.raise, w, a + d);
-            links.push(Link { r, href: format!("\u{2}{}", l.el) });
+            links.push(Link { r, fixed: false, href: format!("\u{2}{}", l.el) });
             if let Some(h) = &l.link {
-                links.push(Link { r, href: h.to_string() });
+                links.push(Link { r, fixed: false, href: h.to_string() });
             }
             if l.hidden {
                 return;
             }
             if let Some(bg) = l.bg {
-                items.push(Item { r, clip: None, paint: Paint::Rect { color: bg, radius: 0.0 } });
+                items.push(Item { r, fixed: false, clip: None, paint: Paint::Rect { color: bg, radius: 0.0 } });
             }
-            items.push(Item { r, clip: None, paint: Paint::Text { text, font: l.font.clone(), color: l.color, underline: l.underline, strike: l.strike } });
+            items.push(Item { r, fixed: false, clip: None, paint: Paint::Text { text, font: l.font.clone(), color: l.color, underline: l.underline, strike: l.strike } });
         };
         let mut frags = vec![];
         let mut pending: Option<(f32, Rc<Look>)> = None;
@@ -1334,12 +1337,12 @@ impl Engine<'_> {
         if let Some(id) = self.dom.attr(n, "id").or_else(|| self.dom.attr(n, "name")) {
             f.anchors.push((id.to_string(), 0.0));
         }
-        f.links.insert(0, Link { r: Rect::new(0.0, 0.0, bw, h), href: format!("\u{2}{n}") });
+        f.links.insert(0, Link { r: Rect::new(0.0, 0.0, bw, h), fixed: false, href: format!("\u{2}{n}") });
         if let Some(href) = self.href(n) {
-            f.links.insert(0, Link { r: Rect::new(0.0, 0.0, bw, h), href: href.to_string() });
+            f.links.insert(0, Link { r: Rect::new(0.0, 0.0, bw, h), fixed: false, href: href.to_string() });
         } else if replaced {
             if let Some(href) = self.link_above(n) {
-                f.links.push(Link { r: Rect::new(0.0, 0.0, bw, h), href: href.to_string() });
+                f.links.push(Link { r: Rect::new(0.0, 0.0, bw, h), fixed: false, href: href.to_string() });
             }
         }
         let pos = self.position(n).to_string();
@@ -1435,6 +1438,16 @@ impl Engine<'_> {
 
     /// Lay out the positioned boxes collected in `f`, whose padding box is `w` by `h` at the origin.
     fn place_abs(&mut self, f: &mut Frag, w: f32, h: f32, root: bool) {
+        // At the root, boxes that were inside these come round again.
+        while !f.abs.is_empty() {
+            self.place_some(f, w, h, root);
+            if !root {
+                return;
+            }
+        }
+    }
+
+    fn place_some(&mut self, f: &mut Frag, w: f32, h: f32, root: bool) {
         let (mine, later): (Vec<Abs>, Vec<Abs>) = std::mem::take(&mut f.abs).into_iter().partition(|a| root || !a.fixed);
         f.abs = later;
         for a in mine {
@@ -1474,6 +1487,11 @@ impl Engine<'_> {
             };
             // Its own descendants may be fixed: leave those for the root.
             let abs = std::mem::take(&mut c.abs);
+            if a.fixed {
+                c.items.iter_mut().chain(c.top.iter_mut().map(|t| &mut t.1)).for_each(|i| i.fixed = true);
+                c.links.iter_mut().for_each(|l| l.fixed = true);
+                c.anchors.clear();
+            }
             f.take(c, x, y);
             f.abs.extend(abs);
         }
@@ -1482,7 +1500,7 @@ impl Engine<'_> {
     fn background(&mut self, n: NodeId, w: f32, h: f32, e: &Edges, f: &mut Frag) {
         let r = Rect::new(0.0, 0.0, w, h);
         let radius = split_top(self.get(n, "border-radius"), ' ').first().and_then(|v| length::resolve(v, self.st.font_px(n), Some(w.min(h)), self.vp)).unwrap_or(0.0).clamp(0.0, w.min(h) / 2.0);
-        let mut add = |paint| f.items.push(Item { r, clip: None, paint });
+        let mut add = |paint| f.items.push(Item { r, fixed: false, clip: None, paint });
         if let Some(color) = self.color(n, "background-color").filter(|c| c.3 > 0) {
             add(Paint::Rect { color, radius });
         }
@@ -1519,7 +1537,7 @@ impl Engine<'_> {
         }
         let tag = self.dom.tag(n).unwrap_or("").to_string();
         let grey = Rgba(118, 118, 118, 255);
-        let mut push = |r, paint| out.items.push(Item { r, clip: Some(Rect::new(-6.0, -4.0, w + 12.0, h + 8.0)), paint });
+        let mut push = |r, paint| out.items.push(Item { r, fixed: false, clip: Some(Rect::new(-6.0, -4.0, w + 12.0, h + 8.0)), paint });
         let framed = |e: &Self| ["top", "bottom"].iter().any(|s| !e.get(n, &format!("border-{s}-style")).is_empty());
         match tag.as_str() {
             // Whatever a script has drawn; the picture is filed under the element's number.
@@ -1614,7 +1632,7 @@ impl Engine<'_> {
         let w = self.text_width(&text, &look.font);
         let first = c.items.iter().filter(|i| matches!(i.paint, Paint::Text { .. })).map(|i| i.r).next();
         let y = first.map_or((look.line - a - d) / 2.0, |r| r.y + (r.h - a - d) * 0.8);
-        c.items.push(Item { r: Rect::new(-w - 7.0, y, w, a + d), clip: None, paint: Paint::Text { text, font: look.font, color: look.color, underline: false, strike: false } });
+        c.items.push(Item { r: Rect::new(-w - 7.0, y, w, a + d), fixed: false, clip: None, paint: Paint::Text { text, font: look.font, color: look.color, underline: false, strike: false } });
     }
 
     // ------------------------------------------------------------------ flexbox
@@ -2338,7 +2356,7 @@ impl Engine<'_> {
         }
         for (r, &row) in rows.iter().enumerate().take(nr) {
             if let Some(color) = self.color(row, "background-color").filter(|c| c.3 > 0) {
-                out.items.push(Item { r: Rect::new(sp, ys[r], w - 2.0 * sp, heights[r]), clip: None, paint: Paint::Rect { color, radius: 0.0 } });
+                out.items.push(Item { r: Rect::new(sp, ys[r], w - 2.0 * sp, heights[r]), fixed: false, clip: None, paint: Paint::Rect { color, radius: 0.0 } });
             }
             if let Some(id) = self.dom.attr(row, "id") {
                 out.anchors.push((id.to_string(), ys[r]));
@@ -2382,9 +2400,9 @@ pub fn image_source(dom: &Dom, n: NodeId) -> Option<String> {
     }
 }
 
-/// The element under a point: the last one drawn there that doesn't let the mouse through.
-pub fn hit(p: &Page, st: &Styles, x: f32, y: f32) -> Option<NodeId> {
-    p.boxes.iter().rev().find(|b| b.1.contains(x, y) && b.0 < st.by_node.len() && st.get(b.0, "pointer-events") != Some("none") && st.get(b.0, "visibility") != Some("hidden")).map(|b| b.0)
+/// The element under a point in the window: the last one drawn there that doesn't let the mouse through.
+pub fn hit(p: &Page, st: &Styles, x: f32, y: f32, scroll: (f32, f32)) -> Option<NodeId> {
+    p.boxes.iter().rev().find(|b| (if b.2 { b.1.contains(x, y) } else { b.1.contains(x + scroll.0, y + scroll.1) }) && b.0 < st.by_node.len() && st.get(b.0, "pointer-events") != Some("none") && st.get(b.0, "visibility") != Some("hidden")).map(|b| b.0)
 }
 
 /// `url("x")` -> `x`

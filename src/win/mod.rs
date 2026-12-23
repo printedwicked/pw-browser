@@ -202,7 +202,7 @@ pub fn run(address: Option<&str>, snap: Option<&str>) {
         let lesson = address.and_then(|a| a.strip_prefix("lesson:")).and_then(|n| n.parse::<usize>().ok()).filter(|_| snap.is_some());
         wire::load_sites();
         // `drag:`, `mock:` or `map:` before an address does that to the page before the picture is taken.
-        let (act, address) = match address.and_then(|a| a.split_once(':')).filter(|a| snap.is_some() && ["drag", "mock", "map", "form", "tabs"].contains(&a.0)) {
+        let (act, address) = match address.and_then(|a| a.split_once(':')).filter(|a| snap.is_some() && ["drag", "mock", "map", "form", "tabs", "press"].contains(&a.0)) {
             Some((a, rest)) => (a.to_string(), Some(rest)),
             None => (String::new(), address),
         };
@@ -470,7 +470,7 @@ impl Browser {
         let s = self.scale();
         let (px, py) = (x as f32 / s + self.scroll.0, (y - self.top()) as f32 / s + self.scroll.1);
         let p = self.page.as_ref()?;
-        let hit = |i: &&layout::Item| i.r.contains(px, py) && i.clip.map_or(true, |c| c.contains(px, py)) && i.r.w > 24.0 && i.r.h > 24.0;
+        let hit = |i: &&layout::Item| !i.fixed && i.r.contains(px, py) && i.clip.map_or(true, |c| c.contains(px, py)) && i.r.w > 24.0 && i.r.h > 24.0;
         self.view.as_ref()?.items.iter().rev().filter(hit).find_map(|i| match &i.paint {
             // A canvas takes its own drags.
             Paint::Image { src, .. } if !src.starts_with("canvas:") => Some(url::join(&p.base, src)),
@@ -974,6 +974,11 @@ impl Browser {
 
     // ---- forms
 
+    /// Is this place on the page (scroll counted in) on that box?
+    fn under(&self, r: Rect, fixed: bool, x: f32, y: f32) -> bool {
+        if fixed { r.contains(x - self.scroll.0, y - self.scroll.1) } else { r.contains(x, y) }
+    }
+
     fn control_at(&self, x: i32, y: i32) -> Option<usize> {
         if y < self.top() || x >= self.size.0 - self.px(12.0) || self.in_dock(x, y) {
             return None;
@@ -981,7 +986,7 @@ impl Browser {
         let s = self.scale();
         let (px, py) = (x as f32 / s + self.scroll.0, (y - self.top()) as f32 / s + self.scroll.1);
         let (v, p) = (self.view.as_ref()?, self.page.as_ref()?);
-        let n = v.controls.iter().rev().find(|c| c.1.contains(px, py))?.0;
+        let n = v.controls.iter().rev().find(|c| self.under(c.1, c.2, px, py))?.0;
         // A disabled control does nothing, and neither does the page behind it.
         (!form::off(&p.dom, n)).then_some(n)
     }
@@ -1060,9 +1065,10 @@ impl Browser {
 
     /// Where a control is in the window.
     fn control_box(&self, n: usize) -> Option<Px> {
-        let r = self.view.as_ref()?.controls.iter().find(|c| c.0 == n)?.1;
+        let (_, r, fixed) = *self.view.as_ref()?.controls.iter().find(|c| c.0 == n)?;
         let s = self.scale();
-        let (x, y) = (((r.x - self.scroll.0) * s) as i32, ((r.y - self.scroll.1) * s) as i32 + self.top());
+        let by = if fixed { (0.0, 0.0) } else { self.scroll };
+        let (x, y) = (((r.x - by.0) * s) as i32, ((r.y - by.1) * s) as i32 + self.top());
         Some(Px(x, y, x + (r.w * s) as i32, y + (r.h * s) as i32))
     }
 
@@ -1218,7 +1224,7 @@ impl Browser {
             }
             self.hear(n, false);
         }
-        if !self.loading && self.left == 0 && self.snap.is_some() && self.live.as_ref().map_or(true, |l| l.ready) {
+        if !self.loading && self.left == 0 && self.snap.is_some() && self.live.as_mut().map_or(true, |l| l.ready && !std::mem::replace(&mut l.timed, true)) {
             unsafe { SetTimer(self.hwnd, TIMER_SNAP, 900, null()) };
         }
         self.redraw();
@@ -1548,9 +1554,13 @@ impl Browser {
         c.fill(area, area, v.background, 0.0);
         let s = self.dpi * self.zoom;
         let (ox, oy) = (-self.scroll.0 * s, area.1 as f32 - self.scroll.1 * s);
-        let at = |r: Rect| Px::from(Rect::new(r.x * s + ox, r.y * s + oy, r.w * s, r.h * s));
+        let place = |r: Rect, fixed: bool| {
+            let (ox, oy) = if fixed { (0.0, area.1 as f32) } else { (ox, oy) };
+            Px::from(Rect::new(r.x * s + ox, r.y * s + oy, r.w * s, r.h * s))
+        };
         let Some(gdi) = &mut self.gdi else { return };
-        for Item { r, clip, paint } in &v.items {
+        for Item { r, fixed, clip, paint } in &v.items {
+            let at = |r: Rect| place(r, *fixed);
             let b = at(*r);
             let clip = clip.map_or(area, |k| at(k).and(area));
             if b.and(clip).empty() && !matches!(paint, Paint::Text { .. }) || clip.empty() || b.3 < area.1 || b.1 > h {
@@ -1684,7 +1694,7 @@ impl Browser {
         }
         let s = self.scale();
         let (px, py) = (x as f32 / s + self.scroll.0, (y - self.top()) as f32 / s + self.scroll.1);
-        let l = self.view.as_ref()?.links.iter().rev().find(|l| l.r.contains(px, py))?;
+        let l = self.view.as_ref()?.links.iter().rev().find(|l| self.under(l.r, l.fixed, px, py))?;
         Some(url::join(&self.page.as_ref()?.base, &l.href))
     }
 
@@ -2259,6 +2269,18 @@ unsafe fn rehearse(h: H) -> bool {
                 }
             }
             wait(3000, "")
+        }
+        // Click every button in view, turn the wheel, and picture what that did.
+        "press" => {
+            let spots = with(|b| b.view.as_ref().map(|v| v.controls.iter().filter(|c| b.page.as_ref().map_or(false, |p| p.dom.tag(c.0) == Some("button"))).filter_map(|c| b.control_box(c.0)).collect::<Vec<_>>())).flatten().unwrap_or_default();
+            for p in spots {
+                let l = at((p.0 + p.2) / 2, (p.1 + p.3) / 2);
+                for m in [0x0200, 0x0201, 0x0202] {
+                    SendMessageW(h, m, 0, l);
+                }
+            }
+            SendMessageW(h, 0x020A, (-240i32 as u32 as usize) << 16, 0);
+            wait(2000, "")
         }
         // Three tabs, one opened behind, and one closed.
         "tabs" => {
