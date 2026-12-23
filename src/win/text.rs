@@ -87,6 +87,36 @@ impl Gdi {
         }
     }
 
+    /// Words as a mask, for a page's canvas: width, height, how far down the baseline is, and a byte a pixel.
+    pub fn mask(&mut self, text: &str, f: &Font) -> Option<(usize, usize, f32, Vec<u8>)> {
+        let (w, (up, down)) = (self.width(text, f), self.vertical(f));
+        // Room at the sides for letters that lean out.
+        let pad = (up * 0.3).ceil() as i32 + 2;
+        let (w, h) = (w.ceil() as i32 + 2 * pad, (up + down).ceil() as i32 + 2);
+        if text.is_empty() || w as i64 * h as i64 > 40_000_000 {
+            return None;
+        }
+        unsafe {
+            let info = BITMAPINFO { biSize: 40, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() };
+            let mut bits = null_mut();
+            let dc = CreateCompatibleDC(null_mut());
+            let bmp = CreateDIBSection(dc, &info, 0, &mut bits, null_mut(), 0);
+            if bits.is_null() {
+                DeleteDC(dc);
+                return None;
+            }
+            let old = SelectObject(dc, bmp);
+            self.draw(dc, text, f, Rgba(255, 255, 255, 255), pad, 0, RECT { left: 0, top: 0, right: w, bottom: h });
+            GdiFlush();
+            let px = std::slice::from_raw_parts(bits as *const u32, (w * h) as usize);
+            let out = px.iter().map(|p| (((p & 255) + (p >> 8 & 255) + (p >> 16 & 255)) / 3) as u8).collect();
+            SelectObject(dc, old);
+            DeleteObject(bmp);
+            DeleteDC(dc);
+            Some((w as usize, h as usize, up, out)).map(|m| (m.0, m.1, m.2, m.3))
+        }
+    }
+
     /// Draw on `dc` with the text's top left at (x, y) in screen pixels.
     pub fn draw(&mut self, dc: H, text: &str, f: &Font, c: Rgba, x: i32, y: i32, clip: RECT) {
         let h = self.font(f).0;

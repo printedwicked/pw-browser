@@ -82,7 +82,7 @@ pub struct Stylesheet {
     pub rules: Vec<Rule>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Viewport {
     pub width: f32,
     pub height: f32,

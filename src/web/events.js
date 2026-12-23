@@ -79,7 +79,7 @@ const lists = new WeakMap(), handlers = new WeakMap();
 // The window only sends keys and mouse movement once something listens for them.
 const KEYS = new Set(['keydown', 'keyup', 'keypress']);
 const MOVES = new Set(['mousemove', 'pointermove', 'mouseover', 'mouseout', 'mouseenter', 'mouseleave', 'pointerover', 'pointerout', 'pointerenter', 'pointerleave']);
-const want = (t) => { if (KEYS.has(t)) $.wants(true, false); else if (MOVES.has(t)) $.wants(false, true); };
+const want = (t) => { const k = KEYS.has(t) ? 1 : MOVES.has(t) ? 2 : t === 'wheel' ? 4 : 0; if (k) $.wants(k); };
 const capture = (o) => (typeof o === 'boolean' ? o : !!o?.capture);
 class EventTarget {
   addEventListener(type, f, o) {

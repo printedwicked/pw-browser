@@ -13,6 +13,8 @@ pub struct Cookie {
     /// Seconds since 1970; none lasts for the session.
     pub until: Option<u64>,
     pub secure: bool,
+    /// Kept from the page's scripts.
+    pub hidden: bool,
 }
 
 #[derive(Default, Clone)]
@@ -52,7 +54,7 @@ impl Jar {
         let h = host(from);
         let p = url::split(from).map_or("/", |x| x.2).split(['?', '#']).next().unwrap_or("/");
         let folder = p.rfind('/').filter(|i| *i > 0).map_or("/", |i| &p[..i]);
-        let mut c = Cookie { name: name.trim().into(), value: value.trim().into(), domain: h.clone(), exact: true, path: folder.into(), until: None, secure: false };
+        let mut c = Cookie { name: name.trim().into(), value: value.trim().into(), domain: h.clone(), exact: true, path: folder.into(), until: None, secure: false, hidden: false };
         let mut age = None;
         for a in parts {
             let (k, v) = a.split_once('=').unwrap_or((a, ""));
@@ -70,6 +72,7 @@ impl Jar {
                 "max-age" => age = v.parse::<i64>().ok(),
                 "expires" => c.until = c.until.or(date(v)),
                 "secure" => c.secure = true,
+                "httponly" => c.hidden = true,
                 _ => {}
             }
         }
@@ -89,14 +92,28 @@ impl Jar {
         }
     }
 
+    /// A script's `document.cookie = ...`: it can't make a hidden cookie, or write over one.
+    pub fn set_by_script(&mut self, from: &str, line: &str, now: u64) {
+        let name = line.split('=').next().unwrap_or("").trim();
+        let h = host(from);
+        if !line.to_ascii_lowercase().contains("httponly") && !self.0.iter().any(|c| c.hidden && c.name == name && under(&h, &c.domain)) {
+            self.set(from, line, now);
+        }
+    }
+
     /// What goes in the `Cookie` header, longest path first; empty for none.
     pub fn header(&self, to: &str, now: u64) -> String {
+        self.read(to, now, true)
+    }
+
+    pub fn read(&self, to: &str, now: u64, all: bool) -> String {
         let (h, https) = (host(to), to.starts_with("https:"));
         let p = url::split(to).map_or("", |x| x.2).split(['?', '#']).next().unwrap_or("");
         let p = if p.is_empty() { "/" } else { p };
         let mut v: Vec<&Cookie> = self
             .0
             .iter()
+            .filter(|c| all || !c.hidden)
             .filter(|c| if c.exact { h == c.domain } else { under(&h, &c.domain) })
             .filter(|c| (https || !c.secure) && c.until.map_or(true, |t| t > now))
             .filter(|c| p == c.path || p.strip_prefix(c.path.as_str()).map_or(false, |r| c.path.ends_with('/') || r.starts_with('/')))
@@ -106,7 +123,7 @@ impl Jar {
     }
 
     pub fn to_text(&self) -> String {
-        self.0.iter().map(|c| format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\n", c.name, c.value.replace(['\t', '\n'], " "), c.domain, c.exact as u8, c.path, c.until.map_or("-".into(), |t| t.to_string()), c.secure as u8)).collect()
+        self.0.iter().map(|c| format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", c.name, c.value.replace(['\t', '\n'], " "), c.domain, c.exact as u8, c.path, c.until.map_or("-".into(), |t| t.to_string()), c.secure as u8, c.hidden as u8)).collect()
     }
 
     pub fn from_text(t: &str) -> Jar {
@@ -114,8 +131,10 @@ impl Jar {
             .lines()
             .filter_map(|l| {
                 let p: Vec<&str> = l.split('\t').collect();
+                // Written before scripts ran, a cookie doesn't say if it was hidden: treat it as if it was.
+                let (p, hidden) = if p.len() == 8 { (&p[..7], p[7] == "1") } else { (&p[..], true) };
                 let [name, value, domain, exact, path, until, secure] = p[..] else { return None };
-                Some(Cookie { name: name.into(), value: value.into(), domain: domain.into(), exact: exact == "1", path: path.into(), until: until.parse().ok(), secure: secure == "1" })
+                Some(Cookie { name: name.into(), value: value.into(), domain: domain.into(), exact: exact == "1", path: path.into(), until: until.parse().ok(), secure: secure == "1", hidden })
             })
             .collect())
     }

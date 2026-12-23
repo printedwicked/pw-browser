@@ -592,16 +592,16 @@ const HTMLTemplateElement = make('HTMLTemplateElement', 'template', class extend
 // ---- pictures and media
 const pictures = new Map();
 const loadPicture = (e) => {
-  const u = e.getAttribute('src') || (e.getAttribute('srcset') ?? '').trim().split(/[\s,]/)[0];
+  const u = $.source(e[ID]);
   if (!u || (e._pic === u && !e._st)) return;
   e._pic = u; e._st = 0;
   const known = $.pictureSize(u);
   if (known) { queueMicrotask(() => gotPicture(e, u, known)); return; }
   if (pictures.has(u)) { pictures.get(u).push(e); return; }
   pictures.set(u, [e]);
-  const done = (s) => { const l = pictures.get(u) ?? []; pictures.delete(u); for (const x of l) gotPicture(x, u, s); };
-  request('GET', $.join($.base(), u), {}, null, 3, true).then((r) => done(r.status < 400 ? $.decode(u, r.body) : null)).catch(() => done(null));
+  if (u.startsWith('blob:')) { const b = blobs.get(u); setTimeout(() => arrived(u, b ? $.decode(u, b._b) : null)); } else $.picture(u);
 };
+const arrived = (u, s) => { const l = pictures.get(u) ?? []; pictures.delete(u); for (const e of l) gotPicture(e, u, s); };
 const gotPicture = (e, u, s) => { if (e._pic !== u || e._st) return; e._st = s ? 1 : 2; e._sz = s; fire(e, new Event(s ? 'load' : 'error')); };
 const HTMLImageElement = make('HTMLImageElement', 'img', class extends HTMLElement {
   get complete() { return !this._pic || !!this._st; }

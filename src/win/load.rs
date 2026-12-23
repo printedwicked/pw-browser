@@ -4,6 +4,7 @@ use super::net::{self, Reply};
 use super::{shelf, wire};
 use crate::dom::{Dom, NodeId};
 use crate::{html, url};
+use std::collections::HashMap;
 use std::ops::Add;
 
 pub struct Loaded {
@@ -13,6 +14,9 @@ pub struct Loaded {
     pub title: String,
     pub dom: Dom,
     pub css: String,
+    /// Each style sheet by its address, and the saved redesign, for the page's own scripts to rearrange.
+    pub sheets: HashMap<String, String>,
+    pub look: String,
     /// Video files the page names.
     pub videos: Vec<String>,
 }
@@ -44,7 +48,8 @@ pub fn load(address: &str, mut form: Option<Form>) -> Loaded {
         let mut l = parse(&r.url, text);
         l.videos = videos;
         // A saved redesign goes in last, before anything is drawn.
-        l.css.push_str(&shelf::look(&r.url));
+        l.look = shelf::look(&r.url);
+        l.css.push_str(&l.look);
         match refresh(&l.dom).map(|u| url::join(&l.base, &u)).filter(|u| *u != l.url && u.starts_with("http") && hop < 3) {
             Some(next) => address = next,
             None => return l,
@@ -140,19 +145,29 @@ fn parse(address: &str, text: String) -> Loaded {
             _ => {}
         }
     }
+    let mut sheets = HashMap::new();
     let css: Vec<String> = std::thread::scope(|s| {
         let jobs: Vec<_> = parts
             .into_iter()
             .map(|p| match p {
                 Part::Text(t) => Err(t),
-                Part::Remote(u, media) => Ok(s.spawn(move || sheet(&u, address, 0).map_or(String::new(), |t| if media.trim().is_empty() { t } else { format!("@media {media} {{ {t} }}") }))),
+                Part::Remote(u, media) => Ok(s.spawn(move || {
+                    let t = sheet(&u, address, 0).unwrap_or_default();
+                    let used = if media.trim().is_empty() { t.clone() } else { format!("@media {media} {{ {t} }}") };
+                    (u, t, used)
+                })),
             })
             .collect();
-        jobs.into_iter().map(|j| j.map_or_else(|t| t, |h| h.join().unwrap_or_default())).collect()
+        let mut done = |h: std::thread::ScopedJoinHandle<(String, String, String)>| {
+            let (u, t, used) = h.join().unwrap_or_default();
+            sheets.insert(u, t);
+            used
+        };
+        jobs.into_iter().map(|j| j.map_or_else(|t| t, &mut done)).collect()
     });
     let title = dom.find_tag("title").first().map(|&t| dom.text_content(t).split_whitespace().collect::<Vec<_>>().join(" ")).filter(|t| !t.is_empty());
     let title = title.unwrap_or_else(|| address.to_string());
-    Loaded { url: address.into(), base, title, dom, css: css.join("\n"), videos: vec![] }
+    Loaded { url: address.into(), base, title, dom, css: css.join("\n"), sheets, look: String::new(), videos: vec![] }
 }
 
 /// A stylesheet with its `@import`s written in, two levels deep.

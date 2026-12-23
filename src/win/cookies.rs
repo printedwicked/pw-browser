@@ -72,6 +72,32 @@ pub fn take(from: &str, head: &str) {
     }
 }
 
+/// What a page's script may see of them.
+pub fn for_script(to: &str) -> String {
+    if private::on() {
+        return SECRET.lock().ok().and_then(|s| s.as_ref().map(|j| j.read(to, shelf::now(), false))).unwrap_or_default();
+    }
+    own(|j| j.read(to, shelf::now(), false))
+}
+
+pub fn from_script(from: &str, line: &str) {
+    let now = shelf::now();
+    if private::on() {
+        if let Ok(mut s) = SECRET.lock() {
+            s.get_or_insert_with(Jar::default).set_by_script(from, line, now);
+        }
+        return;
+    }
+    let changed = own(|j| {
+        let before = j.to_text();
+        j.set_by_script(from, line, now);
+        (j.to_text() != before).then(|| j.clone())
+    });
+    if let Some(j) = changed {
+        write(&j);
+    }
+}
+
 /// Leaving private mode.
 pub fn drop_secret() {
     if let Ok(mut s) = SECRET.lock() {

@@ -75,6 +75,8 @@ extern "system" {
     pub fn SetCapture(h: H) -> H;
     pub fn ReleaseCapture() -> i32;
     pub fn GetKeyState(k: i32) -> i16;
+    pub fn GetKeyboardState(s: *mut u8) -> i32;
+    pub fn ToUnicode(k: u32, scan: u32, state: *const u8, out: *mut u16, n: i32, flags: u32) -> i32;
     pub fn SetTimer(h: H, id: usize, ms: u32, f: *const c_void) -> usize;
     pub fn KillTimer(h: H, id: usize) -> i32;
     pub fn SetWindowTextW(h: H, t: *const u16) -> i32;
@@ -201,6 +203,10 @@ extern "system" {
 extern "system" {
     pub fn LocalFree(p: *mut c_void) -> *mut c_void;
     pub fn GetLocalTime(t: *mut u16);
+    pub fn FileTimeToSystemTime(f: *const u64, t: *mut u16) -> i32;
+    pub fn SystemTimeToFileTime(t: *const u16, f: *mut u64) -> i32;
+    pub fn SystemTimeToTzSpecificLocalTime(z: *const c_void, utc: *const u16, local: *mut u16) -> i32;
+    pub fn GetDynamicTimeZoneInformation(z: *mut c_void) -> u32;
 }
 
 #[link(name = "comctl32")]

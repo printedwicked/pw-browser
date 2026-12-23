@@ -81,6 +81,7 @@ pub struct Link {
     pub href: String,
 }
 
+#[derive(Clone)]
 pub struct Page {
     pub items: Vec<Item>,
     pub links: Vec<Link>,
@@ -305,8 +306,7 @@ pub fn layout(dom: &Dom, styles: &Styles, vp: Viewport, metrics: &mut dyn Metric
     let height = items.iter().filter(|i| i.clip.is_none()).map(|i| i.r.y + i.r.h).fold(page_h.min(f.h.max(1.0)), f32::max).min(2_000_000.0);
     let width = items.iter().filter(|i| i.clip.is_none()).map(|i| i.r.x + i.r.w).fold(vp.width, f32::max).min(vp.width * 4.0);
     let (marks, links): (Vec<Link>, Vec<Link>) = f.links.into_iter().partition(|l| l.href.starts_with('\u{2}'));
-    let mut boxes: Vec<(NodeId, Rect)> = marks.into_iter().filter_map(|l| Some((l.href[1..].parse().ok()?, l.r))).collect();
-    boxes.sort_by_key(|b| b.0);
+    let boxes: Vec<(NodeId, Rect)> = marks.into_iter().filter_map(|l| Some((l.href[1..].parse().ok()?, l.r))).collect();
     let (controls, links): (Vec<Link>, Vec<Link>) = links.into_iter().partition(|l| l.href.starts_with('\u{1}'));
     let controls = controls.into_iter().filter_map(|l| Some((l.href[1..].parse().ok()?, l.r))).collect();
     Page { items, links, controls, boxes, anchors: f.anchors, width, height, background: bg(Some(root).filter(|&r| dom.is_element(r))).or(bg(body)).unwrap_or(Rgba(255, 255, 255, 255)) }
@@ -2380,6 +2380,11 @@ pub fn image_source(dom: &Dom, n: NodeId) -> Option<String> {
         Some(s) if !s.starts_with("data:") || lazy.is_none() => Some(s.to_string()),
         _ => lazy.or_else(set).map(str::to_string),
     }
+}
+
+/// The element under a point: the last one drawn there that doesn't let the mouse through.
+pub fn hit(p: &Page, st: &Styles, x: f32, y: f32) -> Option<NodeId> {
+    p.boxes.iter().rev().find(|b| b.1.contains(x, y) && b.0 < st.by_node.len() && st.get(b.0, "pointer-events") != Some("none") && st.get(b.0, "visibility") != Some("hidden")).map(|b| b.0)
 }
 
 /// `url("x")` -> `x`

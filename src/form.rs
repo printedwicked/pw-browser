@@ -66,7 +66,7 @@ fn above(d: &Dom, n: NodeId, tag: &str) -> Option<NodeId> {
 }
 
 fn by_id(d: &Dom, id: &str) -> Option<NodeId> {
-    (0..d.nodes.len()).find(|&n| d.attr(n, "id") == Some(id))
+    d.descendants(Dom::ROOT).into_iter().find(|&n| d.attr(n, "id") == Some(id))
 }
 
 pub fn owner(d: &Dom, n: NodeId) -> Option<NodeId> {
@@ -116,7 +116,7 @@ pub fn tick(d: &mut Dom, n: NodeId) {
 }
 
 fn members(d: &Dom, form: NodeId) -> Vec<NodeId> {
-    (0..d.nodes.len()).filter(|&n| matches!(d.tag(n), Some("input" | "select" | "textarea" | "button")) && owner(d, n) == Some(form)).collect()
+    d.descendants(Dom::ROOT).into_iter().filter(|&n| matches!(d.tag(n), Some("input" | "select" | "textarea" | "button")) && owner(d, n) == Some(form)).collect()
 }
 
 /// The first box that must be filled in and isn't.

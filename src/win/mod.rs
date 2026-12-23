@@ -10,6 +10,7 @@ mod frames;
 pub mod grab;
 mod hello;
 mod inspect;
+mod live;
 mod load;
 mod map;
 mod net;
@@ -51,6 +52,7 @@ const MSG_TYPE: u32 = 0x800B;
 const MSG_CHOOSE: u32 = 0x800C;
 const TIMER_SAID: usize = 4;
 const TIMER_READING: usize = 5;
+const TIMER_STUCK: usize = 6;
 /// Seconds with a page in front of someone before it is remembered.
 const READ: u64 = 30;
 const TIMER_RELAYOUT: usize = 1;
@@ -61,6 +63,8 @@ const STACK: usize = 256 << 20;
 enum News {
     Page(u64, Box<Loaded>),
     Picture(u64, String, Option<Bitmap>),
+    /// From a page's own thread, by its number.
+    Live(u64, crate::web::Tell),
     /// Something to tell the person, at the bottom of the window.
     Said(String),
     /// The archive wants its passphrase before it will save this (address, title).
@@ -76,6 +80,8 @@ enum News {
 struct Entry {
     url: String,
     scroll: f32,
+    /// The running page it belongs to: going back within one doesn't load anything.
+    live: u64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -103,8 +109,9 @@ struct Tab {
     loading: bool,
     left: usize,
     page: Option<Box<Loaded>>,
-    styles: Option<(u32, Styles)>,
+    styles: Option<(u32, Arc<Styles>)>,
     view: Option<Page>,
+    live: Option<live::Live>,
     pictures: HashMap<String, Arc<Bitmap>>,
     scaled: HashMap<(String, usize, usize), Arc<Bitmap>>,
     history: Vec<Entry>,
@@ -142,8 +149,11 @@ struct Browser {
     loading: bool,
     left: usize,
     page: Option<Box<Loaded>>,
-    styles: Option<(u32, Styles)>,
+    styles: Option<(u32, Arc<Styles>)>,
     view: Option<Page>,
+    live: Option<live::Live>,
+    events: u64,
+    clicked: Option<(std::time::Instant, i32, i32)>,
     pictures: HashMap<String, Arc<Bitmap>>,
     scaled: HashMap<(String, usize, usize), Arc<Bitmap>>,
     gdi: Option<Gdi>,
@@ -250,6 +260,9 @@ pub fn run(address: Option<&str>, snap: Option<&str>) {
                 page: None,
                 styles: None,
                 view: None,
+                live: None,
+                events: 0,
+                clicked: None,
                 pictures: HashMap::new(),
                 scaled: HashMap::new(),
                 gdi: None,
@@ -322,6 +335,7 @@ pub fn run(address: Option<&str>, snap: Option<&str>) {
     }
 }
 
+const OFF: &str = "Nothing happened: that needs a script this page isn't running.";
 const BG: Rgba = Rgba(28, 25, 21, 255);
 const FIELD: Rgba = Rgba(46, 42, 38, 255);
 const BRASS: Rgba = Rgba(217, 179, 106, 255);
@@ -433,6 +447,7 @@ impl Browser {
             self.open("about:private");
         } else {
             cookies::drop_secret();
+            live::drop_secret();
             let (tabs, front) = self.aside.take().unwrap_or((vec![Tab::default()], 0));
             self.tabs = tabs;
             self.unpark(front);
@@ -456,7 +471,11 @@ impl Browser {
         let (px, py) = (x as f32 / s + self.scroll.0, (y - self.top()) as f32 / s + self.scroll.1);
         let p = self.page.as_ref()?;
         let hit = |i: &&layout::Item| i.r.contains(px, py) && i.clip.map_or(true, |c| c.contains(px, py)) && i.r.w > 24.0 && i.r.h > 24.0;
-        self.view.as_ref()?.items.iter().rev().filter(hit).find_map(|i| if let Paint::Image { src, .. } = &i.paint { Some(url::join(&p.base, src)) } else { None })
+        self.view.as_ref()?.items.iter().rev().filter(hit).find_map(|i| match &i.paint {
+            // A canvas takes its own drags.
+            Paint::Image { src, .. } if !src.starts_with("canvas:") => Some(url::join(&p.base, src)),
+            _ => None,
+        })
     }
 
     /// Do something slow off the window's thread. What it returns is said at the bottom of the window.
@@ -606,6 +625,12 @@ impl Browser {
                 }
                 self.say("Asking PW Archive for the video...".into());
                 self.archive_as(from, title, None, "media");
+            }
+            9 => {
+                let on = live::flip(&from);
+                self.remember();
+                self.start();
+                self.say(if on { "Scripts are on for this site." } else { "Scripts are off for this site." }.into());
             }
             100.. if n < 1000 => {
                 let all = bench::blanks();
@@ -796,6 +821,7 @@ impl Browser {
             page: self.page.take(),
             styles: self.styles.take(),
             view: self.view.take(),
+            live: self.live.take(),
             pictures: std::mem::take(&mut self.pictures),
             scaled: std::mem::take(&mut self.scaled),
             history: std::mem::take(&mut self.history),
@@ -810,7 +836,7 @@ impl Browser {
     fn unpark(&mut self, i: usize) {
         self.front = i.min(self.tabs.len() - 1);
         let t = std::mem::take(&mut self.tabs[self.front]);
-        (self.ticket, self.loading, self.left, self.page, self.styles, self.view) = (t.ticket, t.loading, t.left, t.page, t.styles, t.view);
+        (self.ticket, self.loading, self.left, self.page, self.styles, self.view, self.live) = (t.ticket, t.loading, t.left, t.page, t.styles, t.view, t.live);
         (self.pictures, self.scaled, self.history, self.at, self.scroll, self.goto) = (t.pictures, t.scaled, t.history, t.at, t.scroll, t.goto);
     }
 
@@ -836,9 +862,11 @@ impl Browser {
     fn to_tab(&mut self, i: usize) {
         if i < self.tabs.len() && i != self.front {
             self.stop_typing();
+            self.live_shown(false);
             self.remember();
             self.park();
             self.unpark(i);
+            self.live_shown(true);
             self.refresh_front();
         }
     }
@@ -848,6 +876,7 @@ impl Browser {
         self.stop_typing();
         self.remember();
         let from = self.front;
+        self.live_shown(behind);
         self.park();
         self.tabs.insert(from + 1, Tab::default());
         self.unpark(from + 1);
@@ -876,6 +905,7 @@ impl Browser {
             self.tabs.push(Tab::default());
         }
         self.unpark(if i < front || front >= self.tabs.len() { front.saturating_sub(1) } else { front });
+        self.live_shown(true);
         if none {
             self.open(if private::on() { "about:private" } else { "about:home" });
         }
@@ -989,14 +1019,14 @@ impl Browser {
             },
             "submit" | "image" => match form::owner(d, n) {
                 Some(f) => self.send_form(f, Some(n)),
-                None => self.say("That button needs a script, which this browser can't run yet.".into()),
+                None => self.say(OFF.into()),
             },
             "reset" => {
                 self.remember();
                 self.start();
             }
             "file" => self.say("Attaching files isn't built yet.".into()),
-            _ => self.say("That button needs a script, which this browser can't run yet.".into()),
+            _ => self.say(OFF.into()),
         }
     }
 
@@ -1017,7 +1047,7 @@ impl Browser {
         }
         let secret = p.url.starts_with("http:") && p.dom.find_tag("input").iter().any(|&n| form::kind(&p.dom, n) == "password" && form::owner(&p.dom, n) == Some(f));
         let Some(s) = form::send(&p.dom, f, by, &p.base, &p.url) else {
-            return self.say("That form needs a script, which this browser can't run yet.".into());
+            return self.say(OFF.into());
         };
         // Away from the open web a password on plain http is one his VPN already covers.
         if secret && !["127.", "10.", "100.", "192.168.", "localhost"].iter().any(|a| crate::jar::host(&p.url).starts_with(a)) && !crate::jar::host(&p.url).ends_with(".vpn") {
@@ -1043,9 +1073,12 @@ impl Browser {
         if let Some(p) = &mut self.page {
             if form::value(&p.dom, n) != t {
                 form::set_attr(&mut p.dom, n, "value", Some(&t));
-                self.restyle_page();
+                if !self.tell_page("input", n, Some(t), 0) {
+                    self.restyle_page();
+                }
             }
         }
+        self.tell_page("blur", n, None, 0);
         // Closed later: this may be running inside one of its own messages.
         unsafe { PostMessageW(h, 0x0010, 0, 0) };
     }
@@ -1082,6 +1115,7 @@ impl Browser {
                 let name = url::decode(name);
                 self.remember();
                 self.push(&address);
+                self.same_page(&address);
                 self.jump(&name);
                 self.show_address();
                 return self.redraw();
@@ -1098,7 +1132,7 @@ impl Browser {
             self.history.truncate(self.at + 1);
             self.at += 1;
         }
-        self.history.push(Entry { url: address.to_string(), scroll: 0.0 });
+        self.history.push(Entry { url: address.to_string(), scroll: 0.0, live: 0 });
         self.at = self.history.len() - 1;
     }
 
@@ -1117,6 +1151,17 @@ impl Browser {
         self.stop_typing();
         self.remember();
         self.at = to as usize;
+        let e = self.history[self.at].clone();
+        if self.live.as_ref().is_some_and(|l| l.id == e.live) {
+            if let Some(p) = &mut self.page {
+                p.url = e.url.clone();
+            }
+            self.same_page(&e.url);
+            self.scroll.1 = e.scroll;
+            self.clamp();
+            self.show_address();
+            return self.redraw();
+        }
         self.start();
     }
 
@@ -1151,7 +1196,17 @@ impl Browser {
                 News::Page(id, _) | News::Picture(id, ..) => *id,
                 _ => self.ticket,
             };
-            let behind = if id == self.ticket { None } else { self.tabs.iter().position(|t| t.ticket == id && id != 0) };
+            let live = if let News::Live(id, _) = &n { Some(*id) } else { None };
+            let behind = match live {
+                Some(l) if self.live.as_ref().is_some_and(|x| x.id == l) => None,
+                // From a page that's gone, or a tab set aside.
+                Some(l) => match self.tabs.iter().position(|t| t.live.as_ref().is_some_and(|x| x.id == l)) {
+                    None => continue,
+                    i => i,
+                },
+                None if id == self.ticket => None,
+                None => self.tabs.iter().position(|t| t.ticket == id && id != 0),
+            };
             if let Some(i) = behind {
                 let front = self.front;
                 self.park();
@@ -1163,7 +1218,7 @@ impl Browser {
             }
             self.hear(n, false);
         }
-        if !self.loading && self.left == 0 && self.snap.is_some() {
+        if !self.loading && self.left == 0 && self.snap.is_some() && self.live.as_ref().map_or(true, |l| l.ready) {
             unsafe { SetTimer(self.hwnd, TIMER_SNAP, 900, null()) };
         }
         self.redraw();
@@ -1190,6 +1245,13 @@ impl Browser {
                         private::visit(url::without_fragment(&p.url), &p.title, 0);
                     }
                     self.page = Some(p);
+                    let scripts = self.scripted();
+                    if let Some(p) = self.page.as_mut().filter(|_| scripts) {
+                        // Written for browsers that don't run scripts.
+                        for n in p.dom.find_tag("noscript") {
+                            p.dom.nodes[n].children.clear();
+                        }
+                    }
                     self.scroll = (0.0, self.history[self.at].scroll);
                     self.relayout();
                     if let Some(g) = self.goto.take() {
@@ -1198,8 +1260,13 @@ impl Browser {
                             self.goto = Some(g);
                         }
                     }
-                    self.fetch_pictures();
+                    // A running page fetches its own pictures.
+                    self.enliven();
+                    if self.live.is_none() {
+                        self.fetch_pictures();
+                    }
                     if behind {
+                        self.live_shown(false);
                         return;
                     }
                     self.show_address();
@@ -1218,6 +1285,7 @@ impl Browser {
                         unsafe { PostMessageW(self.hwnd, MSG_INSPECT, 1, 0) };
                     }
                 }
+                News::Live(_, t) => self.live_news(t, behind),
                 News::Said(s) => self.say(s),
                 News::Go(a) => self.open(&a),
                 News::Relief(s, p) => {
@@ -1281,6 +1349,7 @@ impl Browser {
 
     /// Work out styles (when the width changed) and positions for the page.
     fn relayout(&mut self) {
+        self.rescale();
         let Some(p) = &self.page else { return };
         let (vp, scale) = (self.viewport(), self.scale());
         let key = vp.width.round() as u32;
@@ -1290,7 +1359,7 @@ impl Browser {
             std::thread::Builder::new()
                 .stack_size(STACK)
                 .spawn_scoped(s, || {
-                    let st = ready.map(|r| r.1).unwrap_or_else(|| style::compute(&p.dom, &p.css, vp));
+                    let st = ready.map(|r| r.1).unwrap_or_else(|| Arc::new(style::compute(&p.dom, &p.css, vp)));
                     let v = layout::layout(&p.dom, &st, vp, &mut Gdi::new(scale, sizes));
                     (st, v)
                 })
@@ -1465,6 +1534,7 @@ impl Browser {
             self.paint_bar(&mut c, dc);
             GdiFlush();
             BitBlt(target, 0, 0, w, h, dc, 0, 0, 0x00CC_0020);
+            self.after_paint();
         }
     }
 
@@ -1497,7 +1567,7 @@ impl Browser {
                     if fw == 0 || fh == 0 || fw * fh > 40_000_000 {
                         continue;
                     }
-                    let img = self.scaled.entry((src.clone(), fw, fh)).or_insert_with(|| Arc::new(raster::scale(pic, fw, fh)));
+                    let img = if (pic.w, pic.h) == (fw, fh) { pic } else { self.scaled.entry((src.clone(), fw, fh)).or_insert_with(|| Arc::new(raster::scale(pic, fw, fh))) };
                     c.picture(img, f.0, f.1, if *fit == layout::Fit::Contain { f } else { b }, clip, radius * s);
                 }
                 Paint::Text { text, font, color, underline, strike } => {
@@ -1641,6 +1711,7 @@ impl Browser {
                 return;
             }
         }
+        self.live_move(x, y);
         let hit = |b: Px| x >= b.0 && x < b.2 && y >= b.1 && y < b.3;
         let hot = [Hot::Back, Hot::Forward, Hot::Reload, Hot::Home, Hot::Save, Hot::Video, Hot::Map, Hot::Claude, Hot::Inspect].into_iter().find(|b| hit(self.button(*b)));
         let hot = hot.or((0..self.tabs.len()).find(|&i| hit(self.tab_box(i))).map(|i| if hit(self.shut_box(i)) { Hot::Shut(i) } else { Hot::Tab(i) })).or(hit(self.plus_box()).then_some(Hot::NewTab));
@@ -1649,7 +1720,7 @@ impl Browser {
         let over = self.control_at(x, y);
         let text = over.map_or(false, |n| self.page.as_ref().map_or(false, |p| form::typed(&p.dom, n)));
         // A beam over boxes, a hand over links and buttons.
-        let shape = if text { 32513 } else if link.is_some() || over.is_some() { 32649 } else { 32512 };
+        let shape = if text { 32513 } else if link.is_some() || over.is_some() || self.handy(x, y) { 32649 } else { 32512 };
         unsafe { SetCursor(LoadCursorW(null_mut(), shape as *const u16)) };
         if hot != self.hot || link != self.link {
             self.hot = hot;
@@ -1712,7 +1783,10 @@ impl Browser {
                 if x >= self.size.0 - self.px(12.0) && y > self.top() {
                     let page = self.viewport().height * 0.9;
                     let up = self.thumb().map_or(false, |t| y < t.1);
-                    self.scroll_by(0.0, if up { -page } else { page });
+                    return self.scroll_by(0.0, if up { -page } else { page });
+                }
+                if self.live_down(x, y) {
+                    return;
                 }
                 self.press = self.link_at(x, y);
                 self.held = self.control_at(x, y);
@@ -1745,10 +1819,14 @@ impl Browser {
         }
         if let Some((src, _, _, true)) = self.lift.take() {
             unsafe { ReleaseCapture() };
+            self.live_drop();
             if self.in_dock(x, y) {
                 self.relieve(src);
             }
             return self.redraw();
+        }
+        if self.live_up(x, y) {
+            return;
         }
         let link = self.link_at(x, y);
         let held = self.held.take();
@@ -1761,10 +1839,9 @@ impl Browser {
     }
 
     /// Returns true when the key was used.
-    fn key(&mut self, k: usize, alt: bool) -> bool {
+    fn key(&mut self, k: usize, alt: bool, again: bool) -> bool {
         let ctrl = unsafe { GetKeyState(0x11) } < 0;
         let shift = unsafe { GetKeyState(0x10) } < 0;
-        let page = self.viewport().height * 0.9;
         match (k, ctrl, alt) {
             (0x54, true, _) if shift => {
                 if let Some(u) = self.shut.pop() {
@@ -1802,16 +1879,27 @@ impl Browser {
             (0xBB | 0x6B, true, _) => self.set_zoom(self.zoom * 1.1),
             (0xBD | 0x6D, true, _) => self.set_zoom(self.zoom / 1.1),
             (0x30 | 0x60, true, _) => self.set_zoom(1.0),
-            (0x26, false, false) => self.scroll_by(0.0, -60.0),
-            (0x28, false, false) => self.scroll_by(0.0, 60.0),
-            (0x25, false, false) => self.scroll_by(-60.0, 0.0),
-            (0x27, false, false) => self.scroll_by(60.0, 0.0),
-            (0x20, ..) => self.scroll_by(0.0, if shift { -page } else { page }),
-            (0x21, ..) => self.scroll_by(0.0, -page),
-            (0x22, ..) => self.scroll_by(0.0, page),
-            (0x24, ..) => self.scroll_by(0.0, -1e9),
-            (0x23, ..) => self.scroll_by(0.0, 1e9),
-            (0x08, ..) => self.step(-1),
+            (0x1B, ..) if self.stop_script() => {}
+            _ if !alt && self.live_key(k, false, again) => {}
+            (_, true, _) | (_, _, true) => return false,
+            _ => return self.scroll_key(k, shift),
+        }
+        true
+    }
+
+    fn scroll_key(&mut self, k: usize, shift: bool) -> bool {
+        let page = self.viewport().height * 0.9;
+        match k {
+            0x26 => self.scroll_by(0.0, -60.0),
+            0x28 => self.scroll_by(0.0, 60.0),
+            0x25 => self.scroll_by(-60.0, 0.0),
+            0x27 => self.scroll_by(60.0, 0.0),
+            0x20 => self.scroll_by(0.0, if shift { -page } else { page }),
+            0x21 => self.scroll_by(0.0, -page),
+            0x22 => self.scroll_by(0.0, page),
+            0x24 => self.scroll_by(0.0, -1e9),
+            0x23 => self.scroll_by(0.0, 1e9),
+            0x08 => self.step(-1),
             _ => return false,
         }
         true
@@ -1988,15 +2076,30 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
                 } else if w & 4 != 0 {
                     b.scroll_by(-d * 100.0, 0.0)
                 } else {
-                    b.scroll_by(0.0, -d * 100.0)
+                    if !b.live_wheel(-d * 100.0) {
+                        b.scroll_by(0.0, -d * 100.0)
+                    }
                 }
             });
             return 0;
         }
         0x0100 | 0x0104 => {
-            if with(|b| b.key(w, m == 0x0104)).unwrap_or(false) {
+            if with(|b| b.key(w, m == 0x0104, l >> 30 & 1 == 1)).unwrap_or(false) {
                 return 0;
             }
+        }
+        0x0101 => {
+            with(|b| b.live_key(w, true, false));
+        }
+        // Something was typed in a box over the page
+        0x0111 if w >> 16 == 0x300 => {
+            with(|b| {
+                if let Some((n, _)) = b.typing.filter(|t| t.1 as isize == l) {
+                    let t = unsafe { words_in(l as H) };
+                    b.tell_page("input", n, Some(t), 0);
+                }
+            });
+            return 0;
         }
         // Colours of the address bar
         0x0133 => {
@@ -2072,6 +2175,8 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
                     }
                     b.redraw();
                 });
+            } else if w == TIMER_STUCK {
+                with(|b| b.stuck());
             } else if w == TIMER_SAID {
                 with(|b| {
                     b.said.clear();
@@ -2221,7 +2326,10 @@ unsafe fn type_in(main: H, n: usize) {
     }
     SendMessageW(e, 0xC5, most.unwrap_or(1 << 20), 0);
     BOX.with(|b| b.set(SetWindowLongPtrW(e, -4, type_box as *const () as isize)));
-    with(|b| b.typing = Some((n, e)));
+    with(|b| {
+        b.typing = Some((n, e));
+        b.tell_page("focus", n, None, 0)
+    });
     SetFocus(e);
     SendMessageW(e, 0xB1, 0, -1);
 }
@@ -2231,9 +2339,17 @@ unsafe fn typed(main: H, what: usize, e: H) {
     if h != e {
         return;
     }
+    if what == 1 && with(|b| b.tell_page("keydown", n, None, 0x0D)).unwrap_or(false) {
+        with(|b| b.tell_page("keyup", n, None, 0x0D));
+        return;
+    }
     if what == 2 {
         // Leave it as it was.
-        with(|b| b.typing = None);
+        with(|b| {
+            b.typing = None;
+            b.tell_page("keydown", n, None, 0x1B);
+            b.tell_page("blur", n, None, 0)
+        });
         DestroyWindow(e);
         SetFocus(main);
         return;
@@ -2265,6 +2381,10 @@ unsafe extern "system" fn type_box(h: H, m: u32, w: usize, l: isize) -> isize {
         PostMessageW(GetParent(h), MSG_TYPED, what, h as isize);
         0
     };
+    // The page hears about keys typed here too; what they do to the box is settled here.
+    if matches!(m, 0x0100 | 0x0101) && !matches!(w, 0x0D | 0x1B) {
+        with(|b| if let Some((n, _)) = b.typing.filter(|t| t.1 == h) { b.tell_page(if m == 0x0100 { "keydown" } else { "keyup" }, n, None, w); });
+    }
     match (m, w) {
         (0x0100, 0x0D) if !many => return tell(1),
         (0x0100, 0x1B) => return tell(2),
@@ -2313,6 +2433,9 @@ unsafe fn choose(main: H, n: usize) {
     DestroyMenu(m);
     if pick > 0 {
         with(|b| {
+            if b.tell_page("chose", n, None, pick as usize - 1) {
+                return;
+            }
             if let Some(p) = &mut b.page {
                 if let Some(&o) = form::options(&p.dom, n).get(pick as usize - 1) {
                     form::choose(&mut p.dom, n, o);
@@ -2333,6 +2456,7 @@ unsafe fn menu(h: H, videos: bool) {
     };
     let line = || AppendMenuW(m, 0x0800, 0, null());
     let secret = private::on();
+    let scripts = with(|b| live::allowed(&b.here())).unwrap_or(true);
     if videos {
         for (i, v) in films.iter().take(20).enumerate() {
             add(1000 + i, &format!("{}   ({})", bench::tidy_name(v), url::split(v).map_or("", |x| x.1)));
@@ -2376,6 +2500,7 @@ unsafe fn menu(h: H, videos: bool) {
             if link {
                 add(8, "Open link in a new tab");
             }
+            add(9, if scripts { "Turn scripts off for this site" } else { "Turn scripts on for this site" });
             add(3, if link { "Open link in my other browser" } else { "Open page in my other browser" });
         }
     }

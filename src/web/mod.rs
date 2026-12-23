@@ -45,20 +45,26 @@ pub trait Outside: Send + Sync {
     fn letters(&self, _text: &str, _font: &layout::Font) -> Option<(usize, usize, f32, Vec<u8>)> { None }
 }
 pub enum Tell {
-    Dom(Box<Dom>, Option<String>), Canvas(NodeId, Arc<Bitmap>), Title(String), Go(String, bool), NewTab(String), Url(String, bool), Step(i32), Scroll(f32, f32),
+    /// The document, its style if that changed, and both worked out for a window this size.
+    Page(Box<Shot>),
+    Picture(String, Arc<Bitmap>), Canvas(NodeId, Arc<Bitmap>), Title(String), Go(String, bool), NewTab(String), Url(String, bool), Step(i32), Scroll(f32, f32),
     /// level, words
     Log(String, String),
     /// The page has finished with an event; the window needn't step in.
-    Done(u64),
+    Done(u64, bool),
     Focus(NodeId), Blur, Choose(NodeId), Submit(NodeId, Option<NodeId>), Value(NodeId, String),
-    /// The page listens for: keys, mouse movement.
-    Wants(bool, bool),
+    /// The page listens for: 1 keys, 2 mouse movement, 4 the wheel.
+    Wants(u8),
+    /// A file the page made, to keep: name and contents.
+    Save(String, Vec<u8>),
     Ready,
 }
+/// A page ready to draw.
+pub struct Shot { pub dom: Dom, pub css: Option<String>, pub styles: Arc<Styles>, pub view: layout::Page, pub for_view: Viewport }
 #[derive(Debug, Clone, Default)]
 pub struct Ev { pub id: u64, pub kind: &'static str, pub node: NodeId, pub x: f32, pub y: f32, pub key: String, pub code: String, pub button: i32, /// 1 shift, 2 ctrl, 4 alt, 8 repeat
     pub mods: u8, pub value: Option<String> }
-pub enum Ask { Event(Ev), Reply(u32, Result<Resp, String>), Picture(String, Option<Bitmap>), Painted(u32), Size(f32, f32), Scrolled(f32, f32), Shown(bool), Hash(String), Stop }
+pub enum Ask { Event(Ev), Reply(u32, Result<Resp, String>), Picture(String, Option<Bitmap>), Painted, Size(f32, f32), Scrolled(f32, f32), Shown(bool), Hash(String), Stop }
 
 /// A running page, as the window holds it. Dropping it stops the page.
 pub struct Handle { pub tx: Sender<Ask>, stop: Arc<AtomicU8> }
@@ -93,9 +99,9 @@ pub fn start(s: Start, out: Arc<dyn Outside>) -> Option<Handle> {
 pub struct Web {
     pub dom: Dom, out: Arc<dyn Outside>, tx: Sender<Ask>, pub url: String, pub base: String, view: Viewport, scroll: (f32, f32),
     dirty: bool, css_dirty: bool, stale: bool, css: String, sheets: HashMap<String, String>, extra: HashMap<NodeId, String>, look: String,
-    styles: Option<Styles>, boxes: HashMap<NodeId, Rect>, size: (f32, f32), sizes: Arc<HashMap<String, (f32, f32)>>, pub pictures: HashMap<String, Arc<Bitmap>>, metrics: Option<Box<dyn Metrics>>,
+    styles: Option<Arc<Styles>>, boxes: HashMap<NodeId, Rect>, page: Option<layout::Page>, size: (f32, f32), cost: u32, asked: std::collections::HashSet<String>, queue: Arc<std::sync::Mutex<(Vec<String>, u32)>>, sizes: Arc<HashMap<String, (f32, f32)>>, pub pictures: HashMap<String, Arc<Bitmap>>, metrics: Option<Box<dyn Metrics>>,
     timers: BinaryHeap<std::cmp::Reverse<(Instant, u32)>>, dead: std::collections::HashSet<u32>, frame: bool, next: u32, flying: u32, wanted: bool,
-    pads: HashMap<NodeId, Pad>, hook: Val, saved: Option<(String, String)>, modules: HashMap<String, String>, wants: (bool, bool), dark: bool,
+    pads: HashMap<NodeId, Pad>, hook: Val, saved: Option<(String, String)>, modules: HashMap<String, String>, wants: u8, dark: bool,
 }
 impl Host for Web {
     fn module(&mut self, name: &str, from: &str) -> Result<(String, Option<String>), String> {
@@ -194,7 +200,8 @@ impl Web {
                 Some("link") if self.dom.attr(n, "rel").unwrap_or("").to_ascii_lowercase().split_whitespace().any(|r| r == "stylesheet") && self.dom.attr(n, "disabled").is_none() => match self.dom.attr(n, "href").and_then(|h| self.sheets.get(&url::join(&self.base, h))) { Some(t) => t.clone(), None => continue },
                 _ => continue,
             };
-            match self.dom.attr(n, "media").filter(|m| !m.trim().is_empty() && !m.eq_ignore_ascii_case("all")) { Some(m) => all.push_str(&format!("@media {m} {{ {text} }}\n")), None => { all.push_str(&text); all.push('\n') } }
+            // Sheets loaded lazily say media="print" and swap it when they arrive, which they have.
+            match self.dom.attr(n, "media").filter(|m| !m.trim().is_empty() && !m.eq_ignore_ascii_case("all") && self.dom.attr(n, "onload").is_none()) { Some(m) => all.push_str(&format!("@media {m} {{ {text} }}\n")), None => { all.push_str(&text); all.push('\n') } }
         }
         if let Some(x) = self.extra.get(&Dom::ROOT) { all.push_str(x); }
         all.push_str(&self.look);
@@ -207,14 +214,37 @@ impl Web {
         self.css();
         if !self.stale && self.styles.is_some() { return; }
         self.stale = false;
+        let clock = Instant::now();
         let st = style::compute(&self.dom, &self.css, self.view);
         let mut m = self.metrics.take().unwrap_or_else(|| self.out.metrics(self.sizes.clone()));
         let p = layout::layout(&self.dom, &st, self.view, m.as_mut());
         self.metrics = Some(m);
         self.boxes.clear();
-        for (n, r) in p.boxes { join(&mut self.boxes, n, r); }
+        for (n, r) in &p.boxes { join(&mut self.boxes, *n, *r); }
         self.size = (p.width, p.height);
-        self.styles = Some(st);
+        let shown: Vec<String> = p.items.iter().filter_map(|i| if let layout::Paint::Image { src, .. } = &i.paint { Some(src.clone()) } else { None }).collect();
+        self.page = Some(p);
+        self.styles = Some(Arc::new(st));
+        self.cost = clock.elapsed().as_millis() as u32;
+        self.get_pictures(shown);
+    }
+    /// Fetch pictures not asked for yet, eight at a time.
+    fn get_pictures(&mut self, list: Vec<String>) {
+        let new: Vec<String> = list.into_iter().filter(|s| !s.starts_with("canvas:") && !s.is_empty() && !self.pictures.contains_key(s) && self.asked.len() < 2000 && self.asked.insert(s.clone())).collect();
+        if new.is_empty() { return; }
+        let Ok(mut q) = self.queue.lock() else { return };
+        q.0.splice(0..0, new.into_iter().rev());
+        while q.1 < 8 && (q.1 as usize) < q.0.len() {
+            q.1 += 1;
+            let (queue, out, tx, base, page) = (self.queue.clone(), self.out.clone(), self.tx.clone(), self.base.clone(), self.url.clone());
+            let ok = std::thread::Builder::new().name("pictures".into()).spawn(move || loop {
+                let src = { let Ok(mut q) = queue.lock() else { return }; match q.0.pop() { Some(s) => s, None => { q.1 -= 1; return; } } };
+                let r = guarded(&*out, "GET", &url::join(&base, &src), "", vec![], 3, true, &page);
+                let p = r.ok().filter(|r| r.status < 400).and_then(|r| out.picture(&r.body));
+                if tx.send(Ask::Picture(src, p)).is_err() { return; }
+            }).is_ok();
+            if !ok { q.1 -= 1; break; }
+        }
     }
     fn rect(&mut self, n: NodeId) -> Option<Rect> {
         self.measure();
@@ -295,7 +325,7 @@ const NATIVES: &[(&str, u32, F, i32)] = &[
     ("order", 2, |v, a| { let (x, y) = (node(v, a, 0), node(v, a, 1)); let w = web(v); let path = |mut n: NodeId| { let mut p = vec![n]; while let Some(q) = w.dom.nodes[n].parent { p.push(q); n = q; } p.reverse(); p }; let (p, q) = (path(x), path(y)); if p[0] != q[0] { return Ok(Num(1.0 + 32.0 + 4.0)); } let k = p.iter().zip(&q).take_while(|(a, b)| a == b).count(); Ok(Num(if k == p.len() && k == q.len() { 0.0 } else if k == p.len() { 20.0 } else if k == q.len() { 10.0 } else { let c = &w.dom.nodes[p[k - 1]].children; if c.iter().position(|&n| n == p[k]) < c.iter().position(|&n| n == q[k]) { 4.0 } else { 2.0 } })) }, 0),
     // ---- style and position
     ("rect", 1, |v, a| { let n = node(v, a, 0); Ok(match web(v).rect(n) { Some(r) => v.array(vec![Num(r.x as f64), Num(r.y as f64), Num(r.w as f64), Num(r.h as f64)]), None => Null }) }, 0),
-    ("hitAt", 2, |v, a| { let (x, y) = (num(v, a, 0), num(v, a, 1)); let w = web(v); w.measure(); let mut best = None; for n in w.dom.descendants(Dom::ROOT) { if w.boxes.get(&n).is_some_and(|r| r.contains(x, y)) { best = Some(n); } } Ok(id(best)) }, 0),
+    ("hitAt", 2, |v, a| { let (x, y) = (num(v, a, 0), num(v, a, 1)); let w = web(v); w.measure(); let best = match (&w.page, &w.styles) { (Some(p), Some(s)) => layout::hit(p, s, x, y), _ => None }; Ok(id(best)) }, 0),
     ("computed", 2, |v, a| {
         let n = node(v, a, 0);
         let p = text(v, a, 1)?;
@@ -362,7 +392,10 @@ const NATIVES: &[(&str, u32, F, i32)] = &[
         web(v).out.tell(t);
         Ok(Undef)
     }, 0),
-    ("wants", 2, |v, a| { let (k, m) = (v.arg(a, 0) == Bool(true), v.arg(a, 1) == Bool(true)); let w = web(v); let new = (w.wants.0 || k, w.wants.1 || m); if new != w.wants { w.wants = new; w.out.tell(Tell::Wants(new.0, new.1)); } Ok(Undef) }, 0),
+    ("wants", 1, |v, a| { let k = num(v, a, 0) as u8; let w = web(v); if w.wants | k != w.wants { w.wants |= k; w.out.tell(Tell::Wants(w.wants)); } Ok(Undef) }, 0),
+    ("save", 2, |v, a| { let s = text(v, a, 0)?; let x = v.arg(a, 1); let b = v.bytes_of(x).unwrap_or_default(); web(v).out.tell(Tell::Save(s, b)); Ok(Undef) }, 0),
+    ("picture", 1, |v, a| { let s = text(v, a, 0)?; web(v).get_pictures(vec![s]); Ok(Undef) }, 0),
+    ("source", 1, |v, a| { let n = node(v, a, 0); let s = layout::image_source(&web(v).dom, n); Ok(match s { Some(s) => v.text(&s), None => Null }) }, 0),
     ("dialog", 3, |v, a| { let (k, t, d) = (text(v, a, 0)?, text(v, a, 1)?, text(v, a, 2)?); let r = web(v).out.clone().dialog(&k, &t, &d); Ok(match r { Some(s) => v.text(&s), None => Null }) }, 0),
     ("log", 2, |v, a| { let k = text(v, a, 0)?; let mut l = vec![]; for i in 1..a.n { let x = v.arg(a, i); l.push(v.show(x, 0)); } web(v).out.tell(Tell::Log(k, l.join(" "))); Ok(Undef) }, 0),
     ("why", 1, |v, a| { let x = v.arg(a, 0); let s = v.describe(x); Ok(v.text(&s)) }, 0),
@@ -491,7 +524,7 @@ fn guarded(out: &dyn Outside, method: &str, u: &str, headers: &str, body: Vec<u8
     Ok(Resp { headers, ..r })
 }
 impl Web {
-    fn add_picture(&mut self, k: String, p: Bitmap) { Arc::make_mut(&mut self.sizes).insert(k.clone(), (p.w as f32, p.h as f32)); self.metrics = None; self.pictures.insert(k, Arc::new(p)); self.stale = true; }
+    fn add_picture(&mut self, k: String, p: Bitmap) { Arc::make_mut(&mut self.sizes).insert(k.clone(), (p.w as f32, p.h as f32)); self.metrics = None; let p = Arc::new(p); if !k.starts_with("bitmap:") { self.out.tell(Tell::Picture(k.clone(), p.clone())); self.stale = true; self.dirty = true; } self.pictures.insert(k, p); }
 }
 
 /// Send the window what changed.
@@ -500,10 +533,12 @@ fn flush(v: &mut Vm) {
     let had = w.css_dirty;
     w.css();
     if w.dirty {
-        w.dirty = false;
-        w.wanted = true;
-        // Loose nodes stay behind: the window only draws what is in the page.
-        w.out.tell(Tell::Dom(Box::new(w.dom.clone()), had.then(|| w.css.clone())));
+        w.measure();
+        if let (Some(styles), Some(view)) = (w.styles.clone(), w.page.clone()) {
+            w.dirty = false;
+            w.wanted = true;
+            w.out.tell(Tell::Page(Box::new(Shot { dom: w.dom.clone(), css: had.then(|| w.css.clone()), styles, view, for_view: w.view })));
+        }
     }
     let mut drawn = vec![];
     for (n, p) in &mut w.pads { if p.changed { p.changed = false; drawn.push((*n, Arc::new(p.pic.clone()))); } }
@@ -511,7 +546,7 @@ fn flush(v: &mut Vm) {
     if let Some((o, s)) = w.saved.take() { w.out.store(&o, &s); }
 }
 
-struct Page { vm: Vm, stop: Arc<AtomicU8>, shown: bool, cost: u32, last: Instant, sent: Instant }
+struct Page { vm: Vm, stop: Arc<AtomicU8>, shown: bool, last: Instant, sent: Instant }
 impl Page {
     fn run(s: Start, out: Arc<dyn Outside>, tx: Sender<Ask>, rx: Receiver<Ask>, stop: Arc<AtomicU8>) {
         let mut vm = Vm::new();
@@ -522,15 +557,15 @@ impl Page {
         // Scripts run here, so what is written for browsers without them goes.
         for n in dom.find_tag("noscript") { dom.nodes[n].children.clear(); }
         vm.host = Some(Box::new(Web {
-            dom, out, tx, url: s.url, base: s.base, view: s.view, scroll: (0.0, 0.0), dirty: false, css_dirty: true, stale: true, css: String::new(), sheets: s.sheets, extra: HashMap::new(), look: s.look, styles: None, boxes: HashMap::new(), size: (0.0, 0.0), sizes: Arc::default(), pictures: HashMap::new(), metrics: None,
-            timers: BinaryHeap::new(), dead: Default::default(), frame: false, next: 0, flying: 0, wanted: false, pads: HashMap::new(), hook: Undef, saved: None, modules: HashMap::new(), wants: (false, false), dark: s.dark,
+            dom, out, tx, url: s.url, base: s.base, view: s.view, scroll: (0.0, 0.0), dirty: false, css_dirty: true, stale: true, css: String::new(), sheets: s.sheets, extra: HashMap::new(), look: s.look, styles: None, boxes: HashMap::new(), page: None, size: (0.0, 0.0), cost: 0, asked: Default::default(), queue: Default::default(), sizes: Arc::default(), pictures: HashMap::new(), metrics: None,
+            timers: BinaryHeap::new(), dead: Default::default(), frame: false, next: 0, flying: 0, wanted: false, pads: HashMap::new(), hook: Undef, saved: None, modules: HashMap::new(), wants: 0, dark: s.dark,
         }));
         let api = vm.new_obj();
         vm.fns(api, NATIVES);
         let ready = vm.script(concat!(include_str!("events.js"), include_str!("dom.js"), include_str!("canvas.js"), include_str!("net.js"), include_str!("main.js")), "browser", crate::js::parse::Goal::Script, true).and_then(|f| vm.call(f, Undef, &[Obj(api)]));
         if let Err(e) = ready { let t = vm.describe(e); web(&mut vm).out.tell(Tell::Log("error".into(), format!("browser: {t}"))); return; }
         let now = Instant::now();
-        let mut p = Page { vm, stop, shown: true, cost: 0, last: now, sent: now - Duration::from_secs(1) };
+        let mut p = Page { vm, stop, shown: true, last: now, sent: now - Duration::from_secs(1) };
         p.hook("start", &[]);
         p.turn(&rx);
     }
@@ -561,7 +596,7 @@ impl Page {
         let mut held: std::collections::VecDeque<Ask> = Default::default();
         let mut quiet = false;
         loop {
-            if self.stop.load(Ordering::SeqCst) == 1 { return; }
+            if self.stop.load(Ordering::SeqCst) == 1 { return self.leave(); }
             // Due timers, oldest first, but never so many that clicks wait.
             let now = Instant::now();
             for _ in 0..50 {
@@ -572,8 +607,9 @@ impl Page {
                 if w.dead.remove(&i) { continue; }
                 self.hook("timer", &[Num(i as f64)]);
             }
-            let gap = Duration::from_millis((self.cost as u64 * 3 / 2).clamp(16, 1000));
             let w = web(&mut self.vm);
+            // Laying out may take half the time, no more.
+            let gap = Duration::from_millis((w.cost as u64 * 2).clamp(16, 1500));
             // One frame at a time: the next is only made once the window has shown the last.
             let waiting = w.wanted && self.sent.elapsed() < Duration::from_millis(2000);
             if w.frame && self.shown && !waiting && self.last.elapsed() >= Duration::from_millis(16) {
@@ -598,14 +634,23 @@ impl Page {
             if !self.take(first) { return; }
         }
     }
+    /// The page is going away: it gets half a second to save what it was doing.
+    fn leave(&mut self) {
+        self.stop.store(0, Ordering::SeqCst);
+        let stop = self.stop.clone();
+        std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(500)); stop.store(1, Ordering::SeqCst); });
+        self.hook("leave", &[]);
+        let w = web(&mut self.vm);
+        if let Some((o, s)) = w.saved.take() { w.out.store(&o, &s); }
+    }
     fn take(&mut self, a: Ask) -> bool {
         match a {
-            Ask::Stop => { if self.stop.load(Ordering::SeqCst) == 1 { self.stop.store(0, Ordering::SeqCst); self.hook("leave", &[]); if let Some((o, s)) = web(&mut self.vm).saved.take() { web(&mut self.vm).out.store(&o, &s); } } return false; }
+            Ask::Stop => { self.leave(); return false; }
             Ask::Event(e) => {
                 let (k, c) = (self.vm.text(&e.key), self.vm.text(&e.code));
                 let val = match &e.value { Some(s) => self.vm.text(s), None => Null };
-                self.hook(e.kind, &[Num(e.node as f64), Num(e.x as f64), Num(e.y as f64), k, c, Num(e.button as f64), Num(e.mods as f64), val]);
-                if e.id > 0 { flush(&mut self.vm); web(&mut self.vm).out.tell(Tell::Done(e.id)); }
+                let r = self.hook(e.kind, &[Num(e.node as f64), Num(e.x as f64), Num(e.y as f64), k, c, Num(e.button as f64), Num(e.mods as f64), val]);
+                if e.id > 0 { flush(&mut self.vm); web(&mut self.vm).out.tell(Tell::Done(e.id, r == Bool(true))); }
             }
             Ask::Reply(i, r) => {
                 let w = web(&mut self.vm);
@@ -615,9 +660,9 @@ impl Page {
                     Err(e) => { let t = self.vm.text(&e); self.hook("reply", &[Num(i as f64), Num(-1.0), t]); }
                 }
             }
-            Ask::Picture(src, p) => { let ok = p.is_some(); if let Some(p) = p { web(&mut self.vm).add_picture(src.clone(), p); } let s = self.vm.text(&src); self.hook("picture", &[s, Bool(ok)]); }
-            Ask::Painted(ms) => { self.cost = ms; web(&mut self.vm).wanted = false; self.hook("painted", &[]); }
-            Ask::Size(x, y) => { let w = web(&mut self.vm); w.view = Viewport { width: x, height: y }; w.stale = true; self.hook("resize", &[]); }
+            Ask::Picture(src, p) => { let ok = p.as_ref().map(|p| (p.w, p.h)); if let Some(p) = p { web(&mut self.vm).add_picture(src.clone(), p); } let s = self.vm.text(&src); let ok = match ok { Some((x, y)) => self.vm.array(vec![Num(x as f64), Num(y as f64)]), None => Null }; self.hook("picture", &[s, ok]); }
+            Ask::Painted => { web(&mut self.vm).wanted = false; self.hook("painted", &[]); }
+            Ask::Size(x, y) => { let w = web(&mut self.vm); w.view = Viewport { width: x, height: y }; w.stale = true; w.dirty = true; w.metrics = None; w.wanted = false; self.hook("resize", &[]); }
             Ask::Scrolled(x, y) => { web(&mut self.vm).scroll = (x, y); self.hook("scroll", &[]); }
             Ask::Shown(b) => { self.shown = b; self.hook("shown", &[Bool(b)]); }
             Ask::Hash(u) => { let w = web(&mut self.vm); w.url = u; self.hook("hash", &[]); }

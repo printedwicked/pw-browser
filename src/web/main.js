@@ -11,7 +11,7 @@ class Document extends Node {
   set body(v) { const b = this.body; if (b) b.replaceWith(v); else this.documentElement.append(v); }
   get title() { return (this.querySelector('title')?.textContent ?? '').trim().replace(/\s+/g, ' '); }
   set title(v) { let t = this.querySelector('title'); if (!t) this.head.append((t = this.createElement('title'))); t.textContent = v; }
-  createElement(t) { t = lower(t); if (!/^[a-z][^\s/>]*$/.test(t)) throw new DOMException(`Failed to execute 'createElement' on 'Document': The tag name provided ('${t}') is not a valid name.`, 'InvalidCharacterError'); return wrap($.make(1, t)); }
+  createElement(t) { t = lower(t); if (!/^[a-z_:\u0080-\uffff][^\s/>]*$/.test(t)) throw new DOMException(`Failed to execute 'createElement' on 'Document': The tag name provided ('${t}') is not a valid name.`, 'InvalidCharacterError'); return wrap($.make(1, t)); }
   createElementNS(n, t) { t = S(t).replace(/^.*:/, '').toLowerCase(); const id = $.make(1, t); return n === SVG && byTag[t] ? adopt(Object.create(SVGGraphicsElement.prototype), id) : wrap(id); }
   createTextNode(s) { return wrap($.make(3, S(s))); }
   createComment(s) { return wrap($.make(8, S(s))); }
@@ -187,6 +187,7 @@ const start = async () => {
   // Everything is asked for at once, and run in the order written.
   for (const s of all) if (s.src && s.kind !== 'map') s.got = fetchScript(s.e).catch((err) => ({ err }));
   for (const e of document.querySelectorAll('img')) loadPicture(e);
+  for (const e of document.querySelectorAll('link')) loadSheet(e);
   const run = async (s) => { if (!s.src) return s.kind === 'module' ? runModule(s.e, s.e.textContent, inlineName()) : runCode(s.e.textContent, inlineName(), s.e); const r = await s.got; return r.err ? lost(s.e, r.err) : runFetched(s.e, s.kind, r); };
   for (const s of all) {
     const has = (k) => s.e.hasAttribute(k);
@@ -458,7 +459,7 @@ const userClick = (e, x, y, button, m, trusted) => {
 };
 const act = (n, e, x, y, m, trusted) => {
   if (n instanceof HTMLAnchorElement && n.hasAttribute('href')) {
-    if (n.hasAttribute('download') || m & 2 || n.target === '_blank') $.go(n.href, 2); else go(n.getAttribute('href'), false);
+    if (n.hasAttribute('download') && /^(blob|data):/i.test(n.href)) { const h = n.href; request('GET', h).then((r) => $.save(n.download || 'download', r.body), () => {}); } else if (n.hasAttribute('download') || m & 2 || n.target === '_blank') $.go(n.href, 2); else go(n.getAttribute('href'), false);
   } else if (n instanceof HTMLButtonElement || (n instanceof HTMLInputElement && /^(submit|image|reset|button)$/.test(n.type))) {
     const f = formOf(n);
     if (f && n.type === 'reset') f.reset(); else if (f && n.type !== 'button') submitForm(f, n);
@@ -481,6 +482,17 @@ const crossed = (e, o) => {
   fire(e, new PointerEvent('pointerover', { ...o, relatedTarget: p })); fire(e, new MouseEvent('mouseover', { ...o, relatedTarget: p }));
   for (const n of up(e, p).reverse()) { fire(n, new PointerEvent('pointerenter', { ...o, bubbles: false, relatedTarget: p })); fire(n, new MouseEvent('mouseenter', { ...o, bubbles: false, relatedTarget: p })); }
 };
+// A slider follows the mouse.
+let sliding = null;
+const slide = (e, x) => {
+  if (e.disabled) return;
+  sliding = e;
+  const r = e.getBoundingClientRect(), lo = +(e.min || 0), hi = +(e.max || 100), st = e.step === 'any' ? 0 : +e.step || 1, k = Math.min(1, Math.max(0, (x - r.left - 8) / Math.max(1, r.width - 16)));
+  let v = lo + (hi - lo) * k;
+  if (st) v = Math.min(hi, lo + Math.round((v - lo) / st) * st);
+  v = S(+v.toFixed(6));
+  if (v !== e.value) { e.value = v; e._dirty = true; fire(e, real(new Event('input', { bubbles: true }))); }
+};
 const keyTarget = (n) => (n ? wrap(n) : focused?.isConnected ? focused : document.body ?? document.documentElement);
 let title = null;
 const drawn = () => { observe(); if (title !== document.title) { title = document.title; $.tell('title', 0, title); } };
@@ -496,7 +508,7 @@ const hooks = {
     if (t.rep && timers.has(t.h)) { t.i = $.timer(t.ms); byTimer.set(t.i, t); }
   },
   frame(t) { const l = frames; frames = []; for (const x of l) if (x.f) guard(() => x.f(t)); drawn(); },
-  painted: drawn,
+  painted: drawn, picture: arrived,
   reply(i, status, url, hs, body) { const p = flights.get(i); if (!p) return; flights.delete(i); if (status < 0) { p.reject(new TypeError(`Failed to fetch: ${url}`)); return; } const headers = []; for (let k = 0; k < hs.length; k += 2) headers.push([hs[k], hs[k + 1]]); p.resolve({ status, url, headers, body }); },
   resize() { fire(g, new UIEvent('resize')); for (const q of queries) { const m = q.matches; if (m !== q._was) { q._was = m; fire(q, new kinds.MediaQueryListEvent('change', { media: q.media, matches: m })); } } observe(); },
   scroll() { fire(document, new Event('scroll', { bubbles: true })); observe(); },
@@ -504,20 +516,21 @@ const hooks = {
   hash() { moved($.url()); },
   leave() { fire(g, new kinds.PageTransitionEvent('pagehide')); shown = false; fire(document, new Event('visibilitychange', { bubbles: true })); saveNow(); },
   rejection(reason, promise) { if (fire(g, new kinds.PromiseRejectionEvent('unhandledrejection', { cancelable: true, promise, reason }))) $.log('error', 'Unhandled promise rejection: ' + $.why(reason)); },
-  down(n, x, y, k, c, button, m) { const e = wrap(n); if (!(e instanceof Element)) return; if (both(e, 'down', mouse(x, y, m, { button, buttons: 1 << button, pressure: 0.5 })) && !button) { const f = e.closest('input, textarea, select, button, a[href], [tabindex], label'); if (!(f instanceof HTMLLabelElement)) setFocus(f); } },
-  up(n, x, y, k, c, button, m) { const e = wrap(n); if (e instanceof Element) both(e, 'up', mouse(x, y, m, { button })); },
+  down(n, x, y, k, c, button, m) { const e = wrap(n); if (!(e instanceof Element)) return; const go = both(e, 'down', mouse(x, y, m, { button, buttons: 1 << button, pressure: 0.5 })) && !button; if (go && e.type === 'range') slide(e, x); if (go) { const f = e.closest('input, textarea, select, button, a[href], [tabindex], label'); if (!(f instanceof HTMLLabelElement)) setFocus(f); } },
+  up(n, x, y, k, c, button, m) { const e = wrap(n); sliding = null; if (e instanceof Element) { both(e, 'up', mouse(x, y, m, { button })); if (e._dirty && e.type === 'range') changed(e); } },
   click(n, x, y, k, c, button, m) { const e = wrap(n); if (!(e instanceof Element)) return; if (button === 2) fire(e, real(new MouseEvent('contextmenu', mouse(x, y, m, { button })))); else userClick(e, x, y, button, m, true); },
   dbl(n, x, y, k, c, button, m) { const e = wrap(n); if (e instanceof Element) fire(e, real(new MouseEvent('dblclick', mouse(x, y, m, { detail: 2 })))); },
-  move(n, x, y, k, c, buttons, m) { const e = wrap(n), o = mouse(x, y, m, { buttons, detail: 0 }); if (!(e instanceof Element)) return; if (over !== e) crossed(e, o); both(e, 'move', o); },
-  wheel(n, x, y, k, c, b, m, v) { const e = wrap(n); if (e instanceof Element) fire(e, real(new WheelEvent('wheel', mouse(x, y, m, { deltaY: +v })))); },
+  move(n, x, y, k, c, buttons, m) { const e = wrap(n), o = mouse(x, y, m, { buttons, detail: 0 }); if (!(e instanceof Element)) return; if (over !== e) crossed(e, o); both(e, 'move', o); if (sliding && buttons & 1) slide(sliding, x); },
+  wheel(n, x, y, k, c, b, m, v) { const e = wrap(n); if (e instanceof Element) return !fire(e, real(new WheelEvent('wheel', mouse(x, y, m, { deltaY: +v })))); },
   keydown(n, x, y, key, code, keyCode, m) {
     const e = keyTarget(n);
-    if (!fire(e, real(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, composed: true, view: g, key, code, keyCode, repeat: !!(m & 8), ...mods(m) })))) return;
+    if (!fire(e, real(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, composed: true, view: g, key, code, keyCode, repeat: !!(m & 8), ...mods(m) })))) return true;
     if (key === 'Enter' && e instanceof HTMLInputElement && typable(e)) {
       changed(e);
       const f = formOf(e), b = f?.elements.find((q) => q.type === 'submit');
       if (b) userClick(b, 0, 0, 0, 0, true); else if (f) submitForm(f, null);
-    } else if ((key === 'Enter' && e instanceof HTMLAnchorElement) || ((key === 'Enter' || key === ' ') && e instanceof HTMLButtonElement)) userClick(e, 0, 0, 0, m, true);
+      return true;
+    } else if ((key === 'Enter' && e instanceof HTMLAnchorElement) || ((key === 'Enter' || key === ' ') && e instanceof HTMLButtonElement)) { userClick(e, 0, 0, 0, m, true); return true; }
   },
   keyup(n, x, y, key, code, keyCode, m) { fire(keyTarget(n), real(new KeyboardEvent('keyup', { bubbles: true, cancelable: true, composed: true, view: g, key, code, keyCode, ...mods(m) }))); },
   // The box on screen does the typing and says what it holds now.
