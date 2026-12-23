@@ -17,11 +17,6 @@ use std::sync::Arc;
 extern "system" {
     fn MFStartup(v: u32, f: u32) -> i32;
     fn MFCreateAttributes(out: *mut H, n: u32) -> i32;
-    fn MFCreateDXGIDeviceManager(token: *mut u32, out: *mut H) -> i32;
-}
-#[link(name = "d3d11")]
-extern "system" {
-    fn D3D11CreateDevice(adapter: H, kind: u32, software: H, flags: u32, levels: *const u32, n: u32, sdk: u32, device: *mut H, level: *mut u32, context: *mut H) -> i32;
 }
 #[link(name = "oleaut32")]
 extern "system" {
@@ -35,9 +30,6 @@ const INOTIFY: GUID = GUID(0xfee7c112, 0xe776, 0x42b5, [0x9b, 0xbf, 0x00, 0x48, 
 const IUNKNOWN: GUID = GUID(0, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
 const CALLBACK: GUID = GUID(0xc60381b8, 0x83a4, 0x41f8, [0xa3, 0xd0, 0xde, 0x05, 0x07, 0x68, 0x49, 0xa9]);
 const WINDOW: GUID = GUID(0xd988879b, 0x67c9, 0x4d92, [0xba, 0xa7, 0x6e, 0xad, 0xd4, 0x46, 0x03, 0x9d]);
-
-const GRAPHICS: GUID = GUID(0x065702da, 0x1094, 0x486d, [0x86, 0x17, 0xee, 0x7c, 0xc4, 0xee, 0x46, 0x48]);
-const ITHREADS: GUID = GUID(0x9b7e4e00, 0x342c, 0x4106, [0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0]);
 
 const EVENT: u32 = 0x8101;
 const BAR: f32 = 92.0;
@@ -244,28 +236,6 @@ pub fn open(main: H, film: &str, page: &str, title: &str, quiet: bool) {
     }
 }
 
-/// The graphics card, for decoding and for sizing the picture; without it both fall to the processor, and look it.
-unsafe fn graphics() -> H {
-    static G: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *G.get_or_init(|| {
-        let (mut device, mut m, mut threads, mut token) = (null_mut(), null_mut(), null_mut(), 0);
-        // A real card, with video, and drawing that mixes with windows.
-        if D3D11CreateDevice(null_mut(), 1, null_mut(), 0x820, null(), 0, 7, &mut device, null_mut(), null_mut()) < 0 {
-            return 0;
-        }
-        if method::<unsafe extern "system" fn(H, *const GUID, *mut H) -> i32>(device, 0)(device, &ITHREADS, &mut threads) >= 0 {
-            method::<unsafe extern "system" fn(H, i32) -> i32>(threads, 5)(threads, 1);
-            release(threads);
-        }
-        if MFCreateDXGIDeviceManager(&mut token, &mut m) >= 0 && method::<unsafe extern "system" fn(H, H, u32) -> i32>(m, 7)(m, device, token) < 0 {
-            release(m);
-            m = null_mut();
-        }
-        release(device);
-        m as usize
-    }) as H
-}
-
 /// Windows' media engine, drawing in this window, on its way to playing this address.
 unsafe fn engine(address: &str, area: H) -> (i32, H) {
     let (mut all, mut a, mut p) = (null_mut(), null_mut(), null_mut());
@@ -274,15 +244,11 @@ unsafe fn engine(address: &str, area: H) -> (i32, H) {
         r = CoCreateInstance(&ENGINES, null_mut(), 1, &IENGINES, &mut all);
     }
     if r >= 0 {
-        r = MFCreateAttributes(&mut a, 3);
+        r = MFCreateAttributes(&mut a, 2);
     }
     if r >= 0 {
         method::<unsafe extern "system" fn(H, *const GUID, *const Ear) -> i32>(a, 27)(a, &CALLBACK, &EAR);
         method::<unsafe extern "system" fn(H, *const GUID, u64) -> i32>(a, 22)(a, &WINDOW, area as u64);
-        let g = graphics();
-        if !g.is_null() {
-            method::<unsafe extern "system" fn(H, *const GUID, H) -> i32>(a, 27)(a, &GRAPHICS, g);
-        }
         r = method::<unsafe extern "system" fn(H, u32, H, *mut H) -> i32>(all, 3)(all, 0, a, &mut p);
     }
     if r >= 0 {
