@@ -30,7 +30,7 @@ use crate::css::Viewport;
 use crate::layout::{self, Font, Item, Page, Paint, Rect};
 use crate::raster::{self, Bitmap, Canvas, Px};
 use crate::style::{self, Styles};
-use crate::{form, memory, reader, talk, url};
+use crate::{find, form, memory, reader, talk, url};
 use ffi::*;
 use load::Loaded;
 use std::cell::RefCell;
@@ -178,6 +178,14 @@ struct Browser {
     /// A snapshot run that first does something by hand: `drag`, `mock` or `map`.
     act: String,
     said: String,
+    /// The box that finds words on the page, and whether it's open.
+    seek: H,
+    seeking: bool,
+    /// Where they are: each find as one or more boxes, and whether it stays put in the window.
+    hits: Vec<Vec<(Rect, bool)>>,
+    hit: usize,
+    /// The page has been laid out anew since the last look.
+    moved_on: bool,
     /// How fast bytes are moving, in words.
     rate: String,
     /// The film pressed on, and one to open in the player.
@@ -214,7 +222,7 @@ pub fn run(address: Option<&str>, snap: Option<&str>) {
         let lesson = address.and_then(|a| a.strip_prefix("lesson:")).and_then(|n| n.parse::<usize>().ok()).filter(|_| snap.is_some());
         wire::load_sites();
         // `drag:`, `mock:` or `map:` before an address does that to the page before the picture is taken.
-        let (act, address) = match address.and_then(|a| a.split_once(':')).filter(|a| snap.is_some() && ["drag", "mock", "map", "wait", "thumbs", "form", "tabs", "press"].contains(&a.0)) {
+        let (act, address) = match address.and_then(|a| a.split_once(':')).filter(|a| snap.is_some() && ["drag", "mock", "map", "wait", "find", "thumbs", "form", "tabs", "press"].contains(&a.0)) {
             Some((a, rest)) => (a.to_string(), Some(rest)),
             None => (String::new(), address),
         };
@@ -244,6 +252,9 @@ pub fn run(address: Option<&str>, snap: Option<&str>) {
         }
         // Child, tab stop, keep the end of long text in view.
         let edit = CreateWindowExW(0, wide("EDIT").as_ptr(), null(), 0x5001_0080, 0, 0, 10, 10, hwnd, null_mut(), inst, null());
+        // The same for finding words, hidden until it's asked for.
+        let seek = CreateWindowExW(0, wide("EDIT").as_ptr(), null(), 0x4001_0080, 0, 0, 10, 10, hwnd, null_mut(), inst, null());
+        SEEK.with(|o| o.set(SetWindowLongPtrW(seek, -4, seek_box as *const () as isize)));
         let old_edit = SetWindowLongPtrW(edit, -4, edit_box as *const () as isize);
         let (tx, rx) = channel();
         B.with(|b| {
@@ -290,6 +301,11 @@ pub fn run(address: Option<&str>, snap: Option<&str>) {
                 snap: snap.map(str::to_string),
                 act: act.clone(),
                 said: String::new(),
+                seek,
+                seeking: false,
+                hits: vec![],
+                hit: 0,
+                moved_on: false,
                 rate: String::new(),
                 film: None,
                 play: None,
@@ -477,6 +493,145 @@ impl Browser {
         if on {
             private::work();
         }
+    }
+
+    // ---- finding words
+
+    fn seek_bar(&self) -> Px {
+        let r = self.size.0 - self.px(22.0);
+        let y = self.top() + self.px(8.0);
+        Px((r - self.px(392.0)).max(0), y, r, y + self.px(44.0))
+    }
+
+    /// Up, down and close, at the right of the bar.
+    fn seek_button(&self, i: i32) -> Px {
+        let b = self.seek_bar();
+        let (s, m) = (self.px(32.0), self.px(6.0));
+        let x = b.2 - m - (3 - i) * s;
+        Px(x, b.1 + m, x + s, b.3 - m)
+    }
+
+    fn look_for(&mut self, on: bool) {
+        self.seeking = on;
+        unsafe {
+            ShowWindow(self.seek, if on { 5 } else { 0 });
+            if on {
+                // What was looked for last is ready to be typed over.
+                SendMessageW(self.seek, 0xB1, 0, -1);
+            }
+            SetFocus(if on { self.seek } else { self.hwnd });
+        }
+        self.hits.clear();
+        if on {
+            self.search(true);
+        }
+        self.redraw();
+    }
+
+    /// Look again: for new words from where the page is now, or for the same ones after the page changed.
+    fn search(&mut self, fresh: bool) {
+        self.moved_on = false;
+        let words = unsafe { words_in(self.seek) };
+        let (scale, top) = (self.scale(), self.scroll.1);
+        let site = self.page.as_ref().map_or(String::new(), |p| text::site(&p.url));
+        let Some(v) = self.view.as_ref().filter(|_| self.seeking) else { return };
+        let mut gdi = Gdi::on(&site, scale, Arc::default());
+        let mut wide = |t: &str, f: &Font| layout::Metrics::width(&mut gdi, t, f);
+        let hits: Vec<Vec<(Rect, bool)>> = find::find(&v.items, &words)
+            .into_iter()
+            .take(5000)
+            .map(|h| {
+                h.into_iter()
+                    .filter_map(|b| {
+                        let i = &v.items[b.item];
+                        let Paint::Text { text, font, .. } = &i.paint else { return None };
+                        let (x, w) = (wide(&text[..b.from], font), wide(&text[b.from..b.to], font));
+                        Some((Rect::new(i.r.x + x, i.r.y, w, i.r.h), i.fixed))
+                    })
+                    .collect()
+            })
+            .collect();
+        let was = self.hits.get(self.hit).and_then(|h| h.first()).map(|h| h.0);
+        self.hits = hits;
+        let near = |p: (f32, f32)| self.hits.iter().enumerate().min_by(|a, b| { let d = |h: &Vec<(Rect, bool)>| h.first().map_or(f32::MAX, |h| (h.0.y - p.1).abs() * 4.0 + (h.0.x - p.0).abs()); d(a.1).total_cmp(&d(b.1)) }).map_or(0, |x| x.0);
+        self.hit = match was.filter(|_| !fresh) {
+            Some(r) => near((r.x, r.y)),
+            None => self.hits.iter().position(|h| h.first().is_some_and(|h| h.1 || h.0.y >= top)).unwrap_or(0),
+        };
+        if fresh {
+            self.show_hit();
+        }
+        self.redraw();
+    }
+
+    fn next_hit(&mut self, by: i32) {
+        if !self.seeking {
+            return self.look_for(true);
+        }
+        let n = self.hits.len() as i32;
+        if n > 0 {
+            self.hit = (self.hit as i32 + by).rem_euclid(n) as usize;
+            self.show_hit();
+        }
+        self.redraw();
+    }
+
+    /// Bring it into view, a third of the way down, unless it's there already.
+    fn show_hit(&mut self) {
+        let Some(&(r, fixed)) = self.hits.get(self.hit).and_then(|h| h.first()) else { return };
+        if fixed {
+            return;
+        }
+        let vp = self.viewport();
+        // Clear of the find bar as well.
+        if r.y < self.scroll.1 + 70.0 || r.y + r.h > self.scroll.1 + vp.height - 30.0 {
+            self.scroll.1 = r.y - vp.height / 3.0;
+        }
+        if r.x < self.scroll.0 || r.x + r.w > self.scroll.0 + vp.width {
+            self.scroll.0 = r.x - vp.width / 3.0;
+        }
+        self.goto = None;
+        self.clamp();
+    }
+
+    fn paint_hits(&self, c: &mut Canvas) {
+        let (area, s) = (Px(0, self.top(), self.size.0, self.size.1), self.scale());
+        for (i, h) in self.hits.iter().enumerate().filter(|_| self.seeking) {
+            for (r, fixed) in h {
+                let (sx, sy) = if *fixed { (0.0, 0.0) } else { self.scroll };
+                let b = Px::from(Rect::new((r.x - sx) * s - 1.0, (r.y - sy) * s + area.1 as f32, r.w * s + 2.0, r.h * s));
+                let now = i == self.hit;
+                c.fill(b, area, if now { Rgba(255, 140, 0, 120) } else { Rgba(255, 221, 0, 90) }, 2.0);
+                if now {
+                    c.border(b, area, [2.0; 4], [Rgba(214, 96, 0, 255); 4], 2.0);
+                }
+            }
+        }
+    }
+
+    fn paint_seek(&self, c: &mut Canvas, dc: H, gdi: &mut Gdi) {
+        if !self.seeking {
+            return;
+        }
+        let (b, all) = (self.seek_bar(), Px(0, 0, self.size.0, self.size.1));
+        c.fill(b, all, BG, self.dpi * 8.0);
+        c.border(b, all, [1.0; 4], [BRASS; 4], self.dpi * 8.0);
+        let m = self.px(6.0);
+        c.fill(Px(b.0 + m, b.1 + m, b.0 + self.px(212.0), b.3 - m), all, FIELD, self.dpi * 5.0);
+        unsafe { GdiFlush() };
+        let small = Font { family: "Segoe UI".into(), size10: 125, weight: 400, italic: false, space10: 0 };
+        let icons = Font { family: "Segoe Fluent Icons, Segoe MDL2 Assets".into(), size10: 120, weight: 400, italic: false, space10: 0 };
+        let some = !self.hits.is_empty();
+        let empty = unsafe { GetWindowTextLengthW(self.seek) } == 0;
+        let t = if empty { String::new() } else if some { format!("{} of {}", self.hit + 1, self.hits.len()) } else { "None".into() };
+        let k = RECT { left: b.0, top: b.1, right: b.2, bottom: b.3 };
+        gdi.draw(dc, &t, &small, if some { Rgba(220, 210, 194, 255) } else { Rgba(226, 132, 110, 255) }, b.0 + self.px(220.0), b.1 + self.px(13.0), k);
+        for (i, g) in ["\u{E70E}", "\u{E70D}", "\u{E711}"].iter().enumerate() {
+            let r = self.seek_button(i as i32);
+            let live = some || i == 2;
+            gdi.draw(dc, g, &icons, if live { BRASS } else { Rgba(96, 88, 78, 255) }, r.0 + self.px(10.0), r.1 + self.px(10.0), k);
+        }
+        unsafe { GdiFlush() };
     }
 
     // ---- pictures and videos
@@ -673,6 +828,7 @@ impl Browser {
                     self.say("Site pinned.".into());
                 }
             }
+            11 => self.look_for(true),
             6 => {
                 let list = self.page.as_ref().map_or(vec![], |p| p.videos.clone());
                 self.take_videos(list);
@@ -1477,6 +1633,7 @@ impl Browser {
             }
         }
         self.gdi = Some(Gdi::on(&site, scale, Arc::default()));
+        self.moved_on = true;
         self.clamp();
     }
 
@@ -1591,6 +1748,9 @@ impl Browser {
             }
             self.edit_font = CreateFontIndirectW(&l);
             SendMessageW(self.edit, 0x30, self.edit_font as usize, 1);
+            SendMessageW(self.seek, 0x30, self.edit_font as usize, 1);
+            let b = self.seek_bar();
+            SetWindowPos(self.seek, null_mut(), b.0 + self.px(14.0), (b.1 + b.3 - self.px(21.0)) / 2, self.px(190.0), self.px(21.0), 0x14);
             let h = self.px(21.0);
             SetWindowPos(self.edit, null_mut(), f.0 + self.px(14.0), (f.1 + f.3 - h) / 2, (f.2 - f.0 - self.px(28.0)).max(10), h, 0x14);
         }
@@ -1638,6 +1798,7 @@ impl Browser {
             let mut c = Canvas { w, h, px };
             self.paint_page(&mut c, dc);
             GdiFlush();
+            self.paint_hits(&mut c);
             self.paint_bar(&mut c, dc);
             GdiFlush();
             BitBlt(target, 0, 0, w, h, dc, 0, 0, 0x00CC_0020);
@@ -1815,6 +1976,7 @@ impl Browser {
         }
         unsafe { GdiFlush() };
         self.paint_dock(c, dc, &mut gdi);
+        self.paint_seek(c, dc, &mut gdi);
         let note = match (&self.link, self.loading) {
             (Some(l), _) => l.clone(),
             (None, true) => "Loading...".into(),
@@ -1900,6 +2062,19 @@ impl Browser {
     }
 
     fn down(&mut self, x: i32, y: i32) {
+        let on = |b: Px| x >= b.0 && x < b.2 && y >= b.1 && y < b.3;
+        if self.seeking && on(self.seek_bar()) {
+            (self.film, self.lift, self.press, self.held) = (None, None, None, None);
+            match (0..3).find(|&i| on(self.seek_button(i))) {
+                Some(2) => self.look_for(false),
+                Some(i) => self.next_hit(if i == 0 { -1 } else { 1 }),
+                None => {}
+            }
+            if self.seeking {
+                unsafe { SetFocus(self.seek) };
+            }
+            return;
+        }
         self.moved(x, y);
         match self.hot {
             Hot::Tab(i) => self.to_tab(i),
@@ -2032,6 +2207,9 @@ impl Browser {
             (0x39, true, _) => self.to_tab(self.tabs.len() - 1),
             (0x25, _, true) => self.step(-1),
             (0x27, _, true) => self.step(1),
+            (0x46, true, _) => self.look_for(true),
+            (0x72, ..) => self.next_hit(if shift { -1 } else { 1 }),
+            (0x1B, ..) if self.seeking => self.look_for(false),
             (0x4C, true, _) | (0x75, ..) => unsafe {
                 PostMessageW(self.hwnd, MSG_READY + 1, 0, 0);
             },
@@ -2276,6 +2454,11 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
             return 0;
         }
         // Colours of the address bar
+        // The words to find were changed.
+        0x0111 if w >> 16 == 0x300 && with(|b| b.seek as isize == l) == Some(true) => {
+            with(|b| b.search(true));
+            return 0;
+        }
         0x0133 => {
             if let Some(brush) = B.with(|b| b.try_borrow().ok().and_then(|b| b.as_ref().map(|b| b.edit_brush))) {
                 SetTextColor(w as H, 0x00CF_DFE9);
@@ -2344,6 +2527,9 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
         0x0113 if w == TIMER_RATE => {
             with(|b| {
                 let now = net::meter();
+                if b.seeking && b.moved_on {
+                    b.search(false);
+                }
                 if now != b.rate {
                     b.rate = now;
                     b.redraw();
@@ -2480,6 +2666,16 @@ unsafe fn rehearse(h: H) -> bool {
             wait(15000, "")
         }
         "wait" => wait(9000, ""),
+        // The word is the page address's fragment.
+        "find" => wait(5000, "find2"),
+        "find2" => {
+            with(|b| b.look_for(true));
+            let word = with(|b| b.here().split_once('#').map(|x| url::decode(x.1))).flatten().unwrap_or_default();
+            let seek = with(|b| b.seek).unwrap_or(null_mut());
+            SetWindowTextW(seek, wide(&word).as_ptr());
+            SendMessageW(seek, 0x0100, 0x0D, 0);
+            wait(1500, "")
+        }
         "thumbs" => {
             PostMessageW(h, MSG_MAP, 1, 0);
             wait(9000, "thumbs2")
@@ -2752,6 +2948,7 @@ unsafe fn menu(h: H, videos: bool) {
                 add(5, "Pin this site");
             }
         }
+        add(11, "Find on this page (Ctrl+F)");
         if link || web {
             if link {
                 add(8, "Open link in a new tab");
@@ -2796,8 +2993,8 @@ unsafe extern "system" fn edit_box(h: H, m: u32, w: usize, l: isize) -> isize {
             return 0;
         }
         // No beep for keys handled above.
-        (0x0102, 0x0D | 0x1B | 0x01 | 0x14 | 0x17 | 0x09) => return 0,
-        (0x0100, 0x54 | 0x57 | 0x09 | 0x31..=0x39) if GetKeyState(0x11) < 0 => return SendMessageW(main, m, w, l),
+        (0x0102, 0x0D | 0x1B | 0x01 | 0x06 | 0x14 | 0x17 | 0x09) => return 0,
+        (0x0100, 0x54 | 0x57 | 0x09 | 0x46 | 0x31..=0x39) if GetKeyState(0x11) < 0 => return SendMessageW(main, m, w, l),
         (0x0100, 0x74 | 0x7B | 0x71 | 0x21 | 0x22) => return SendMessageW(main, m, w, l),
         (0x0104, 0x25 | 0x27) => return SendMessageW(main, m, w, l),
         (0x020A, _) => return SendMessageW(main, m, w, l),
@@ -2805,5 +3002,32 @@ unsafe extern "system" fn edit_box(h: H, m: u32, w: usize, l: isize) -> isize {
     }
     CallWindowProcW(old, h, m, w, l)
 }
+
+/// The find box: Enter goes on, Shift+Enter back, Esc closes.
+unsafe extern "system" fn seek_box(h: H, m: u32, w: usize, l: isize) -> isize {
+    let main = with(|b| b.hwnd).unwrap_or(null_mut());
+    match (m, w) {
+        (0x0100, 0x0D | 0x72) => {
+            let back = GetKeyState(0x10) < 0;
+            with(|b| b.next_hit(if back { -1 } else { 1 }));
+            return 0;
+        }
+        (0x0100, 0x1B) => {
+            with(|b| b.look_for(false));
+            return 0;
+        }
+        (0x0100, 0x41 | 0x46) if GetKeyState(0x11) < 0 => {
+            SendMessageW(h, 0xB1, 0, -1);
+            return 0;
+        }
+        // No beep for keys handled above.
+        (0x0102, 0x0D | 0x1B | 0x01 | 0x06 | 0x14 | 0x17 | 0x09) => return 0,
+        (0x0100, 0x54 | 0x57 | 0x09 | 0x4C | 0x31..=0x39) if GetKeyState(0x11) < 0 => return SendMessageW(main, m, w, l),
+        (0x0100, 0x74 | 0x7B | 0x71 | 0x21 | 0x22) | (0x020A, _) => return SendMessageW(main, m, w, l),
+        _ => {}
+    }
+    CallWindowProcW(SEEK.with(|o| o.get()), h, m, w, l)
+}
+thread_local!(static SEEK: std::cell::Cell<isize> = const { std::cell::Cell::new(0) });
 
 thread_local!(static OLD: std::cell::Cell<isize> = const { std::cell::Cell::new(0) });

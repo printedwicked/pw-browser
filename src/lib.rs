@@ -9,6 +9,7 @@ pub mod gpu;
 pub mod color;
 pub mod css;
 pub mod dom;
+pub mod find;
 pub mod font;
 pub mod form;
 pub mod html;

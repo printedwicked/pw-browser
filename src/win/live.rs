@@ -190,7 +190,7 @@ impl Browser {
                 p.dom = s.dom;
                 if let Some(c) = s.css { p.css = c; }
                 let vp = self.viewport();
-                if s.for_view == vp { self.styles = Some((vp.width.round() as u32, s.styles)); self.view = Some(s.view); self.clamp(); self.follow_box(); }
+                if s.for_view == vp { self.styles = Some((vp.width.round() as u32, s.styles)); self.view = Some(s.view); self.moved_on = true; self.clamp(); self.follow_box(); }
                 else { self.styles = None; self.relayout(); }
                 if behind { self.after_paint(0); }
                 if let Some(g) = self.goto.clone() { self.jump(&g); }
