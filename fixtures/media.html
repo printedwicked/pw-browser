@@ -1,0 +1,65 @@
+<!doctype html><meta charset=utf-8><style>
+*{box-sizing:border-box}body{margin:0;width:1000px;font:16px/20px Arial}section{margin:0 0 10px;width:600px}
+.r{max-width:100%;height:auto}.f{display:flex}.c{display:flex;flex-direction:column}.g{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.b{display:block}</style><body>
+<section><img id=a1 src=400x200.png></section>
+<section><img id=a2 class=r src=1600x800.png></section>
+<section><img id=a3 class=r src=1600x800.png width=1600 height=800></section>
+<section><img id=a4 src=1600x800.png style="max-width:100%"></section>
+<section><img id=a5 src=1600x800.png width=1600 height=800 style="max-width:100%"></section>
+<section><img id=a6 src=1600x800.png style="width:100%;max-height:150px"></section>
+<section><img id=a7 src=1600x800.png style="width:100%;max-height:150px;object-fit:cover"></section>
+<section><img id=a8 src=800x1600.png style="max-width:100%;max-height:200px"></section>
+<section><img id=a9 src=100x50.png style="min-height:100px"></section>
+<section><img id=a10 src=100x50.png style="min-width:300px"></section>
+<section><img id=a11 src=400x200.png style="height:300px;max-width:200px"></section>
+<section><img id=a12 src=400x200.png style="height:300px;max-height:100px"></section>
+<section><img id=a13 src=400x200.png style="width:50%;padding:10px;border:2px solid"></section>
+<section><img id=a14 src=400x200.png style="width:200px;aspect-ratio:1"></section>
+<section><img id=a15 src=400x200.png style="width:200px;aspect-ratio:1/1;height:auto;object-fit:cover"></section>
+<section><img id=a16 src=400x200.png width=200></section>
+<section><img id=a17 src=400x200.png height=50></section>
+<section style="height:120px"><img id=a18 src=400x200.png style="height:100%"></section>
+<section style="height:120px"><img id=a19 src=400x200.png style="width:100%;height:100%"></section>
+<section><img id=a20 src=400x200.png style="height:100%"></section>
+<section class=f><img id=f1 src=100x50.png><div style="height:120px;width:50px"></div></section>
+<section class=f style="align-items:center"><img id=f2 src=100x50.png><div style="height:120px;width:50px"></div></section>
+<section class=f><img id=f3 src=1600x800.png class=r><p>words here</p></section>
+<section class=f><img id=f4 src=1600x800.png style="flex:1;min-width:0"><div style="width:200px">x</div></section>
+<section class=f><img id=f5 src=400x200.png style="width:200px"><img id=f6 src=400x200.png style="width:200px;height:auto"><img id=f7 src=800x1600.png style="width:100px"></section>
+<section class=f><div id=f8 style="flex:1"><img id=f9 src=1600x800.png style="width:100%"></div><div id=f10 style="flex:1"><img id=f11 class=r src=1600x800.png></div></section>
+<section class=f style="height:100px"><img id=f12 src=400x200.png style="height:100%"><img id=f13 src=400x200.png style="max-height:100%"></section>
+<section class=f><img id=f14 src=1600x800.png></section>
+<section class=f><img id=f15 src=1600x800.png style="max-width:50%"><img id=f16 src=1600x800.png style="max-width:50%"></section>
+<section class=c><img id=c1 src=100x50.png></section>
+<section class=c style="align-items:center"><img id=c2 src=100x50.png><img id=c3 src=1600x800.png class=r></section>
+<section class=c style="align-items:flex-start"><img id=c4 src=100x50.png></section>
+<section class=c style="height:200px"><img id=c5 src=1600x800.png style="flex:1;min-height:0;object-fit:cover"><p id=c6>caption</p></section>
+<section class=c style="height:200px"><img id=c7 src=400x200.png style="width:100%;height:100%;object-fit:contain"></section>
+<section class=g><img id=g1 src=100x50.png><img id=g2 src=1600x800.png class=r><img id=g3 src=1600x800.png style="width:100%"></section>
+<section class=g><img id=g4 src=400x200.png style="width:100%;height:100%;object-fit:cover"><div id=g5 style="height:150px"></div><img id=g6 src=400x200.png style="width:100%;aspect-ratio:1;object-fit:cover"></section>
+<section class=g><figure id=g8 style="margin:0"><img id=g9 class="r b" src=1600x800.png><figcaption>cap</figcaption></figure><a id=g10 href=#><img id=g11 src=400x200.png style="width:100%;display:block"></a></section>
+<section><div id=p1 style="position:relative;padding-top:56.25%"><img id=p2 src=400x200.png style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover"></div></section>
+<section><div id=p3 style="position:relative;height:150px"><img id=p4 src=400x200.png style="position:absolute;top:0;left:0;right:0;bottom:0;margin:auto;max-width:100%;max-height:100%"></div></section>
+<section><div id=p5 style="position:relative;aspect-ratio:16/9;width:300px;overflow:hidden"><img id=p6 src=800x1600.png style="width:100%;height:100%;object-fit:cover"></div></section>
+<section><div id=p7 style="aspect-ratio:4/3;width:300px;display:flex;align-items:center;justify-content:center"><img id=p8 src=800x1600.png style="max-width:100%;max-height:100%"></div></section>
+<section><video id=v1 width=320 height=180></video></section>
+<section><video id=v2 width=640 height=360 style="width:100%;height:auto"></video></section>
+<section><video id=v3 style="width:100%;aspect-ratio:16/9"></video></section>
+<section><video id=v4 class=r width=1280 height=720 controls></video></section>
+<section><iframe id=i1 width=560 height=315></iframe></section>
+<section><iframe id=i2 width=560 height=315 style="width:100%;aspect-ratio:16/9;height:auto;border:0"></iframe></section>
+<section><div style="position:relative;padding-bottom:56.25%;height:0"><iframe id=i3 style="position:absolute;top:0;left:0;width:100%;height:100%;border:0"></iframe></div></section>
+<section><canvas id=k1 width=800 height=400 style="width:100%"></canvas></section>
+<section><canvas id=k2 width=800 height=400 style="max-width:100%;height:auto"></canvas></section>
+<section><svg id=s1 viewBox="0 0 200 100"></svg></section>
+<section><svg id=s2 viewBox="0 0 200 100" style="width:100px"></svg></section>
+<section><svg id=s3 viewBox="0 0 200 100" width=50 height=25></svg></section>
+<section style="width:fit-content"><img id=w1 src=400x200.png style="max-width:100%"></section>
+<section><div id=w2 style="display:inline-block"><img id=w3 src=400x200.png style="height:80px"></div></section>
+<section><div id=w4 style="float:left;width:40%"><img id=w5 src=1600x800.png class=r></div></section>
+<section style="clear:both"><table id=t1><tr><td id=t2><img id=t3 src=400x200.png width=100><td id=t4><img id=t5 src=1600x800.png style="max-width:100%"></table></section>
+<section><img id=q2 srcset="400x200.png 1x, 800x400.png 2x"></section>
+<section><img id=q3 src=400x200.png style="width:min(100%,250px)"></section>
+<section><img id=q4 src=400x200.png style="inline-size:120px;block-size:auto"></section>
+<section><img id=q5 src=1600x800.png style="width:auto;height:50vh;max-width:100%"></section>

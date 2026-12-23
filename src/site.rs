@@ -52,6 +52,8 @@ pub struct Found {
     pub url: String,
     pub title: String,
     pub layer: usize,
+    /// Video files it names.
+    pub videos: Vec<String>,
 }
 
 /// Paths a site asks robots to stay out of.
@@ -127,10 +129,12 @@ pub fn map(start: &str, reach: &Reach, get: Fetch, found: &mut dyn FnMut(Found) 
             if host(&g.url) != home || count >= reach.most {
                 continue;
             }
-            let dom = html::parse_document(&String::from_utf8_lossy(&g.body));
+            let text = String::from_utf8_lossy(&g.body);
+            let dom = html::parse_document(&text);
+            let films = videos(&text, &g.url);
             let title = dom.find_tag("title").first().map(|&t| dom.text_content(t).split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
             count += 1;
-            if !found(Found { url: u.clone(), title, layer }) {
+            if !found(Found { url: u.clone(), title, layer, videos: films }) {
                 return;
             }
             if reach.down.map_or(false, |d| layer >= d) {
@@ -244,6 +248,127 @@ pub fn playlist(text: &str, base: &str) -> Playlist {
         Playlist::No("Its playlist is empty.")
     } else {
         Playlist::Pieces(pieces, end)
+    }
+}
+
+/// What can be told about a film from a few small pieces of it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Measure {
+    pub secs: f64,
+    pub bytes: Option<u64>,
+    /// The size is worked out from the stream's rate, not told by the site.
+    pub about: bool,
+}
+
+/// Fetch a stretch of a file: from, how many. The bytes, and how long the whole file is.
+pub type Part<'a> = &'a dyn Fn(&str, u64, usize) -> Option<(Vec<u8>, Option<u64>)>;
+
+/// A film's length and size, reading its first pieces only. Nothing if it won't say how long it is.
+pub fn measure(address: &str, part: Part) -> Option<Measure> {
+    if address.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase().ends_with(".m3u8") {
+        return stream_length(address, part);
+    }
+    const HEAD: usize = 128 << 10;
+    let (head, bytes) = part(address, 0, HEAD)?;
+    let done = |secs: f64| (secs.is_finite() && secs > 0.0).then_some(Measure { secs, bytes, about: false });
+    if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return done(webm_length(&head)?);
+    }
+    // MP4 and MOV: boxes one after another, each with its size in front. The one called moov knows the length, and may
+    // be at the far end.
+    let (mut at, mut from, mut held) = (0u64, 0u64, head);
+    for _ in 0..64 {
+        if at < from || at + 16 > from + held.len() as u64 {
+            if bytes.is_some_and(|b| at + 8 >= b) {
+                return None;
+            }
+            (held, from) = (part(address, at, HEAD)?.0, at);
+        }
+        let b = held.get((at - from) as usize..)?;
+        let (size, skip) = match be(b, 0, 4)? {
+            0 => return None,
+            1 => (be(b, 8, 8)?, 16),
+            n => (n, 8),
+        };
+        if size < skip {
+            return None;
+        }
+        if &b[4..8] == b"moov" {
+            let b = if b.len() < 4096.min(size as usize) { held = part(address, at, HEAD)?.0; &held[..] } else { b };
+            return done(movie_length(b.get(skip as usize..)?)?);
+        }
+        if !b[4..8].iter().all(|c| (0x20..0x7F).contains(c)) {
+            return None;
+        }
+        at = at.checked_add(size)?;
+    }
+    None
+}
+
+fn be(b: &[u8], at: usize, n: usize) -> Option<u64> {
+    Some(b.get(at..at.checked_add(n)?)?.iter().fold(0, |v, x| v << 8 | *x as u64))
+}
+
+/// Inside moov: mvhd has units a second and how many of them; a film sent in fragments keeps the total in mvex/mehd.
+fn movie_length(b: &[u8]) -> Option<f64> {
+    let long = |at: usize| Some(b.get(at)? == &1);
+    let find = |name: &[u8]| b.windows(4).position(|w| w == name).map(|i| i + 4);
+    let at = find(b"mvhd")?;
+    let (unit, len) = if long(at)? { (be(b, at + 20, 4)?, be(b, at + 24, 8)?) } else { (be(b, at + 12, 4)?, be(b, at + 16, 4)?) };
+    let unknown = len == 0 || len == u32::MAX as u64 || len == u64::MAX;
+    let len = if !unknown { len } else {
+        let at = find(b"mehd")?;
+        if long(at)? { be(b, at + 4, 8)? } else { be(b, at + 4, 4)? }
+    };
+    (unit > 0).then(|| len as f64 / unit as f64)
+}
+
+/// WebM: the Info part's length, in its own units.
+fn webm_length(b: &[u8]) -> Option<f64> {
+    let info = b.windows(4).position(|w| w == [0x15, 0x49, 0xA9, 0x66])? + 4;
+    let b = &b[info..b.len().min(info + 4096)];
+    let scale = b.windows(4).position(|w| w[..3] == [0x2A, 0xD7, 0xB1] && (0x81..=0x88).contains(&w[3])).and_then(|i| be(b, i + 4, (b[i + 3] & 15) as usize)).unwrap_or(1_000_000);
+    let i = b.windows(3).position(|w| w[..2] == [0x44, 0x89] && (w[2] == 0x84 || w[2] == 0x88))?;
+    let len = if b[i + 2] == 0x84 { f32::from_bits(be(b, i + 3, 4)? as u32) as f64 } else { f64::from_bits(be(b, i + 3, 8)?) };
+    Some(len * scale as f64 / 1e9)
+}
+
+/// A playlist: its pieces' lengths added up. A live one has no end, so no length.
+fn stream_length(address: &str, part: Part) -> Option<Measure> {
+    let (mut address, mut rate) = (address.to_string(), None);
+    for _ in 0..3 {
+        let text = String::from_utf8_lossy(&part(&address, 0, 4 << 20)?.0).into_owned();
+        if text.contains("#EXT-X-STREAM-INF") {
+            // The one a download would take.
+            let lines: Vec<&str> = text.lines().map(str::trim).collect();
+            let speed = |l: &str| l.split([',', ':']).find_map(|p| p.trim().strip_prefix("BANDWIDTH=").and_then(|v| v.parse::<u64>().ok()));
+            let best = lines.iter().enumerate().filter(|(_, l)| l.starts_with("#EXT-X-STREAM-INF")).filter_map(|(i, l)| Some((speed(l)?, *lines[i + 1..].iter().find(|x| !x.is_empty() && !x.starts_with('#'))?))).max_by_key(|x| x.0)?;
+            (rate, address) = (Some(best.0), url::join(&address, best.1));
+            continue;
+        }
+        if !text.contains("#EXT-X-ENDLIST") {
+            return None;
+        }
+        let secs: f64 = text.lines().filter_map(|l| l.trim().strip_prefix("#EXTINF:")?.split(',').next()?.trim().parse::<f64>().ok()).sum();
+        return (secs > 0.0).then(|| Measure { secs, bytes: rate.map(|r| (r as f64 * secs / 8.0) as u64), about: true });
+    }
+    None
+}
+
+/// 1:02:03, or 4:05.
+pub fn clock(secs: u64) -> String {
+    if secs >= 3600 { format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60) } else { format!("{}:{:02}", secs / 60, secs % 60) }
+}
+
+/// 1.4 GB, 38 MB, 512 KB.
+pub fn weight(bytes: u64) -> String {
+    let b = bytes as f64;
+    match bytes {
+        0..=1023 => format!("{bytes} B"),
+        1024..=1_048_575 => format!("{:.0} KB", b / 1024.0),
+        1_048_576..=10_485_759 => format!("{:.1} MB", b / 1048576.0),
+        10_485_760..=1_073_741_823 => format!("{:.0} MB", b / 1048576.0),
+        _ => format!("{:.2} GB", b / 1073741824.0),
     }
 }
 
@@ -575,6 +700,30 @@ mod tests {
     }
 
     #[test]
+    fn measures_films() {
+        let bx = |name: &[u8], body: &[u8]| [&(body.len() as u32 + 8).to_be_bytes()[..], name, body].concat();
+        let mvhd = |unit: u32, len: u32| bx(b"mvhd", &[&[0u8; 12][..], &unit.to_be_bytes(), &len.to_be_bytes(), &[0; 80]].concat());
+        let serve = |file: Vec<u8>| move |_: &str, at: u64, n: usize| { let at = at as usize; (at < file.len()).then(|| (file[at..file.len().min(at + n)].to_vec(), Some(file.len() as u64))) };
+        // The index at the front, and at the far end behind more than one piece of picture.
+        let front = [bx(b"ftyp", b"isom0000"), bx(b"moov", &mvhd(1000, 95_500)), bx(b"mdat", &[7; 50])].concat();
+        assert_eq!(measure("https://a.com/a.mp4", &serve(front)).unwrap().secs, 95.5);
+        let back = [bx(b"ftyp", b"isom0000"), bx(b"mdat", &vec![7; 400_000]), bx(b"moov", &mvhd(600, 60_000))].concat();
+        let size = back.len() as u64;
+        assert_eq!(measure("https://a.com/a.mp4", &serve(back)), Some(Measure { secs: 100.0, bytes: Some(size), about: false }));
+        // In fragments: the length is elsewhere. And one that never says.
+        let parts = [bx(b"ftyp", b"isom0000"), bx(b"moov", &[mvhd(1000, 0), bx(b"mvex", &bx(b"mehd", &[0, 0, 0, 0, 0, 2, 0, 0]))].concat())].concat();
+        assert_eq!(measure("https://a.com/a.mp4", &serve(parts)).unwrap().secs, 131.072);
+        assert_eq!(measure("https://a.com/a.mp4", &serve(bx(b"ftyp", b"isom0000"))), None);
+        assert_eq!(measure("https://a.com/a.mp4", &serve(b"<html>not a film at all</html>".to_vec())), None);
+        let webm = [&[0x1A, 0x45, 0xDF, 0xA3, 0x80][..], &[0x15, 0x49, 0xA9, 0x66, 0x90, 0x2A, 0xD7, 0xB1, 0x83, 0x0F, 0x42, 0x40, 0x44, 0x89, 0x84], &120_000f32.to_be_bytes()].concat();
+        assert_eq!(measure("https://a.com/a.webm", &serve(webm)).unwrap().secs, 120.0);
+        let list = |u: &str, _: u64, _: usize| Some((if u.ends_with("top.m3u8") { "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\nlo.m3u8\n#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=8000\nhi.m3u8" } else if u.ends_with("/hi.m3u8") { "#EXTM3U\n#EXTINF:60.5,\na.ts\n#EXTINF:39.5,\nb.ts\n#EXT-X-ENDLIST" } else { "#EXTM3U\n#EXTINF:6,\na.ts" }.as_bytes().to_vec(), None));
+        assert_eq!(measure("https://a.com/top.m3u8", &list), Some(Measure { secs: 100.0, bytes: Some(100_000), about: true }));
+        assert_eq!(measure("https://a.com/live.m3u8", &list), None);
+        assert_eq!((clock(3723), clock(95), weight(1_500_000_000), weight(39_000_000)), ("1:02:03".into(), "1:35".into(), "1.40 GB".into(), "37 MB".into()));
+    }
+
+    #[test]
     fn finds_videos_anywhere() {
         let v = videos(r#"<video src="/v/a.mp4?x=1&amp;y=2"></video><script>{"u":"https:\/\/c.com\/b.m3u8","w":".mp4"}</script><a href=c.WEBM>x</a><p>.mp4s</p> /v/a.mp4"#, "https://a.com/p/");
         assert_eq!(v, ["https://a.com/v/a.mp4?x=1&y=2", "https://c.com/b.m3u8", "https://a.com/p/c.WEBM"]);
@@ -590,7 +739,7 @@ mod tests {
     #[test]
     fn folds_a_site() {
         let out = std::env::temp_dir().join("pwb-test.zim");
-        let pages: Vec<Found> = ["https://a.com/shop/", "https://a.com/shop/knives/?a=1"].iter().map(|u| Found { url: u.to_string(), title: String::new(), layer: 0 }).collect();
+        let pages: Vec<Found> = ["https://a.com/shop/", "https://a.com/shop/knives/?a=1"].iter().map(|u| Found { url: u.to_string(), title: String::new(), layer: 0, videos: vec![] }).collect();
         let m = fold(&pages, false, "2026-12-22", vec![1, 2, 3], &out, &web, &mut |_, _| true).unwrap();
         assert_eq!((m.pages, m.files, m.missed), (2, 4, 0));
         let b = std::fs::read(&out).unwrap();

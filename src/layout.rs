@@ -56,6 +56,11 @@ pub enum Fit {
     Fill,
     Contain,
     Cover,
+    /// Its own size, or smaller if that's what fits.
+    Down,
+    /// This wide and high in CSS pixels (its own size, or its own shape, where nothing is given), again and again
+    /// across and down if asked.
+    Size(Option<f32>, Option<f32>, bool, bool),
 }
 
 /// How a picture meets what is already drawn under it.
@@ -72,6 +77,8 @@ pub enum Mix {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Lay {
     pub at: (f32, f32),
+    /// And this many CSS pixels further on.
+    pub off: (f32, f32),
     pub mix: Mix,
     pub fade: Option<[f32; 4]>,
     /// How see-through, 0 to 1.
@@ -80,7 +87,7 @@ pub struct Lay {
     pub filter: Option<[[f32; 4]; 3]>,
 }
 
-pub const PLAIN: Lay = Lay { at: (0.5, 0.5), mix: Mix::Plain, fade: None, solid: 1.0, filter: None };
+pub const PLAIN: Lay = Lay { at: (0.5, 0.5), off: (0.0, 0.0), mix: Mix::Plain, fade: None, solid: 1.0, filter: None };
 
 #[derive(Debug, Clone)]
 pub enum Paint {
@@ -198,7 +205,9 @@ impl Frag {
                 i.r.h = h;
             }
         }
-        for l in &mut self.links {
+        // Only its own: the element, and the link it may be.
+        let mine = 1 + self.links.first().is_some_and(|l| !l.href.starts_with('\u{2}')) as usize;
+        for l in self.links.iter_mut().take(mine) {
             if l.r.y == 0.0 && (l.r.h - old).abs() < 0.6 {
                 l.r.h = h;
             }
@@ -556,10 +565,11 @@ impl Engine<'_> {
                 _ => 0,
             };
             let f = if measure {
-                let (_, max) = self.intrinsic(n);
-                Frag { w: max, ..Frag::default() }
+                let (min, max) = self.intrinsic(n);
+                // The narrowest it can be travels as the height: nothing is drawn while measuring.
+                Frag { w: max, h: min, ..Frag::default() }
             } else {
-                self.boxed(n, cbw, Want { shrink: true, ..Want::default() }, None)
+                self.boxed(n, cbw, Want { shrink: !self.sizeless(n), cbh: self.tall, ..Want::default() }, None)
             };
             out.push(Tok::Atom(f, align));
             *space = false;
@@ -787,8 +797,8 @@ impl Engine<'_> {
                 _ => {}
             }
         }
-        // The block's own font sets a minimum line, unless the line only holds images and boxes.
-        if line.iter().any(|t| matches!(t.1, Tok::Word(..))) {
+        // The block's own font sets a minimum line, except, in old pages, for a line of nothing but images and boxes.
+        if self.dom.strict && line.iter().any(|t| matches!(t.1, Tok::Atom(..))) || line.iter().any(|t| matches!(t.1, Tok::Word(..))) {
             let (a, d) = self.m.vertical(&base.font);
             let half = (base.line - a - d) / 2.0;
             above = above.max(a + half);
@@ -1000,18 +1010,23 @@ impl Engine<'_> {
             && self.dom.tag(n) != Some("hr")
     }
 
+    /// An inline drawing with a `viewBox` and no size of its own.
+    fn sizeless(&self, n: NodeId) -> bool {
+        self.dom.tag(n) == Some("svg") && self.dom.attr(n, "width").is_none() && self.dom.attr(n, "height").is_none() && self.dom.attr(n, "viewbox").or(self.dom.attr(n, "viewBox")).is_some()
+    }
+
     /// Natural content size of a replaced element.
     fn natural(&mut self, n: NodeId) -> (f32, f32, bool) {
         let num = |v: Option<&str>| v.and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok());
         match self.dom.tag(n).unwrap_or("") {
-            "img" | "video" if self.dom.tag(n) == Some("img") || self.dom.attr(n, "poster").is_some() => {
+            "img" | "video" => {
                 let got = self.source(n).and_then(|s| self.m.image(&s));
                 let (aw, ah) = (num(self.dom.attr(n, "width")), num(self.dom.attr(n, "height")));
                 match (got, aw, ah) {
                     (Some((w, h)), _, _) => (w, h, true),
                     (None, Some(w), Some(h)) => (w, h, true),
                     (None, Some(w), None) => (w, 0.0, false),
-                    _ if self.dom.tag(n) == Some("video") => (300.0, 150.0, false),
+                    _ if self.dom.tag(n) == Some("video") => (300.0, 150.0, true),
                     _ => (0.0, 0.0, false),
                 }
             }
@@ -1024,7 +1039,7 @@ impl Engine<'_> {
                 }
             }
             "canvas" => (num(self.dom.attr(n, "width")).unwrap_or(300.0), num(self.dom.attr(n, "height")).unwrap_or(150.0), true),
-            "video" | "iframe" | "object" | "embed" => (300.0, 150.0, false),
+            "iframe" | "object" | "embed" => (300.0, 150.0, false),
             "textarea" => (num(self.dom.attr(n, "cols")).unwrap_or(20.0) * 8.0, num(self.dom.attr(n, "rows")).unwrap_or(2.0) * 18.0, false),
             "select" => (120.0, 18.0, false),
             "progress" | "meter" => (160.0, 14.0, false),
@@ -1182,7 +1197,7 @@ impl Engine<'_> {
                     line += w;
                 }
                 Tok::Atom(f, _) => {
-                    lo = lo.max(f.w);
+                    lo = lo.max(f.h);
                     line += trail + f.w;
                     trail = 0.0;
                     word = 0.0;
@@ -1258,20 +1273,25 @@ impl Engine<'_> {
             let fw = want.w.map(|v| (v - e.across()).max(0.0)).or(css_w);
             let fh = want.h.map(|v| (v - e.down()).max(0.0)).or(css_h);
             let clamp_w = |v: f32| v.min(max_w).max(min_w);
+            let clamp_h = |v: f32| v.min(max_h).max(min_h);
+            // Limits on one side carry over to the other through the picture's shape, as CSS 2.1 section 10.4 has it.
             let (rw, rh) = match (fw, fh, r) {
-                (Some(a), Some(b), _) => (clamp_w(a), b),
-                (Some(a), None, Some(r)) => (clamp_w(a), clamp_w(a) / r),
-                (Some(a), None, None) => (clamp_w(a), nh),
-                (None, Some(b), Some(r)) => (clamp_w(b * r), b),
-                (None, Some(b), None) => (clamp_w(nw), b),
+                (Some(a), Some(b), _) => (clamp_w(a), clamp_h(b)),
+                (Some(a), None, Some(r)) => (clamp_w(a), clamp_h(clamp_w(a) / r)),
+                (Some(a), None, None) => (clamp_w(a), clamp_h(nh)),
+                (None, Some(b), Some(r)) => (clamp_w(clamp_h(b) * r), clamp_h(b)),
+                (None, Some(b), None) => (clamp_w(nw), clamp_h(b)),
                 (None, None, Some(r)) => {
-                    let mut a = clamp_w(nw);
+                    // A drawing with a shape but no size takes the room there is.
+                    let mut a = clamp_w(if self.sizeless(n) && !want.shrink { avail } else { nw });
                     if a / r > max_h {
-                        a = max_h * r;
+                        a = (max_h * r).max(min_w);
+                    } else if a / r < min_h {
+                        a = (min_h * r).min(max_w);
                     }
-                    (a, a / r)
+                    (a, clamp_h(a / r))
                 }
-                (None, None, None) => (clamp_w(nw), nh),
+                (None, None, None) => (clamp_w(nw), clamp_h(nh)),
             };
             (w, fixed_h) = (rw, Some(rh));
         } else {
@@ -1536,19 +1556,34 @@ impl Engine<'_> {
             add(Paint::Rect { color, radius });
         }
         // Layers are listed front to back.
-        for layer in split_top(self.get(n, "background-image"), ',').iter().rev() {
+        let layers = split_top(self.get(n, "background-image"), ',');
+        let nth = |k: &str, i: usize| {
+            let v = split_top(self.get(n, k), ',');
+            if v.is_empty() { String::new() } else { v[i % v.len()].trim().to_string() }
+        };
+        for (i, layer) in layers.iter().enumerate().rev() {
             if let Some(g) = gradient(layer) {
                 add(Paint::Gradient { from: g.0, to: g.1, across: g.2, radius });
             } else if let Some(src) = css_url(layer) {
-                let all = format!("{} {}", self.get(n, "background"), self.get(n, "background-size"));
-                let fit = if all.contains("cover") {
-                    Fit::Cover
-                } else if all.contains("contain") || all.contains("no-repeat") {
-                    Fit::Contain
-                } else {
-                    Fit::Cover
+                let size = nth("background-size", i);
+                let repeat = nth("background-repeat", i);
+                let (rx, ry) = match repeat.split_once(' ') {
+                    Some((x, y)) => (x != "no-repeat", y.trim() != "no-repeat"),
+                    None => (!matches!(repeat.as_str(), "no-repeat" | "repeat-y"), !matches!(repeat.as_str(), "no-repeat" | "repeat-x")),
                 };
-                add(Paint::Image { src, fit, radius, lay: PLAIN });
+                let fit = match size.as_str() {
+                    "cover" => Fit::Cover,
+                    "contain" if !rx && !ry => Fit::Contain,
+                    // Repeating to fill what's left over is rare and never wanted; one centred copy reads the same.
+                    "contain" => Fit::Contain,
+                    v => {
+                        let mut two = split_top(v, ' ').into_iter();
+                        let mut one = |base: f32| two.next().filter(|t| t != "auto").and_then(|t| length::resolve(&t, self.st.font_px(n), Some(base), self.vp)).filter(|v| *v > 0.0);
+                        Fit::Size(one(w), one(h), rx, ry)
+                    }
+                };
+                let (at, off) = self.spot(n, &nth("background-position", i), 0.0);
+                add(Paint::Image { src, fit, radius, lay: Lay { at, off, ..PLAIN } });
             }
         }
         if e.b.iter().any(|b| *b > 0.0) {
@@ -1561,18 +1596,48 @@ impl Engine<'_> {
         }
     }
 
-    fn lay(&self, n: NodeId) -> Lay {
-        let side = |w: &str| match w {
-            "left" | "top" => 0.0,
-            "right" | "bottom" => 1.0,
-            w => w.strip_suffix('%').and_then(|v| v.parse::<f32>().ok()).map_or(0.5, |v| v / 100.0),
-        };
-        let at = self.get(n, "object-position").to_string();
-        let mut two = at.split_whitespace();
-        let (mut x, mut y) = (two.next().unwrap_or(""), two.next().unwrap_or(""));
-        if matches!(x, "top" | "bottom") || matches!(y, "left" | "right") {
-            std::mem::swap(&mut x, &mut y);
+    /// `right 10px center` and the like: how far along each way (0 to 1), and pixels on top of that.
+    fn spot(&self, n: NodeId, at: &str, unset: f32) -> ((f32, f32), (f32, f32)) {
+        let (mut x, mut y): (Option<(f32, f32)>, Option<(f32, f32)>) = (None, None);
+        let mut parts = split_top(at, ' ').into_iter().filter(|p| !p.is_empty()).peekable();
+        while let Some(p) = parts.next() {
+            let far = matches!(p.as_str(), "right" | "bottom");
+            let place = match p.as_str() {
+                "left" | "top" | "right" | "bottom" => {
+                    let more = parts.next_if(|q| !matches!(q.as_str(), "left" | "right" | "top" | "bottom" | "center")).unwrap_or_default();
+                    let k = more.strip_suffix('%').and_then(|v| v.parse::<f32>().ok()).map_or(0.0, |v| v / 100.0);
+                    let px = if more.ends_with('%') { 0.0 } else { length::resolve(&more, self.st.font_px(n), None, self.vp).unwrap_or(0.0) };
+                    if far { (1.0 - k, -px) } else { (k, px) }
+                }
+                "center" => (0.5, 0.0),
+                v => match v.strip_suffix('%').and_then(|v| v.parse::<f32>().ok()) {
+                    Some(k) => (k / 100.0, 0.0),
+                    None => (0.0, length::resolve(v, self.st.font_px(n), None, self.vp).unwrap_or(0.0)),
+                },
+            };
+            match p.as_str() {
+                "top" | "bottom" => {
+                    // `top left`: what came first was the vertical one.
+                    y = Some(place);
+                }
+                "left" | "right" => {
+                    if let (Some(c), None) = (x, y) {
+                        y = Some(c);
+                    }
+                    x = Some(place);
+                }
+                _ if x.is_none() => x = Some(place),
+                _ => y = Some(place),
+            }
         }
+        // One value given: the other is the middle.
+        let rest = if x.is_some() || y.is_some() { 0.5 } else { unset };
+        let (x, y) = (x.unwrap_or((rest, 0.0)), y.unwrap_or((rest, 0.0)));
+        ((x.0, y.0), (x.1, y.1))
+    }
+
+    fn lay(&self, n: NodeId) -> Lay {
+        let (at, off) = self.spot(n, self.get(n, "object-position"), 0.5);
         let mix = match self.get(n, "mix-blend-mode") {
             "screen" | "lighten" | "plus-lighter" | "color-dodge" => Mix::Screen,
             "multiply" | "darken" | "color-burn" => Mix::Multiply,
@@ -1585,7 +1650,7 @@ impl Engine<'_> {
             solid *= self.get(k, "opacity").trim().parse::<f32>().map_or(1.0, |o| o.clamp(0.0, 1.0));
             up = self.dom.nodes[k].parent;
         }
-        Lay { at: (side(x), side(y)), mix, fade, solid, filter: filter(self.get(n, "filter")) }
+        Lay { at, off, mix, fade, solid, filter: filter(self.get(n, "filter")) }
     }
 
     fn draw_replaced(&mut self, n: NodeId, w: f32, h: f32, out: &mut Frag) {
@@ -1601,11 +1666,17 @@ impl Engine<'_> {
         match tag.as_str() {
             // Whatever a script has drawn; the picture is filed under the element's number.
             "canvas" => push(r, Paint::Image { src: format!("canvas:{n}"), fit: Fit::Fill, radius: 0.0, lay }),
-            "img" | "video" if tag == "img" || self.dom.attr(n, "poster").is_some() || self.dom.attr(n, "controls").is_none() => {
+            "img" | "video" => {
+                // Dark until its picture comes, as a player is.
+                if tag == "video" && self.dom.attr(n, "autoplay").is_none() {
+                    push(r, Paint::Rect { color: Rgba(16, 16, 18, 255), radius: 0.0 });
+                }
                 if let Some(src) = self.source(n) {
                     let fit = match self.get(n, "object-fit") {
                         "cover" => Fit::Cover,
-                        "contain" | "scale-down" | "none" => Fit::Contain,
+                        "contain" => Fit::Contain,
+                        "scale-down" => Fit::Down,
+                        "none" => Fit::Size(None, None, false, false),
                         _ if tag == "video" => Fit::Contain,
                         _ => Fit::Fill,
                     };
@@ -1618,8 +1689,16 @@ impl Engine<'_> {
                         push(Rect::new(0.0, 0.0, w, h), Paint::Text { text: alt.to_string(), font: look.font, color: look.color, underline: false, strike: false });
                     }
                 }
+                if tag == "video" && plays(self.dom, n) && w > 60.0 && h > 44.0 {
+                    let d = (w.min(h) * 0.3).clamp(36.0, 76.0);
+                    let (x, y) = ((w - d) / 2.0, (h - d) / 2.0);
+                    push(Rect::new(x, y, d, d), Paint::Rect { color: Rgba(0, 0, 0, 170), radius: d / 2.0 });
+                    let font = Font { family: "Segoe UI Symbol".into(), size10: (d * 4.6) as u32, weight: 400, italic: false };
+                    let (tw, (up, down)) = (self.m.width("\u{25B6}", &font), self.m.vertical(&font));
+                    push(Rect::new(x + (d - tw) / 2.0 + d * 0.03, y + (d - up - down) / 2.0, tw, up + down), Paint::Text { text: "\u{25B6}".into(), font: std::sync::Arc::new(font), color: Rgba(255, 255, 255, 255), underline: false, strike: false });
+                }
             }
-            "video" | "iframe" | "object" | "embed" => push(r, Paint::Rect { color: Rgba(225, 225, 228, 255), radius: 0.0 }),
+            "iframe" | "object" | "embed" => push(r, Paint::Rect { color: Rgba(225, 225, 228, 255), radius: 0.0 }),
             "input" if self.dom.attr(n, "type").is_some_and(|t| t.eq_ignore_ascii_case("range")) => {
                 let v = |k: &str| self.dom.attr(n, k).and_then(|v| v.trim().parse::<f32>().ok());
                 let (lo, hi) = (v("min").unwrap_or(0.0), v("max").unwrap_or(100.0));
@@ -1750,7 +1829,9 @@ impl Engine<'_> {
                 let e = if self.dom.is_element(k) { self.edges(k, w) } else { Edges { m: [Some(0.0); 4], ..Edges::default() } };
                 let has_w = self.dom.is_element(k) && !matches!(self.get(k, "width"), "" | "auto");
                 let fill = a == 0 && !has_w && e.m[1].is_some() && e.m[3].is_some();
-                let mut f = self.boxed(k, w, Want { shrink: !fill, cbh: fixed_h, ..Want::default() }, None);
+                let wide = (fill && self.dom.is_element(k) && self.replaced(k)).then(|| (w - e.m[1].unwrap_or(0.0) - e.m[3].unwrap_or(0.0)).max(0.0));
+                let wide = wide.map(|v| v.min(self.len(k, "max-width", Some(w)).unwrap_or(f32::MAX)));
+                let mut f = self.boxed(k, w, Want { w: wide, shrink: !fill, cbh: fixed_h, ..Want::default() }, None);
                 if let Some(b) = self.flex_of(k, fixed_h).2 {
                     if b > f.h {
                         f.grow(b);
@@ -1761,6 +1842,21 @@ impl Engine<'_> {
             let used: f32 = frags.iter().map(|(_, _, f)| f.h + f.margin(0) + f.margin(2)).sum::<f32>() + rg * (frags.len() as f32 - 1.0);
             let height = fixed_h.unwrap_or(used.max(min_h));
             let mut free = height - used;
+            // Too tall for a box of fixed height: pictures that may shrink give way.
+            if fixed_h.is_some() && free < -0.5 {
+                let gives: Vec<f32> = frags.iter().map(|(k, _, f)| {
+                    let may = self.dom.is_element(*k) && self.replaced(*k) && (self.len(*k, "min-height", None) == Some(0.0) || self.clips(*k) || self.get(*k, "height").ends_with('%'));
+                    if may { self.flex_of(*k, None).1 * f.h } else { 0.0 }
+                }).collect();
+                let all: f32 = gives.iter().sum();
+                if all > 0.0 {
+                    for ((k, a, f), g) in frags.iter_mut().zip(&gives).filter(|x| *x.1 > 0.0) {
+                        let h = (f.h + free * g / all).max(0.0);
+                        self.relay(*k, w, f, h, *a);
+                    }
+                    free = 0.0;
+                }
+            }
             let grow: f32 = frags.iter().map(|(k, ..)| self.flex_of(*k, None).0).sum();
             if free > 0.5 && grow > 0.0 {
                 for (k, a, f) in &mut frags {
@@ -1821,11 +1917,19 @@ impl Engine<'_> {
             let extra = if self.get(k, "box-sizing") == "border-box" { 0.0 } else { e.across() };
             let (grow, shrink, basis) = self.flex_of(k, Some(w));
             let css_w = self.len(k, "width", Some(w)).map(|v| v + extra);
-            let content = (max - m + more).max(0.0);
+            let mut content = (max - m + more).max(0.0);
+            // A picture's own width may come from its height, or from limits that need the container's size.
+            let picture = self.replaced(k);
+            if picture && css_w.is_none() {
+                let tall = fixed_h.filter(|_| !self.get(n, "flex-wrap").starts_with("wrap") && align(self, k) == 0 && matches!(self.get(k, "height"), "" | "auto") && e.m[0].is_some() && e.m[2].is_some()).map(|h| h - e.m[0].unwrap_or(0.0) - e.m[2].unwrap_or(0.0));
+                content = self.boxed(k, w, Want { h: tall, cbh: fixed_h, shrink: true, ..Want::default() }, None).w;
+            }
             let base = basis.map(|b| b + extra).or(css_w).unwrap_or(content).max(e.across());
             let lo = match self.len(k, "min-width", Some(w)) {
                 Some(v) => v + extra,
                 None if self.clips(k) => 0.0,
+                None if picture && css_w.is_none() => content,
+                None if picture => (max - m + more).max(0.0).min(css_w.unwrap_or(f32::MAX)),
                 None => (min - m + more).max(0.0).min(css_w.unwrap_or(f32::MAX)),
             };
             let hi = self.len(k, "max-width", Some(w)).map_or(f32::MAX, |v| v + extra);
@@ -1900,7 +2004,7 @@ impl Engine<'_> {
             let each = if autos > 0.0 { free.max(0.0) / autos } else { 0.0 };
             for (k, a, mut f) in frags {
                 let room = line - f.h - f.margin(0) - f.margin(2);
-                if a == 0 && room > 0.5 && f.m[0].is_some() && f.m[2].is_some() && (!self.dom.is_element(k) || matches!(self.get(k, "height"), "" | "auto")) && !(self.dom.is_element(k) && self.replaced(k)) {
+                if a == 0 && room > 0.5 && f.m[0].is_some() && f.m[2].is_some() && (!self.dom.is_element(k) || matches!(self.get(k, "height"), "" | "auto")) {
                     let (h, fw) = (f.h + room, f.w);
                     self.relay_w(k, w, &mut f, fw, h);
                 }
@@ -1935,7 +2039,9 @@ impl Engine<'_> {
         let nested = self.dom.is_element(k)
             && (matches!(self.st.display(k), "flex" | "grid" | "inline-flex" | "inline-grid")
                 || self.dom.nodes[k].children.iter().any(|&c| self.dom.is_element(c) && (self.get(c, "height").ends_with('%') || self.out_of_flow(c))));
-        if nested && self.relays < 3 {
+        if self.dom.is_element(k) && self.replaced(k) {
+            *f = self.boxed(k, cbw, Want { w: Some(w), h: Some(h), cbh: Some(h), shrink: false }, None);
+        } else if nested && self.relays < 3 {
             self.relays += 1;
             *f = self.boxed(k, cbw, Want { w: Some(w), h: Some(h), cbh: Some(h), shrink: false }, None);
             self.relays -= 1;
@@ -2267,6 +2373,10 @@ impl Engine<'_> {
             let (cw, ch) = (xs[c + cs] - cg - xs[c], ys[r + rs] - rg - ys[r]);
             let own = if self.dom.is_element(k) { self.get(k, "align-self") } else { "" };
             let a = if own.is_empty() || own == "auto" { ai.clone() } else { own.to_string() };
+            if self.dom.is_element(k) && self.get(k, "height").ends_with('%') && self.replaced(k) {
+                let shrink = matches!(j.as_str(), "center" | "start" | "end" | "flex-start" | "flex-end" | "left" | "right");
+                f = self.boxed(k, cw, Want { shrink, cbh: Some(ch), ..Want::default() }, None);
+            }
             let room = ch - f.h - f.margin(0) - f.margin(2);
             let stretch = !matches!(a.as_str(), "center" | "start" | "end" | "flex-start" | "flex-end" | "baseline");
             if stretch && room > 0.5 && self.dom.is_element(k) && matches!(self.get(k, "height"), "" | "auto") && !self.replaced(k) {
@@ -2460,10 +2570,22 @@ impl Engine<'_> {
     }
 }
 
+/// The film a `<video>` names, in itself or in a `<source>`.
+pub fn film(dom: &Dom, n: NodeId) -> Option<String> {
+    let of = |n| ["src", "data-src"].iter().find_map(|k| dom.attr(n, k)).map(str::trim).filter(|s| !s.is_empty() && !s.starts_with("blob:")).map(str::to_string);
+    of(n).or_else(|| dom.descendants(n).into_iter().filter(|&c| dom.tag(c) == Some("source")).find_map(of))
+}
+
+/// Something to press play on, not a moving backdrop.
+pub fn plays(dom: &Dom, n: NodeId) -> bool {
+    dom.tag(n) == Some("video") && (dom.attr(n, "controls").is_some() || dom.attr(n, "autoplay").is_none())
+}
+
 /// `src`, or the first address of `srcset` or a lazy-loading attribute when `src` is missing or a placeholder.
 pub fn image_source(dom: &Dom, n: NodeId) -> Option<String> {
     if dom.tag(n) == Some("video") {
-        return dom.attr(n, "poster").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        // Without a cover, a frame from the film itself.
+        return dom.attr(n, "poster").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).or_else(|| film(dom, n).map(|f| format!("film:{f}")));
     }
     let src = dom.attr(n, "src").map(str::trim).filter(|s| !s.is_empty() && !s.starts_with("data:image/svg"));
     let lazy = ["data-src", "data-lazy-src", "data-original"].iter().find_map(|a| dom.attr(n, a)).filter(|s| !s.trim().is_empty());

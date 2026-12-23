@@ -67,6 +67,7 @@ impl<'a> Parser<'a> {
                 self.add(NodeData::Comment(body.to_string()));
                 self.pos += end.map_or(rest.len(), |e| e + 3);
             } else if rest.starts_with("<!") || rest.starts_with("<?") {
+                self.dom.strict |= rest.get(2..9).is_some_and(|d| d.eq_ignore_ascii_case("doctype"));
                 self.pos += rest.find('>').map_or(rest.len(), |i| i + 1); // doctype, processing instruction
             } else if rest.starts_with("</") && rest[2..].starts_with(|c: char| c.is_ascii_alphabetic()) {
                 let end = rest.find('>').unwrap_or(rest.len());

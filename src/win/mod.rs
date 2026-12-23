@@ -17,7 +17,9 @@ mod load;
 mod map;
 mod net;
 mod panel;
+mod player;
 pub mod private;
+mod relay;
 mod shelf;
 mod speech;
 mod text;
@@ -52,12 +54,14 @@ const MSG_VIDEO: u32 = 0x8009;
 const MSG_TYPED: u32 = 0x800A;
 const MSG_TYPE: u32 = 0x800B;
 const MSG_CHOOSE: u32 = 0x800C;
-const MSG_CRAWL: u32 = 0x800D;
-const MSG_FORGET: u32 = 0x800E;
-const TIMER_CRAWL: usize = 7;
+const MSG_CRAWL: u32 = 0x800E;
+const MSG_FORGET: u32 = 0x800F;
+const TIMER_CRAWL: usize = 8;
+const MSG_PLAY: u32 = 0x800D;
 const TIMER_SAID: usize = 4;
 const TIMER_READING: usize = 5;
 const TIMER_STUCK: usize = 6;
+const TIMER_RATE: usize = 7;
 /// Seconds with a page in front of someone before it is remembered.
 const READ: u64 = 30;
 const TIMER_RELAYOUT: usize = 1;
@@ -177,6 +181,11 @@ struct Browser {
     /// A snapshot run that first does something by hand: `drag`, `mock` or `map`.
     act: String,
     said: String,
+    /// How fast bytes are moving, in words.
+    rate: String,
+    /// The film pressed on, and one to open in the player.
+    film: Option<String>,
+    play: Option<(String, String, String)>,
     /// The side panel's conversation: (from the owner, words).
     chat: Vec<(bool, String)>,
     thinking: bool,
@@ -212,7 +221,7 @@ pub fn run(address: Option<&str>, snap: Option<&str>) {
         let lesson = address.and_then(|a| a.strip_prefix("lesson:")).and_then(|n| n.parse::<usize>().ok()).filter(|_| snap.is_some());
         wire::load_sites();
         // `drag:`, `mock:` or `map:` before an address does that to the page before the picture is taken.
-        let (act, address) = match address.and_then(|a| a.split_once(':')).filter(|a| snap.is_some() && ["drag", "mock", "map", "form", "tabs", "press", "crawl", "follow"].contains(&a.0)) {
+        let (act, address) = match address.and_then(|a| a.split_once(':')).filter(|a| snap.is_some() && ["drag", "mock", "map", "thumbs", "form", "tabs", "press", "crawl", "follow"].contains(&a.0)) {
             Some((a, rest)) => (a.to_string(), Some(rest)),
             None => (String::new(), address),
         };
@@ -288,6 +297,9 @@ pub fn run(address: Option<&str>, snap: Option<&str>) {
                 snap: snap.map(str::to_string),
                 act: act.clone(),
                 said: String::new(),
+                rate: String::new(),
+                film: None,
+                play: None,
                 chat: vec![],
                 thinking: false,
                 reading: (0, 0),
@@ -301,6 +313,7 @@ pub fn run(address: Option<&str>, snap: Option<&str>) {
                 light: std::cell::Cell::new(false),
             })
         });
+        SetTimer(hwnd, TIMER_RATE, 500, null());
         with(|b| {
             b.resized();
             if lesson.is_some() {
@@ -464,6 +477,8 @@ impl Browser {
         } else {
             cookies::drop_secret();
             live::drop_secret();
+            // What was playing goes with it.
+            unsafe { PostMessageW(player::OPEN.load(SeqCst) as H, 0x10, 0, 0) };
             let (tabs, front) = self.aside.take().unwrap_or((vec![Tab::default()], 0));
             self.tabs = tabs;
             self.unpark(front);
@@ -489,7 +504,7 @@ impl Browser {
         let hit = |i: &&layout::Item| !i.fixed && i.r.contains(px, py) && i.clip.map_or(true, |c| c.contains(px, py)) && i.r.w > 24.0 && i.r.h > 24.0;
         self.view.as_ref()?.items.iter().rev().filter(hit).find_map(|i| match &i.paint {
             // A canvas takes its own drags.
-            Paint::Image { src, .. } if !src.starts_with("canvas:") => Some(url::join(&p.base, src)),
+            Paint::Image { src, .. } if !src.starts_with("canvas:") && !src.starts_with("film:") => Some(url::join(&p.base, src)),
             _ => None,
         })
     }
@@ -511,6 +526,47 @@ impl Browser {
 
     fn take_videos(&mut self, list: Vec<String>) {
         let (page, title) = self.page.as_ref().map_or(Default::default(), |p| (p.url.clone(), p.title.clone()));
+        self.take_from(list, page, title);
+    }
+
+    /// The film of the `<video>` under the mouse; empty if the page feeds it in a way that can't be followed.
+    fn film_at(&self, x: i32, y: i32) -> Option<String> {
+        if y < self.top() || x >= self.size.0 - self.px(12.0) || self.in_dock(x, y) || self.link_at(x, y).is_some_and(|l| l.starts_with("http")) {
+            return None;
+        }
+        let s = self.scale();
+        let (px, py) = (x as f32 / s + self.scroll.0, (y - self.top()) as f32 / s + self.scroll.1);
+        let (v, p) = (self.view.as_ref()?, self.page.as_ref()?);
+        let n = v.boxes.iter().rev().find(|b| self.under(b.1, b.2, px, py) && p.dom.tag(b.0) == Some("video"))?.0;
+        if !layout::plays(&p.dom, n) {
+            return None;
+        }
+        Some(layout::film(&p.dom, n).map(|f| url::join(&p.base, &f)).or_else(|| p.videos.first().cloned()).unwrap_or_default())
+    }
+
+    /// Open the player on a film from this page.
+    fn watch(&mut self, film: String) {
+        if film.is_empty() {
+            return self.say("This page feeds its video through scripts in a way pwb can't play yet. Right-click for your other browser.".into());
+        }
+        let (page, title) = self.page.as_ref().map_or(Default::default(), |p| (p.url.clone(), p.title.clone()));
+        self.play = Some((film, page, title));
+        unsafe { PostMessageW(self.hwnd, MSG_PLAY, 0, 0) };
+    }
+
+    /// Go to a film's place on its page.
+    fn show_film(&mut self, page: &str, film: &str) {
+        let to = format!("film:{film}");
+        if url::without_fragment(&self.here()) == url::without_fragment(page) {
+            self.jump(&to);
+            self.redraw();
+        } else {
+            self.open(page);
+        }
+        self.goto = Some(to);
+    }
+
+    fn take_from(&mut self, list: Vec<String>, page: String, title: String) {
         if private::on() {
             for v in &list {
                 private::later(v, &page, &title);
@@ -576,7 +632,7 @@ impl Browser {
         let head = d.1 + self.px(28.0);
         let body = Px(d.0 + self.px(8.0), head, d.2 - self.px(8.0), d.3 - self.px(26.0));
         if let (true, Some(p)) = (self.dock_open, &self.relief.1) {
-            let f = raster::fitted(body, p.w, p.h, layout::Fit::Contain, (0.5, 0.5));
+            let f = raster::fitted(body, p.w, p.h, layout::Fit::Contain, (0.5, 0.5), (0.0, 0.0), 1.0);
             let (w, h) = ((f.2 - f.0).max(1) as usize, (f.3 - f.1).max(1) as usize);
             c.picture(&raster::scale(p, w, h), f.0, f.1, f, all, 0.0, &layout::PLAIN);
         }
@@ -660,6 +716,11 @@ impl Browser {
                         }
                         Err(e) => e,
                     });
+                }
+            }
+            2000.. => {
+                if let Some(v) = self.page.as_ref().and_then(|p| p.videos.get(n - 2000).cloned()) {
+                    self.watch(v);
                 }
             }
             1000.. => {
@@ -1363,8 +1424,9 @@ impl Browser {
             let (base, from) = (p.base.clone(), p.url.clone());
             std::thread::spawn(move || loop {
                 let Some(src) = list.lock().ok().and_then(|mut l| l.pop()) else { return };
+                let film = src.strip_prefix("film:").map(|f| url::join(&base, f));
                 let full = url::join(&base, &src);
-                let pic = net::fetch(&full, Some(&from)).ok().filter(|r| r.status < 400).and_then(|r| net::decode_image(&r.body));
+                let pic = if let Some(f) = film { frames::still(&f, &from, 0.0, 1080) } else { net::fetch(&full, Some(&from)).ok().filter(|r| r.status < 400).and_then(|r| net::decode_image(&r.body)) };
                 if tx.send(News::Picture(id, src, pic)).is_err() {
                     return;
                 }
@@ -1412,6 +1474,17 @@ impl Browser {
     }
 
     fn jump(&mut self, name: &str) {
+        if let Some(f) = name.strip_prefix("film:") {
+            let bare = |u: &str| u.split(['?', '#']).next().unwrap_or("").to_string();
+            let (Some(v), Some(p)) = (&self.view, &self.page) else { return };
+            let films: Vec<_> = v.boxes.iter().filter(|b| p.dom.tag(b.0) == Some("video")).collect();
+            // The very one; or, where scripts name the film, the first there is.
+            let one = films.iter().find(|b| layout::film(&p.dom, b.0).is_some_and(|s| bare(&url::join(&p.base, &s)) == bare(f))).or(films.first());
+            if let Some(y) = one.map(|b| b.1.y) {
+                self.scroll.1 = (y - 40.0).max(0.0);
+            }
+            return self.clamp();
+        }
         if let Some(v) = &self.view {
             let y = v.anchors.iter().find(|a| a.0 == name).map(|a| a.1).or(matches!(name, "" | "top").then_some(0.0));
             if let Some(y) = y {
@@ -1611,7 +1684,7 @@ impl Browser {
                 Paint::Border { width, color, radius } => c.border(b, clip, width.map(|v| v * s), *color, radius * s),
                 Paint::Image { src, fit, radius, lay } => {
                     let Some(pic) = self.pictures.get(src) else { continue };
-                    let f = raster::fitted(b, pic.w, pic.h, *fit, lay.at);
+                    let f = raster::fitted(b, pic.w, pic.h, *fit, lay.at, lay.off, s);
                     let (fw, fh) = ((f.2 - f.0) as usize, (f.3 - f.1) as usize);
                     if fw == 0 || fh == 0 || fw * fh > 40_000_000 {
                         continue;
@@ -1626,7 +1699,32 @@ impl Browser {
                             Arc::new(match &lay.filter { Some(m) => raster::filtered(&p, m), None => p })
                         })
                     };
-                    c.picture(img, f.0, f.1, if *fit == layout::Fit::Contain { f } else { b }, clip, radius * s, lay);
+                    let layout::Fit::Size(_, _, rx, ry) = *fit else {
+                        c.picture(img, f.0, f.1, if *fit == layout::Fit::Contain { f } else { b }, clip, radius * s, lay);
+                        continue;
+                    };
+                    // Again and again: small ones are first joined into a larger piece, so there are few to draw.
+                    let few = |yes: bool, n: usize| if yes { 256usize.div_ceil(n).max(1) } else { 1 };
+                    let (nx, ny) = (few(rx, fw), few(ry, fh));
+                    let img = if (nx, ny) == (1, 1) { img.clone() } else {
+                        let img = img.clone();
+                        self.scaled.entry((format!("tiles:{src}"), fw, fh, (nx * 1000 + ny) as u64)).or_insert_with(|| Arc::new(raster::tiled(&img, nx, ny))).clone()
+                    };
+                    let (iw, ih) = (img.w as i32, img.h as i32);
+                    let see = b.and(clip);
+                    // The first copy that reaches into view.
+                    let first = |at: i32, step: i32, edge: i32, yes: bool| if yes { at + (edge - at).div_euclid(step) * step } else { at };
+                    let mut y = first(f.1, ih, see.1, ry);
+                    while y < see.3 {
+                        let mut x = first(f.0, iw, see.0, rx);
+                        while x < see.2 {
+                            c.picture(&img, x, y, b, clip, radius * s, lay);
+                            if !rx { break; }
+                            x += iw;
+                        }
+                        if !ry { break; }
+                        y += ih;
+                    }
                 }
                 Paint::Text { text, font, color, underline, strike } => {
                     if color.3 < 20 {
@@ -1730,6 +1828,16 @@ impl Browser {
             unsafe { GdiFlush() };
             c.fill(r, all, Rgba(28, 25, 21, 255), 0.0);
             gdi.draw(dc, &note, &small, Rgba(220, 210, 194, 255), pad, h - bh + self.px(4.0), RECT { left: 0, top: r.1, right: r.2, bottom: h });
+        }
+        // How fast things are moving, at the other end.
+        if !self.rate.is_empty() {
+            let small = Font { family: "Segoe UI".into(), size10: 120, weight: 600, italic: false };
+            let tw = (crate::layout::Metrics::width(&mut gdi, &self.rate, &small) * self.dpi) as i32;
+            let (pad, bh, edge) = (self.px(8.0), self.px(24.0), w - self.px(12.0));
+            let r = Px(edge - tw - 2 * pad, h - bh, edge, h);
+            unsafe { GdiFlush() };
+            c.fill(r, all, Rgba(28, 25, 21, 255), 0.0);
+            gdi.draw(dc, &self.rate, &small, BRASS, r.0 + pad, h - bh + self.px(4.0), RECT { left: r.0, top: r.1, right: r.2, bottom: h });
         }
         unsafe { GdiFlush() };
     }
@@ -1841,6 +1949,7 @@ impl Browser {
                 }
             }
             Hot::None => {
+                self.film = self.film_at(x, y);
                 self.lift = self.image_at(x, y).map(|i| (i, x, y, false));
                 if x >= self.size.0 - self.px(12.0) && y > self.top() {
                     let page = self.viewport().height * 0.9;
@@ -1886,6 +1995,10 @@ impl Browser {
                 self.relieve(src);
             }
             return self.redraw();
+        }
+        // The page hears about the press as well.
+        if let Some(f) = self.film.take().filter(|f| self.film_at(x, y).as_ref() == Some(f)) {
+            self.watch(f);
         }
         if self.live_up(x, y) {
             return;
@@ -2225,6 +2338,12 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
             menu(h, false);
             return 0;
         }
+        MSG_PLAY => {
+            if let Some((f, p, t)) = with(|b| b.play.take()).flatten() {
+                player::open(h, &f, &p, &t, false);
+            }
+            return 0;
+        }
         MSG_VIDEO => {
             menu(h, true);
             return 0;
@@ -2237,6 +2356,16 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
         0x4A => return drive::answer(h, l),
         0x0113 if w == TIMER_CRAWL => {
             with(|b| b.crawl_on());
+            return 0;
+        }
+        0x0113 if w == TIMER_RATE => {
+            with(|b| {
+                let now = net::meter();
+                if now != b.rate {
+                    b.rate = now;
+                    b.redraw();
+                }
+            });
             return 0;
         }
         0x0113 if w == TIMER_READING => {
@@ -2374,10 +2503,56 @@ unsafe fn rehearse(h: H) -> bool {
         }
         "map" => {
             PostMessageW(h, MSG_MAP, 1, 0);
-            wait(9000, "")
+            wait(15000, "")
+        }
+        "thumbs" => {
+            PostMessageW(h, MSG_MAP, 1, 0);
+            wait(9000, "thumbs2")
+        }
+        "thumbs2" => {
+            map::view(2);
+            wait(12000, "")
         }
         _ => true,
     }
+}
+
+/// `pwb film <address> [out.bmp]`: measure a film, save a frame of it, then play it without sound and press the buttons.
+pub fn try_film(address: &str, out: Option<&str>) -> i32 {
+    wire::load_sites();
+    println!("measured: {:?}", crate::site::measure(address, &|u, from, n| net::part(u, address, net::NO_COOKIES, from, n)));
+    let still = frames::still(address, address, 0.12, 360);
+    println!("still: {:?}", still.as_ref().map(|b| (b.w, b.h)));
+    if let (Some(b), Some(o)) = (&still, out) {
+        let _ = std::fs::write(o, bench::bmp(b));
+    }
+    unsafe {
+        SetProcessDpiAwarenessContext(-4);
+        CoInitializeEx(null(), 2);
+        player::open(null_mut(), address, address, "Test", true);
+        let start = std::time::Instant::now();
+        let steps = [(6.0, ""), (7.0, "Seek"), (13.0, "Play"), (15.0, "Play"), (18.0, "Speed"), (22.0, "")];
+        let (mut n, mut m) = (0, std::mem::zeroed::<MSG>());
+        SetTimer(player::OPEN.load(SeqCst) as H, 9, 100, null());
+        while n < steps.len() && GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+            let t = start.elapsed().as_secs_f64();
+            if t >= steps[n].0 {
+                println!("{t:.0}s: at, length, state, note: {:?}   {}", player::report(), net::meter());
+                if !steps[n].1.is_empty() {
+                    println!("     press {}", steps[n].1);
+                    player::press(steps[n].1);
+                }
+                n += 1;
+            }
+        }
+        if let Some(o) = out {
+            save(player::OPEN.load(SeqCst) as H, &o.replace(".bmp", "-player.bmp"));
+        }
+        DestroyWindow(player::OPEN.load(SeqCst) as H);
+    }
+    0
 }
 
 unsafe fn words_in(h: H) -> String {
@@ -2559,10 +2734,16 @@ unsafe fn menu(h: H, videos: bool) {
     let scripts = with(|b| live::allowed(&b.here())).unwrap_or(true);
     if videos {
         for (i, v) in films.iter().take(20).enumerate() {
-            add(1000 + i, &format!("{}   ({})", bench::tidy_name(v), url::split(v).map_or("", |x| x.1)));
+            add(2000 + i, &format!("Play {}", bench::tidy_name(v)));
+        }
+        if !films.is_empty() {
+            line();
+        }
+        for (i, v) in films.iter().take(20).enumerate() {
+            add(1000 + i, &format!("Save {}   ({})", bench::tidy_name(v), url::split(v).map_or("", |x| x.1)));
         }
         if films.len() > 1 {
-            add(6, &format!("All {} of them", films.len()));
+            add(6, &format!("Save all {} of them", films.len()));
         }
         if !films.is_empty() {
             line();

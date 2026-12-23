@@ -169,17 +169,40 @@ pub fn filtered(img: &Bitmap, m: &[[f32; 4]; 3]) -> Bitmap {
 }
 
 /// The box an image fills inside `b`: the whole box, or the largest or smallest one with the image's own shape.
-pub fn fitted(b: Px, iw: usize, ih: usize, fit: Fit, at: (f32, f32)) -> Px {
+/// `s` is screen pixels per CSS pixel.
+pub fn fitted(b: Px, iw: usize, ih: usize, fit: Fit, at: (f32, f32), off: (f32, f32), s: f32) -> Px {
     let (w, h) = ((b.2 - b.0) as f32, (b.3 - b.1) as f32);
     let (kx, ky) = (w / iw.max(1) as f32, h / ih.max(1) as f32);
     let k = match fit {
         Fit::Fill => return b,
         Fit::Cover => kx.max(ky),
         Fit::Contain => kx.min(ky),
+        Fit::Down => kx.min(ky).min(s),
+        Fit::Size(..) => s,
     };
-    let (nw, nh) = ((iw as f32 * k).round() as i32, (ih as f32 * k).round() as i32);
-    let (x, y) = (b.0 + ((b.2 - b.0 - nw) as f32 * at.0) as i32, b.1 + ((b.3 - b.1 - nh) as f32 * at.1) as i32);
+    let (mut nw, mut nh) = (iw as f32 * k, ih as f32 * k);
+    if let Fit::Size(sw, sh, ..) = fit {
+        let shape = iw.max(1) as f32 / ih.max(1) as f32;
+        (nw, nh) = match (sw, sh) {
+            (Some(a), Some(b)) => (a * s, b * s),
+            (Some(a), None) => (a * s, a * s / shape),
+            (None, Some(b)) => (b * s * shape, b * s),
+            _ => (nw, nh),
+        };
+    }
+    let (nw, nh) = ((nw.round() as i32).max(1), (nh.round() as i32).max(1));
+    let (x, y) = (b.0 + ((b.2 - b.0 - nw) as f32 * at.0 + off.0 * s) as i32, b.1 + ((b.3 - b.1 - nh) as f32 * at.1 + off.1 * s) as i32);
     Px(x, y, x + nw, y + nh)
+}
+
+/// Side by side and one under another.
+pub fn tiled(img: &Bitmap, across: usize, down: usize) -> Bitmap {
+    let mut px = Vec::with_capacity(img.px.len() * across * down);
+    for y in 0..img.h * down {
+        let row = &img.px[(y % img.h) * img.w..][..img.w];
+        (0..across).for_each(|_| px.extend_from_slice(row));
+    }
+    Bitmap { w: img.w * across, h: img.h * down, px }
 }
 
 /// Resize quickly, for pictures that change many times a second: blends between neighbours, on several threads.
@@ -314,7 +337,13 @@ mod tests {
         let flat = Bitmap { w: 3, h: 3, px: vec![0xFF12_3456; 9] };
         assert!(scale(&flat, 7, 5).px.iter().all(|p| *p == 0xFF12_3456));
         assert!(scale(&flat, 2, 1).px.iter().all(|p| *p == 0xFF12_3456));
-        assert_eq!(fitted(Px(0, 0, 100, 100), 200, 100, Fit::Contain, (0.5, 0.5)), Px(0, 25, 100, 75));
+        assert_eq!(fitted(Px(0, 0, 100, 100), 200, 100, Fit::Contain, (0.5, 0.5), (0.0, 0.0), 1.0), Px(0, 25, 100, 75));
+        let size = |fit, at, off, s| fitted(Px(0, 0, 100, 100), 40, 20, fit, at, off, s);
+        assert_eq!(size(Fit::Size(None, None, false, false), (1.0, 0.0), (-10.0, 5.0), 1.0), Px(50, 5, 90, 25));
+        assert_eq!(size(Fit::Size(Some(20.0), None, true, true), (0.0, 0.0), (0.0, 0.0), 2.0), Px(0, 0, 40, 20));
+        assert_eq!(size(Fit::Down, (0.5, 0.5), (0.0, 0.0), 1.0), Px(30, 40, 70, 60));
+        let t = tiled(&Bitmap { w: 2, h: 1, px: vec![1, 2] }, 2, 2);
+        assert_eq!((t.w, t.h, t.px), (4, 2, vec![1, 2, 1, 2, 1, 2, 1, 2]));
     }
     #[test]
     fn light_and_dark_pictures_mix() {

@@ -6,7 +6,9 @@ use super::wire::{self, Trade};
 use crate::raster::Bitmap;
 use crate::url;
 use std::ptr::{null, null_mut};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 const MAX_BODY: usize = 90 << 20;
 
@@ -161,7 +163,7 @@ fn logged(method: &str, address: &str, headers: &str, body: &[u8], referrer: Opt
 /// One request over the network, written down nowhere.
 pub fn exchange(method: &str, address: &str, headers: &str, data: &[u8], referrer: Option<&str>, off: u32, sent: &mut String) -> Result<Reply, String> {
     let mut body = vec![];
-    let mut r = stream(method, address, headers, data, referrer, off, sent, &mut |_, _, b| {
+    let mut r = stream(method, address, headers, data, referrer, off, sent, &mut |_, _, _, b| {
         body.extend_from_slice(b);
         if body.len() > MAX_BODY { Err("That file is too large to show.".into()) } else { Ok(()) }
     })?;
@@ -169,9 +171,54 @@ pub fn exchange(method: &str, address: &str, headers: &str, data: &[u8], referre
     Ok(r)
 }
 
-/// The same, handing over the body as it arrives: `take` gets the status, the kind and the next bytes.
+/// Bytes in and out since the start.
+static DOWN: AtomicU64 = AtomicU64::new(0);
+static UP: AtomicU64 = AtomicU64::new(0);
+
+/// How fast things are moving, in words: down and up. Empty when nothing has moved for a few seconds.
+pub fn meter() -> String {
+    struct Last { at: Instant, moved: Instant, seen: (u64, u64), rate: (f64, f64) }
+    static L: Mutex<Option<Last>> = Mutex::new(None);
+    let Ok(mut l) = L.lock() else { return String::new() };
+    let (now, seen) = (Instant::now(), (DOWN.load(Relaxed), UP.load(Relaxed)));
+    let l = l.get_or_insert(Last { at: now, moved: now, seen, rate: (0.0, 0.0) });
+    let secs = (now - l.at).as_secs_f64();
+    if secs >= 0.45 {
+        if seen != l.seen {
+            l.moved = now;
+        }
+        // Half old, half new: steady enough to read.
+        let mix = |old: f64, a: u64, b: u64| { let r = (a - b) as f64 / secs; if r + old < 1.0 { 0.0 } else { (old + r) / 2.0 } };
+        l.rate = (mix(l.rate.0, seen.0, l.seen.0), mix(l.rate.1, seen.1, l.seen.1));
+        (l.at, l.seen) = (now, seen);
+    }
+    if seen == (0, 0) || (now - l.moved).as_secs_f64() > 3.0 {
+        return String::new();
+    }
+    format!("\u{2193} {}/s   \u{2191} {}/s", crate::site::weight(l.rate.0 as u64), crate::site::weight(l.rate.1 as u64))
+}
+
+/// A stretch of a file: its bytes, and how long the whole file is.
+pub fn part(address: &str, page: &str, off: u32, from: u64, n: usize) -> Option<(Vec<u8>, Option<u64>)> {
+    let (mut body, mut total) = (vec![], None);
+    let ask = format!("Accept: */*\r\nAccept-Encoding: identity\r\nRange: bytes={from}-{}\r\n", from + n as u64 - 1);
+    let r = stream("GET", address, &ask, b"", Some(page), off, &mut String::new(), &mut |status, kind, head, b| {
+        // A site that sends the whole file when asked for its middle is no help.
+        if status >= 300 || kind.contains("html") || (from > 0 && status != 206) {
+            return Err("no".into());
+        }
+        let field = |k: &str| head.lines().filter_map(|l| l.split_once(':')).find(|l| l.0.trim().eq_ignore_ascii_case(k)).map(|l| l.1.trim());
+        total = if status == 206 { field("content-range").and_then(|r| r.rsplit('/').next()) } else { field("content-length") }.and_then(|v| v.parse().ok());
+        body.extend_from_slice(b);
+        if body.len() >= n { Err("enough".into()) } else { Ok(()) }
+    });
+    body.truncate(n);
+    (!body.is_empty() && (r.is_ok() || body.len() == n)).then_some((body, total))
+}
+
+/// The same, handing over the body as it arrives: `take` gets the status, the kind, the headers and the next bytes.
 #[allow(clippy::too_many_arguments)]
-pub fn stream(method: &str, address: &str, headers: &str, data: &[u8], referrer: Option<&str>, off: u32, sent: &mut String, take: &mut dyn FnMut(u32, &str, &[u8]) -> Result<(), String>) -> Result<Reply, String> {
+pub fn stream(method: &str, address: &str, headers: &str, data: &[u8], referrer: Option<&str>, off: u32, sent: &mut String, take: &mut dyn FnMut(u32, &str, &str, &[u8]) -> Result<(), String>) -> Result<Reply, String> {
     let (scheme, host, path) = url::split(address).ok_or("That isn't a web address.")?;
     let secure = match scheme {
         "https" => true,
@@ -218,6 +265,7 @@ pub fn stream(method: &str, address: &str, headers: &str, data: &[u8], referrer:
         let n = data.len() as u32;
         let ok = WinHttpSendRequest(req.0, head.as_ptr(), u32::MAX, data.as_ptr() as _, n, n, 0) != 0 && WinHttpReceiveResponse(req.0, null_mut()) != 0;
         let code = GetLastError();
+        UP.fetch_add((method.len() + clean.len() + headers.len() + data.len() + 60) as u64, Relaxed);
         // What really went out, cookies included; its first line repeats the method and path.
         let real = raw_headers(req.0, 0x8000_0000);
         *sent = real.split_once("\r\n").map_or(String::new(), |x| x.1.trim_end().to_string());
@@ -225,6 +273,7 @@ pub fn stream(method: &str, address: &str, headers: &str, data: &[u8], referrer:
             return Err(why(code, name));
         }
         let head = raw_headers(req.0, 0);
+        DOWN.fetch_add(head.len() as u64, Relaxed);
         let (mut status, mut n) = (0u32, 4u32);
         WinHttpQueryHeaders(req.0, 19 | 0x2000_0000, null(), &mut status as *mut u32 as _, &mut n, null_mut());
         let mut buf = vec![0u16; 1024];
@@ -256,7 +305,8 @@ pub fn stream(method: &str, address: &str, headers: &str, data: &[u8], referrer:
                 break;
             }
             size += got as u64;
-            take(status, &kind, &chunk[..got as usize])?;
+            DOWN.fetch_add(got as u64, Relaxed);
+            take(status, &kind, &head, &chunk[..got as usize])?;
         }
         Ok(Reply { url: last, status, kind, body: vec![], head })
     }

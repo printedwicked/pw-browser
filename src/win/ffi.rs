@@ -92,6 +92,8 @@ extern "system" {
     pub fn GetForegroundWindow() -> H;
     pub fn ClientToScreen(h: H, p: *mut POINT) -> i32;
     pub fn GetParent(h: H) -> H;
+    pub fn MonitorFromWindow(h: H, f: u32) -> H;
+    pub fn GetMonitorInfoW(m: H, i: *mut u32) -> i32;
     pub fn GetCursorPos(p: *mut POINT) -> i32;
     pub fn GetWindowRect(h: H, r: *mut RECT) -> i32;
     pub fn CreatePopupMenu() -> H;
@@ -229,6 +231,10 @@ extern "system" {
 #[link(name = "comctl32")]
 extern "system" {
     pub fn InitCommonControls();
+    pub fn ImageList_Create(w: i32, h: i32, f: u32, n: i32, grow: i32) -> H;
+    pub fn ImageList_Add(l: H, b: H, mask: H) -> i32;
+    pub fn ImageList_Replace(l: H, i: i32, b: H, mask: H) -> i32;
+    pub fn ImageList_Destroy(l: H) -> i32;
 }
 
 #[repr(C)]
@@ -265,6 +271,40 @@ pub struct NMTREE {
     pub old: TVITEM,
     pub new: TVITEM,
     pub at: POINT,
+}
+
+#[repr(C)]
+pub struct LVCOLUMN {
+    pub mask: u32,
+    pub fmt: i32,
+    pub cx: i32,
+    pub text: *mut u16,
+    pub text_max: i32,
+    pub sub: i32,
+    pub image: i32,
+    pub order: i32,
+}
+#[repr(C)]
+pub struct LVITEM {
+    pub mask: u32,
+    pub item: i32,
+    pub sub: i32,
+    pub state: u32,
+    pub state_mask: u32,
+    pub text: *mut u16,
+    pub text_max: i32,
+    pub image: i32,
+    pub param: isize,
+    pub indent: i32,
+}
+/// A list's notification.
+#[repr(C)]
+pub struct NMLIST {
+    pub hwnd: H,
+    pub from: usize,
+    pub code: u32,
+    pub item: i32,
+    pub sub: i32,
 }
 
 #[link(name = "shell32")]

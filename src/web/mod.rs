@@ -32,6 +32,8 @@ pub trait Outside: Send + Sync {
     fn fetch(&self, r: &Req) -> Result<Resp, String>;
     fn picture(&self, bytes: &[u8]) -> Option<Bitmap>;
     fn tell(&self, t: Tell);
+    /// One frame of a film.
+    fn still(&self, _url: &str, _page: &str) -> Option<Bitmap> { None }
     fn cookie(&self, _url: &str) -> String { String::new() }
     fn set_cookie(&self, _url: &str, _line: &str) {}
     /// What a site stored last time, as JSON.
@@ -246,6 +248,12 @@ impl Web {
             let (queue, out, tx, base, page) = (self.queue.clone(), self.out.clone(), self.tx.clone(), self.base.clone(), self.url.clone());
             let ok = std::thread::Builder::new().name("pictures".into()).spawn(move || loop {
                 let src = { let Ok(mut q) = queue.lock() else { return }; match q.0.pop() { Some(s) => s, None => { q.1 -= 1; return; } } };
+                // A film without a cover: a frame of it. Never readable by the page.
+                if let Some(f) = src.strip_prefix("film:") {
+                    let p = out.still(&url::join(&base, f), &page);
+                    if tx.send(Ask::Picture(src, p, true)).is_err() { return; }
+                    continue;
+                }
                 let r = guarded(&*out, "GET", &url::join(&base, &src), "", vec![], 3, true, &page);
                 let r = r.ok().filter(|r| r.status < 400);
                 let far = r.as_ref().is_some_and(|r| !same_origin(&r.url, &page) && !src.starts_with("data:") && !cors(r, &page, false));
