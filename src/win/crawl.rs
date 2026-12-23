@@ -19,9 +19,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 pub static OPEN: AtomicIsize = AtomicIsize::new(0);
-const WIDTH: f32 = 430.0;
+const WIDTH: f32 = 400.0;
 /// The page keeps at least this much.
-const PAGE: f32 = 560.0;
+const PAGE: f32 = 620.0;
 
 /// The spider on the page in front, kept by the browser.
 pub struct Crawl {
@@ -386,7 +386,7 @@ impl Pane {
                     c.fill(r, all, Rgba(255, 255, 255, 18), 4.0 * self.dpi);
                 }
                 let q = f.0.color();
-                c.fill(Px(r.0 + self.k(6.0), r.1 + self.k(9.0), r.0 + self.k(14.0), r.1 + self.k(17.0)), all, Rgba(q.0, q.1, q.2, 255), 2.0 * self.dpi);
+                c.fill(Px(r.0 + self.k(6.0), r.1 + self.k(10.0), r.0 + self.k(14.0), r.1 + self.k(18.0)), all, Rgba(q.0, q.1, q.2, 255), 2.0 * self.dpi);
             }
         }
         let quiet = still();
@@ -409,7 +409,7 @@ impl Pane {
         for (n, t) in [(PAUSE, if self.paused { "Resume" } else { "Pause" }), (FOLLOW, if self.follow { "Stop following" } else { "Follow the site" }), (SHUT, "\u{2715}")] {
             let r = self.button(n);
             let tw = (Metrics::width(&mut Gdi::new(self.dpi, Arc::default()), t, &strong) * self.dpi) as i32;
-            say(t, &strong, if n == FOLLOW && self.follow { BG } else { BRASS }, (r.0 + r.2 - tw) / 2, r.1 + self.k(7.0), r);
+            say(t, &strong, if n == FOLLOW && self.follow { BG } else { BRASS }, (r.0 + r.2 - tw) / 2, r.1 + self.k(6.0), r);
         }
         let note = if self.title.is_empty() { "Open a web page".to_string() } else { format!("{} of {} marked", self.done.0, self.done.1) };
         say(&note, &small, soft, self.k(254.0), self.k(54.0), all);
@@ -430,7 +430,10 @@ impl Pane {
         let line = match about {
             Some((n, t)) => format!("{}: {t} {}{}", brain::short(&n.name, 44), if t == 1 { "tie" } else { "ties" }, if n.part == Part::Site { "" } else { ". Double-click opens it." }),
             None if self.found.is_empty() => "Drag to turn, wheel to zoom, click a point for its ties.".into(),
-            None => format!("Found on {} pages", self.brain.count(Part::Walked)),
+            None => match self.brain.count(Part::Walked) {
+                0 | 1 => "Found on this page".into(),
+                n => format!("Found on {n} pages"),
+            },
         };
         say(&line, &strong, cream, self.k(12.0), b.3 + self.k(34.0), all);
         for (i, f) in self.found.iter().enumerate() {

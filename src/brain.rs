@@ -377,10 +377,18 @@ impl Brain {
         }).collect();
         want.sort_by(|a, b| b.0.total_cmp(&a.0));
         let most = if focus.is_some() { 16 } else { 9 };
-        want.into_iter().take(most).filter_map(|(_, i)| {
+        let mut taken: Vec<(f32, f32, f32)> = vec![];
+        want.into_iter().take(most * 2).filter_map(|(_, i)| {
             let n = &self.nodes[i];
             let left = n.q.0 > x0 + w * 0.62;
             let x = if left { n.q.0 - n.q.3 - 7.0 * dpi } else { n.q.0 + n.q.3 + 7.0 * dpi };
+            // Roughly how much room the name needs: one that would land on another is left out.
+            let long = n.name.chars().count().min(26) as f32 * 6.4 * dpi;
+            let (l, r) = if left { (x - long, x) } else { (x, x + long) };
+            if taken.len() >= most || taken.iter().any(|t| (t.2 - n.q.1).abs() < 16.0 * dpi && l < t.1 && r > t.0) {
+                return None;
+            }
+            taken.push((l, r, n.q.1));
             (n.q.1 > y0 + 8.0 * dpi && n.q.1 < y1 - 8.0 * dpi && x > x0 && x < x1).then(|| Label { x, y: n.q.1, text: short(&n.name, 26), color: if Some(i) == focus || Some(i) == self.here { (255, 255, 255) } else { n.part.color() }, left })
         }).collect()
     }
