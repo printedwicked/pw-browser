@@ -263,6 +263,14 @@ fn compute_one(dom: &Dom, id: NodeId, parent: Option<&Style>, mut vars: Rc<Style
     for (name, value) in declared {
         let value = substitute_vars(value, &vars, 0);
         match value.as_str() {
+            "inherit" if name == "font" => {
+                for k in ["font-style", "font-weight", "font-size", "line-height", "font-family"] {
+                    match parent.and_then(|p| p.get(k)) {
+                        Some(v) => style.insert(k.to_string(), v.clone()),
+                        None => style.remove(k),
+                    };
+                }
+            }
             "inherit" => {
                 match parent.and_then(|p| p.get(name)) {
                     Some(v) => style.insert(name.to_string(), v.clone()),
@@ -438,10 +446,18 @@ fn expand_shorthand(name: &str, value: &str, style: &mut Style) {
             }
         }
         "font" => {
-            let parts = css::split_top(value, ' ');
-            if let Some(i) = parts.iter().position(|p| p.starts_with(|c: char| c.is_ascii_digit() || c == '.')) {
+            let parts = css::split_top(&value.replace(" / ", "/").replace("/ ", "/").replace(" /", "/"), ' ');
+            // A bare number before the size is a weight: `400 17px/1.6 serif`.
+            let size = |p: &str| {
+                let p = p.split('/').next().unwrap_or("");
+                (p.starts_with(|c: char| c.is_ascii_digit() || c == '.') && p.parse::<f32>().is_err())
+                    || ["clamp(", "calc(", "min(", "max("].iter().any(|f| p.starts_with(f))
+                    || matches!(p, "xx-small" | "x-small" | "small" | "medium" | "large" | "x-large" | "xx-large" | "smaller" | "larger")
+            };
+            if let Some(i) = parts.iter().position(|p| size(p)) {
                 for p in &parts[..i] {
                     match p.as_str() {
+                        "normal" | "small-caps" => None,
                         "italic" | "oblique" => style.insert("font-style".into(), p.clone()),
                         _ => style.insert("font-weight".into(), p.clone()),
                     };
@@ -566,6 +582,17 @@ mod tests {
         let css = inline_sheets(&dom);
         let styles = compute(&dom, &css, VP);
         (dom, styles)
+    }
+
+    #[test]
+    fn font_shorthand() {
+        let d = crate::html::parse_document("<p>a<i>b</i><b>c</b><u>d</u>");
+        let st = compute(&d, "p{font:400 17px/1.6 Arial, sans-serif} i{font:italic normal 600 clamp(10px, 1vw, 12px) / 2 serif} b{font:inherit} u{font:bold small x}", Viewport { width: 800.0, height: 600.0 });
+        let n = |t: &str| d.find_tag(t)[0];
+        assert_eq!((st.font_px(n("p")), st.get(n("p"), "font-weight"), st.get(n("p"), "font-family")), (17.0, Some("400"), Some("Arial, sans-serif")));
+        assert_eq!((st.font_px(n("i")), st.get(n("i"), "font-weight"), st.get(n("i"), "font-style")), (10.0, Some("600"), Some("italic")));
+        assert_eq!((st.font_px(n("b")), st.get(n("b"), "font-weight")), (17.0, Some("400")));
+        assert_eq!(st.get(n("u"), "font-weight"), Some("bold"));
     }
 
     #[test]

@@ -354,7 +354,7 @@ impl Engine<'_> {
 
     fn hidden_node(&self, n: NodeId) -> bool {
         match &self.dom.nodes[n].data {
-            NodeData::Element { .. } => self.st.display(n) == "none",
+            NodeData::Element { .. } => self.st.display(n) == "none" || (self.dom.tag(n) == Some("input") && self.dom.attr(n, "type").map_or(false, |t| t.eq_ignore_ascii_case("hidden"))),
             NodeData::Text(_) => false,
             _ => true,
         }
@@ -1556,6 +1556,11 @@ impl Engine<'_> {
                     _ => (self.label(n), false),
                 };
                 let (text, faint) = if text.is_empty() { (self.dom.attr(n, "placeholder").unwrap_or("").to_string(), true) } else { (text, faint) };
+                if tag == "select" {
+                    let look = self.look(n, None, None);
+                    let (a, d) = self.m.vertical(&look.font);
+                    push(Rect::new((w - 13.0).max(0.0), (h - a - d) / 2.0, 12.0, a + d), Paint::Text { text: "\u{25BE}".into(), font: look.font, color: look.color, underline: false, strike: false });
+                }
                 if !text.is_empty() {
                     let look = self.look(n, None, None);
                     let (a, d) = self.m.vertical(&look.font);
