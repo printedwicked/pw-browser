@@ -23,6 +23,7 @@ Not there yet: JavaScript, attaching files to forms, SVG pictures, web fonts, pl
 | Claude (F2) | side panel through the Claude Code sign-in on this computer; restyles a site, keeps, finds and opens pages |
 | Save, `shelf`, `digest` | pages read for 30 seconds or kept, searchable; a daily digest, readable aloud; full copy to PW Archive |
 | Map | a site as a tree, layers up and down; drag branches into a ZIM (`src/zim.rs`, checked with libzim) |
+| Crawl (Ctrl+K) | a spider walks the page and marks what it finds; beside it, the pages you've read and kept drawn as a brain. *Follow the site* sends it on from page to page |
 | Video | copies plain video files and unlocked HLS; anything copy-protected is left alone |
 | Relief dock, `bench`, `pins` | pictures to MeshSmith for depth maps, or mocked up on the shop's live list of blanks |
 | Private (Ctrl+Shift+H) | its own encrypted history, pins and watch-later queue |
@@ -31,6 +32,22 @@ Not there yet: JavaScript, attaching files to forms, SVG pictures, web fonts, pl
 | `pwb drive` | steers the window from a terminal while its box is ticked |
 
 Everything it remembers is under `%APPDATA%\pwb`.
+
+### Crawl
+
+`src/crawl.rs` finds and walks, `src/brain.rs` draws the brain, `src/ink.rs` draws quickly, `src/win/crawl.rs` is the pane.
+
+- **Marks** are found, not decoration: a page you already know, a way onward, a number (job, version), a word for trouble,
+  and the page's own key words (used here far more than on the pages before it). No model is asked anything.
+- **Brain.** Your sites in front, kept pages on top, read ones at the sides, sites in the middle, this crawl where the eyes
+  are, pages seen but not walked in the cerebellum. Pages that share enough telling words are tied. A dashed tie is one the
+  spider found: this page names that one.
+- **Follow the site** is off until pressed. It opens pages in the tab in front, one at a time, at most 40 a press; stays on
+  the site and stops if a page leads off it; reads robots.txt first (not on your own sites); and never opens an address
+  that looks like it does something (log out, delete, cart, admin).
+- Nothing it walks is saved: closing the pane forgets it. Private mode never looks at the shelf.
+- With animations off in Windows, marks appear at once and nothing moves.
+- `cargo run --release --example spider -- <folder>` pictures both without a window.
 
 ## Use
 

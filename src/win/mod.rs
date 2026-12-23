@@ -5,6 +5,7 @@ mod bench;
 mod brain;
 mod card;
 mod cookies;
+mod crawl;
 pub mod drive;
 mod ffi;
 mod frames;
@@ -51,6 +52,9 @@ const MSG_VIDEO: u32 = 0x8009;
 const MSG_TYPED: u32 = 0x800A;
 const MSG_TYPE: u32 = 0x800B;
 const MSG_CHOOSE: u32 = 0x800C;
+const MSG_CRAWL: u32 = 0x800D;
+const MSG_FORGET: u32 = 0x800E;
+const TIMER_CRAWL: usize = 7;
 const TIMER_SAID: usize = 4;
 const TIMER_READING: usize = 5;
 const TIMER_STUCK: usize = 6;
@@ -95,6 +99,7 @@ enum Hot {
     Save,
     Video,
     Map,
+    Crawl,
     Claude,
     Inspect,
     Tab(usize),
@@ -187,6 +192,10 @@ struct Browser {
     menu: (Option<String>, Option<String>),
     /// Inspect has opened by itself once this run.
     inspected: bool,
+    /// The spider, while the Crawl pane is open.
+    crawl: Option<crawl::Crawl>,
+    /// The next drawing only has to move the spider.
+    light: std::cell::Cell<bool>,
 }
 
 thread_local!(static B: RefCell<Option<Browser>> = const { RefCell::new(None) });
@@ -203,7 +212,7 @@ pub fn run(address: Option<&str>, snap: Option<&str>) {
         let lesson = address.and_then(|a| a.strip_prefix("lesson:")).and_then(|n| n.parse::<usize>().ok()).filter(|_| snap.is_some());
         wire::load_sites();
         // `drag:`, `mock:` or `map:` before an address does that to the page before the picture is taken.
-        let (act, address) = match address.and_then(|a| a.split_once(':')).filter(|a| snap.is_some() && ["drag", "mock", "map", "form", "tabs", "press"].contains(&a.0)) {
+        let (act, address) = match address.and_then(|a| a.split_once(':')).filter(|a| snap.is_some() && ["drag", "mock", "map", "form", "tabs", "press", "crawl", "follow"].contains(&a.0)) {
             Some((a, rest)) => (a.to_string(), Some(rest)),
             None => (String::new(), address),
         };
@@ -288,6 +297,8 @@ pub fn run(address: Option<&str>, snap: Option<&str>) {
                 lift: None,
                 menu: (None, None),
                 inspected: snap.is_some(),
+                crawl: None,
+                light: std::cell::Cell::new(false),
             })
         });
         with(|b| {
@@ -357,6 +368,7 @@ impl Browser {
         Viewport { width: ((self.size.0 - self.px(12.0)) as f32 / s).max(50.0), height: ((self.size.1 - self.top()) as f32 / s).max(50.0) }
     }
     fn redraw(&self) {
+        self.light.set(false);
         unsafe { InvalidateRect(self.hwnd, null(), 0) };
     }
 
@@ -437,6 +449,9 @@ impl Browser {
     fn flip_private(&mut self) {
         let on = !private::on();
         private::ON.store(on, SeqCst);
+        // The spider stops at once; its pane goes with the next message.
+        self.crawl = None;
+        unsafe { PostMessageW(self.hwnd, MSG_FORGET, 0, 0) };
         self.said.clear();
         self.stop_typing();
         self.park();
@@ -1419,6 +1434,7 @@ impl Browser {
         self.scroll.1 += dy;
         // The user took over: later pictures no longer pull the page back to the link's target.
         self.goto = None;
+        self.crawl_hold();
         self.clamp();
         self.redraw();
     }
@@ -1443,7 +1459,8 @@ impl Browser {
             Hot::Back => (self.px(8.0), s),
             Hot::Forward => (self.px(46.0), s),
             Hot::Reload => (self.px(84.0), s),
-            Hot::Save => right(368.0, 58.0),
+            Hot::Crawl => right(368.0, 58.0),
+            Hot::Save => right(432.0, 58.0),
             Hot::Video => right(304.0, 62.0),
             Hot::Map => right(236.0, 58.0),
             Hot::Claude => right(172.0, 74.0),
@@ -1456,7 +1473,7 @@ impl Browser {
 
     fn field(&self) -> Px {
         let y = self.px(7.0);
-        Px(self.px(168.0), self.px(TABS) + y, (self.size.0 - self.px(378.0)).max(self.px(220.0)), self.top() - y)
+        Px(self.px(168.0), self.px(TABS) + y, (self.size.0 - self.px(442.0)).max(self.px(220.0)), self.top() - y)
     }
 
     fn thumb(&self) -> Option<Px> {
@@ -1479,6 +1496,7 @@ impl Browser {
         }
         // The page and toolbar get what the side panel leaves.
         r.right -= panel::place(r.right, r.bottom, self.dpi);
+        r.right -= crawl::place(r.right, r.bottom, self.dpi);
         let changed = self.size.0 != r.right;
         self.size = (r.right, r.bottom);
         let f = self.field();
@@ -1540,11 +1558,26 @@ impl Browser {
             let (dc, _, bits, ..) = self.back.unwrap();
             GdiFlush();
             let px = std::slice::from_raw_parts_mut(bits, w as usize * h as usize);
+            // While only the spider moves, the page under it is put back instead of drawn again.
+            let light = self.light.replace(false);
+            if let Some(k) = self.crawl.as_ref().filter(|k| light && k.under.len() == px.len() && k.under_at == self.scroll) {
+                px.copy_from_slice(&k.under);
+                self.crawl_paint(px, w, h);
+                BitBlt(target, 0, 0, w, h, dc, 0, 0, 0x00CC_0020);
+                return;
+            }
             let mut c = Canvas { w, h, px };
             self.paint_page(&mut c, dc);
             GdiFlush();
             self.paint_bar(&mut c, dc);
             GdiFlush();
+            if let Some(k) = &mut self.crawl {
+                let px = std::slice::from_raw_parts_mut(bits, w as usize * h as usize);
+                k.under.clear();
+                k.under.extend_from_slice(px);
+                k.under_at = self.scroll;
+                self.crawl_paint(px, w, h);
+            }
             BitBlt(target, 0, 0, w, h, dc, 0, 0, 0x00CC_0020);
             self.after_paint(clock.elapsed().as_millis() as u32);
         }
@@ -1664,7 +1697,7 @@ impl Browser {
         } else if self.is_mine() {
             c.border(f, all, [1.0; 4], [BRASS; 4], (f.3 - f.1) as f32 / 2.0);
         }
-        for (b, word, on) in [(Hot::Save, if private::on() { "Pin" } else { "Save" }, false), (Hot::Video, "Video", self.page.as_ref().map_or(false, |p| !p.videos.is_empty())), (Hot::Map, "Map", false), (Hot::Claude, if self.driven { "Driving" } else { "Claude" }, self.driven || !panel::hwnd().is_null()), (Hot::Inspect, "Inspect", false)] {
+        for (b, word, on) in [(Hot::Save, if private::on() { "Pin" } else { "Save" }, false), (Hot::Video, "Video", self.page.as_ref().map_or(false, |p| !p.videos.is_empty())), (Hot::Crawl, "Crawl", self.crawl.is_some()), (Hot::Map, "Map", false), (Hot::Claude, if self.driven { "Driving" } else { "Claude" }, self.driven || !panel::hwnd().is_null()), (Hot::Inspect, "Inspect", false)] {
             let r = self.button(b);
             if on {
                 c.fill(r, all, BRASS, self.dpi * 6.0);
@@ -1720,6 +1753,7 @@ impl Browser {
             let track = ((self.size.1 - self.top() - thumb) as f32).max(1.0);
             self.scroll.1 = start + (y - from) as f32 / track * (v - vp.height);
             self.goto = None;
+            self.crawl_hold();
             self.clamp();
             return self.redraw();
         }
@@ -1738,7 +1772,7 @@ impl Browser {
         }
         self.live_move(x, y);
         let hit = |b: Px| x >= b.0 && x < b.2 && y >= b.1 && y < b.3;
-        let hot = [Hot::Back, Hot::Forward, Hot::Reload, Hot::Home, Hot::Save, Hot::Video, Hot::Map, Hot::Claude, Hot::Inspect].into_iter().find(|b| hit(self.button(*b)));
+        let hot = [Hot::Back, Hot::Forward, Hot::Reload, Hot::Home, Hot::Save, Hot::Crawl, Hot::Video, Hot::Map, Hot::Claude, Hot::Inspect].into_iter().find(|b| hit(self.button(*b)));
         let hot = hot.or((0..self.tabs.len()).find(|&i| hit(self.tab_box(i))).map(|i| if hit(self.shut_box(i)) { Hot::Shut(i) } else { Hot::Tab(i) })).or(hit(self.plus_box()).then_some(Hot::NewTab));
         let hot = hot.or(self.thumb().filter(|t| hit(*t)).map(|_| Hot::Thumb)).unwrap_or(Hot::None);
         let link = self.link_at(x, y).filter(|_| !self.in_dock(x, y));
@@ -1782,6 +1816,9 @@ impl Browser {
             },
             Hot::Video => unsafe {
                 PostMessageW(self.hwnd, MSG_VIDEO, 0, 0);
+            },
+            Hot::Crawl => unsafe {
+                PostMessageW(self.hwnd, MSG_CRAWL, 0, 0);
             },
             Hot::Save => self.keep_and_archive(),
             Hot::Claude => unsafe {
@@ -1892,6 +1929,9 @@ impl Browser {
             (0x48, true, _) if shift => self.flip_private(),
             (0x4D, true, _) => unsafe {
                 PostMessageW(self.hwnd, MSG_MAP, 0, 0);
+            },
+            (0x4B, true, _) => unsafe {
+                PostMessageW(self.hwnd, MSG_CRAWL, 0, 0);
             },
             (0x53, true, _) => self.keep_and_archive(),
             (0x71, ..) => unsafe {
@@ -2154,6 +2194,15 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
             panel::toggle(h, w == 1);
             return 0;
         }
+        MSG_CRAWL => {
+            crawl::toggle(h);
+            return 0;
+        }
+        // Private mode was switched
+        MSG_FORGET => {
+            crawl::forget(h);
+            return 0;
+        }
         MSG_MAP => {
             if let Some(u) = with(|b| b.here()).filter(|u| u.starts_with("http")) {
                 map::open(h, &u, w == 1);
@@ -2186,6 +2235,10 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
         }
         // `pwb drive`
         0x4A => return drive::answer(h, l),
+        0x0113 if w == TIMER_CRAWL => {
+            with(|b| b.crawl_on());
+            return 0;
+        }
         0x0113 if w == TIMER_READING => {
             with(|b| b.read_on());
             return 0;
@@ -2309,6 +2362,15 @@ unsafe fn rehearse(h: H) -> bool {
         "tabs2" => {
             with(|b| b.to_tab(b.tabs.len() - 1));
             wait(2500, "")
+        }
+        "crawl" | "follow" => {
+            PostMessageW(h, MSG_CRAWL, 0, 0);
+            wait(1500, if act == "follow" { "follow2" } else { "crawl2" })
+        }
+        "crawl2" => wait(9000, ""),
+        "follow2" => {
+            with(|b| b.crawl_follow(true));
+            wait(45_000, "")
         }
         "map" => {
             PostMessageW(h, MSG_MAP, 1, 0);

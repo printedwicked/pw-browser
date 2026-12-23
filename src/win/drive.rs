@@ -19,6 +19,7 @@ pwb drive scroll <n>         n screens down (negative for up), or top, or bottom
 pwb drive log                every request so far: status, method, address, time
 pwb drive picture <out.bmp>  save what the window shows
 pwb drive save               keep this page in PW Archive
+pwb drive crawl              let the spider out on this page, or put it away (crawl follow: on through the site)
 pwb drive look <file.css>    save a redesign for this site (or: look off, to remove it)
 pwb drive find <words>       pages he kept or spent time on
 pwb drive status
@@ -136,6 +137,16 @@ unsafe fn obey(h: H, line: &str) -> Option<Result<String, String>> {
                 can
             })?;
             going(can, "There's nothing to go back to.")
+        }
+        "crawl" => {
+            let open = with(|b| b.crawl.is_some())?;
+            if rest == "follow" && open {
+                with(|b| b.crawl_follow(true))?;
+                Ok("following links on this site".into())
+            } else {
+                PostMessageW(h, super::MSG_CRAWL, 0, 0);
+                Ok(if open { "put away" } else { "walking this page; `crawl follow` goes on through the site" }.into())
+            }
         }
         "reload" => {
             with(|b| {

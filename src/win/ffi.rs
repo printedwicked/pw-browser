@@ -99,6 +99,7 @@ extern "system" {
     pub fn TrackPopupMenu(m: H, f: u32, x: i32, y: i32, z: i32, h: H, r: *const RECT) -> i32;
     pub fn DestroyMenu(m: H) -> i32;
     pub fn SystemParametersInfoW(a: u32, n: u32, p: *mut c_void, f: u32) -> i32;
+    pub fn IsIconic(h: H) -> i32;
     pub fn FindWindowW(class: *const u16, title: *const u16) -> H;
     pub fn SendMessageTimeoutW(h: H, m: u32, w: usize, l: isize, f: u32, ms: u32, out: *mut usize) -> isize;
     pub fn MessageBoxW(h: H, t: *const u16, c: *const u16, f: u32) -> i32;
