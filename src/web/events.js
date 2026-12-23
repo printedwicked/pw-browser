@@ -72,7 +72,7 @@ for (const [n, f] of Object.entries({
   ErrorEvent: { message: '', filename: '', lineno: 0, colno: 0, error: null }, PromiseRejectionEvent: { promise: null, reason: undefined }, MessageEvent: { data: null, origin: '', lastEventId: '', source: null, ports: [] },
   ProgressEvent: { lengthComputable: false, loaded: 0, total: 0 }, PopStateEvent: { state: null }, HashChangeEvent: { oldURL: '', newURL: '' }, PageTransitionEvent: { persisted: false }, SubmitEvent: { submitter: null },
   TransitionEvent: { propertyName: '', elapsedTime: 0, pseudoElement: '' }, AnimationEvent: { animationName: '', elapsedTime: 0, pseudoElement: '' }, StorageEvent: { key: null, oldValue: null, newValue: null, url: '', storageArea: null },
-  CloseEvent: { wasClean: false, code: 0, reason: '' }, MediaQueryListEvent: { media: '', matches: false }, ClipboardEvent: { clipboardData: null }, ToggleEvent: { oldState: '', newState: '' }, BeforeUnloadEvent: {},
+  CloseEvent: { wasClean: false, code: 0, reason: '' }, WebGLContextEvent: { statusMessage: '' }, MediaQueryListEvent: { media: '', matches: false }, ClipboardEvent: { clipboardData: null }, ToggleEvent: { oldState: '', newState: '' }, BeforeUnloadEvent: {},
 })) kind(Event, n, f);
 
 const lists = new WeakMap(), handlers = new WeakMap();

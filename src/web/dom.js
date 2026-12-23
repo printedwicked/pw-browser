@@ -602,7 +602,7 @@ const loadPicture = (e) => {
   if (u.startsWith('blob:')) { const b = blobs.get(u); setTimeout(() => arrived(u, b ? $.decode(u, b._b) : null)); } else $.picture(u);
 };
 const arrived = (u, s) => { const l = pictures.get(u) ?? []; pictures.delete(u); for (const e of l) gotPicture(e, u, s); };
-const gotPicture = (e, u, s) => { if (e._pic !== u || e._st) return; e._st = s ? 1 : 2; e._sz = s; fire(e, new Event(s ? 'load' : 'error')); };
+const gotPicture = (e, u, s) => { if (e._pic !== u || e._st) return; e._st = s ? 1 : 2; e._sz = s; e._far = $.far(u); fire(e, new Event(s ? 'load' : 'error')); };
 const HTMLImageElement = make('HTMLImageElement', 'img', class extends HTMLElement {
   get complete() { return !this._pic || !!this._st; }
   get naturalWidth() { return this._sz?.[0] ?? 0; }
@@ -616,7 +616,7 @@ const HTMLImageElement = make('HTMLImageElement', 'img', class extends HTMLEleme
   get y() { return this.getBoundingClientRect().y; }
   decode() { const bad = () => new DOMException('The source image cannot be decoded.', 'EncodingError'); return this._st === 1 ? Promise.resolve() : this._st === 2 ? Promise.reject(bad()) : new Promise((y, n) => { this.addEventListener('load', () => y(), { once: true }); this.addEventListener('error', () => n(bad()), { once: true }); }); }
 }, { src: 'u', alt: 's', srcset: 's', sizes: 's', loading: ['s', 'loading', 'eager'], decoding: ['s', 'decoding', 'auto'], crossOrigin: 's', useMap: 's', isMap: 'b', referrerPolicy: 's', fetchPriority: 's' });
-hide(HTMLImageElement.prototype, { _pic: undefined, _st: 0, _sz: null });
+hide(HTMLImageElement.prototype, { _pic: undefined, _st: 0, _sz: null, _far: false });
 // The window plays nothing itself: a player sees one that never gets going.
 const HTMLMediaElement = make('HTMLMediaElement', '', class extends HTMLElement {
   get paused() { return true; } get ended() { return false; } get seeking() { return false; } get duration() { return NaN; } get readyState() { return 0; } get networkState() { return 0; } get error() { return null; } get textTracks() { return []; } get buffered() { return { length: 0, start() {}, end() {} }; }

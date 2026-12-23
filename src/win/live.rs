@@ -96,6 +96,7 @@ impl Outside for Desk {
         let ok = unsafe { MessageBoxW(self.hwnd as H, wide(&shown.chars().take(2000).collect::<String>()).as_ptr(), wide("This page says").as_ptr(), flags) } == 1;
         ok.then(|| value.to_string())
     }
+    fn gpu(&self) -> Option<Box<dyn crate::gpu::Device>> { super::card::card() }
     fn letters(&self, text: &str, font: &Font) -> Option<(usize, usize, f32, Vec<u8>)> { Gdi::new(1.0, Arc::default()).mask(text, font) }
 }
 

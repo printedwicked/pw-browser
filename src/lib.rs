@@ -5,6 +5,7 @@
 
 pub mod blank;
 pub mod canvas;
+pub mod gpu;
 pub mod color;
 pub mod css;
 pub mod dom;

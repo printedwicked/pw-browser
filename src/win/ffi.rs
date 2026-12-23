@@ -87,6 +87,8 @@ extern "system" {
     pub fn SetProcessDpiAwarenessContext(c: isize) -> i32;
     pub fn PrintWindow(h: H, dc: H, f: u32) -> i32;
     pub fn DestroyWindow(h: H) -> i32;
+    pub fn GetDC(h: H) -> H;
+    pub fn ReleaseDC(h: H, dc: H) -> i32;
     pub fn GetForegroundWindow() -> H;
     pub fn ClientToScreen(h: H, p: *mut POINT) -> i32;
     pub fn GetParent(h: H) -> H;
@@ -108,8 +110,21 @@ extern "system" {
     pub fn TrackMouseEvent(t: *mut TRACKMOUSEEVENT) -> i32;
     pub fn CreateIconFromResourceEx(b: *const u8, n: u32, icon: i32, ver: u32, w: i32, h: i32, f: u32) -> H;
 }
+#[repr(C)]
+#[derive(Default)]
+pub struct PIXELFORMATDESCRIPTOR { pub nSize: u16, pub nVersion: u16, pub dwFlags: u32, pub iPixelType: u8, pub cColorBits: u8, pub rest: [u8; 30] }
+#[link(name = "opengl32")]
+extern "system" {
+    pub fn wglCreateContext(dc: H) -> H;
+    pub fn wglDeleteContext(c: H) -> i32;
+    pub fn wglMakeCurrent(dc: H, c: H) -> i32;
+    pub fn wglGetCurrentContext() -> H;
+    pub fn wglGetProcAddress(n: *const u8) -> *const c_void;
+}
 #[link(name = "gdi32")]
 extern "system" {
+    pub fn ChoosePixelFormat(dc: H, p: *const PIXELFORMATDESCRIPTOR) -> i32;
+    pub fn SetPixelFormat(dc: H, n: i32, p: *const PIXELFORMATDESCRIPTOR) -> i32;
     pub fn CreateCompatibleDC(dc: H) -> H;
     pub fn DeleteDC(dc: H) -> i32;
     pub fn CreateDIBSection(dc: H, i: *const BITMAPINFO, u: u32, bits: *mut *mut c_void, s: H, o: u32) -> H;
@@ -130,6 +145,7 @@ extern "system" {
 #[link(name = "kernel32")]
 extern "system" {
     pub fn GetModuleHandleW(n: *const u16) -> H;
+    pub fn GetProcAddress(m: H, n: *const u8) -> *const c_void;
 }
 #[link(name = "ole32")]
 extern "system" {

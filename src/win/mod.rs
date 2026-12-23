@@ -3,6 +3,7 @@
 mod archive;
 mod bench;
 mod brain;
+mod card;
 mod cookies;
 pub mod drive;
 mod ffi;

@@ -11,6 +11,18 @@ impl Vm {
     pub fn buffer(&mut self, b: Vec<u8>) -> O { self.h.obj(self.p.buffer, Kind::Buffer(b, None, false)) }
     fn new_typed(&mut self, ty: Ty, buf: O, off: u32, len: Option<u32>) -> O { let i = TYPES.iter().position(|t| t.1 == ty).unwrap_or(0); self.h.obj(self.p.typeds[i], Kind::Typed { ty, buf, off, len }) }
     pub fn bytes_array(&mut self, b: Vec<u8>) -> Val { let n = b.len() as u32; let b = self.buffer(b); Obj(self.new_typed(Ty::U8, b, 0, Some(n))) }
+    /// Write over the start of a buffer or a view of one.
+    pub fn fill_bytes(&mut self, v: Val, b: &[u8]) {
+        let Obj(o) = v else { return };
+        let (buf, off, len) = match &self.h.o(o).kind {
+            Kind::Buffer(b, _, false) => (o, 0, b.len()),
+            Kind::Typed { .. } => { let Some((ty, buf, off, n)) = self.typed(o) else { return }; (buf, off, n * ty.size()) }
+            Kind::View { buf, off, len } => (*buf, *off as usize, len.map_or(usize::MAX, |n| n as usize)),
+            _ => return,
+        };
+        let n = b.len().min(len);
+        if let Kind::Buffer(d, ..) = &mut self.h.m(buf).kind { if let Some(d) = d.get_mut(off..off + n) { d.copy_from_slice(&b[..n]); } }
+    }
     /// The bytes behind a buffer or a view of one.
     pub fn bytes_of(&self, v: Val) -> Option<Vec<u8>> {
         let Obj(o) = v else { return None };

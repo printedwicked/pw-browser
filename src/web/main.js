@@ -558,11 +558,14 @@ function Audio(s) { const e = document.createElement('audio'); if (s !== undefin
 function Option(t, v, d, s) { const e = document.createElement('option'); if (t !== undefined) e.text = t; if (v !== undefined) e.value = v; if (s) e.selected = true; return e; }
 Image.prototype = HTMLImageElement.prototype; Audio.prototype = byTag.audio.prototype; Option.prototype = HTMLOptionElement.prototype;
 Object.setPrototypeOf(g, Window.prototype);
+// An element's id is a name scripts can use, if nothing else has that name.
+const byName = (k) => (typeof k === 'string' && k ? document.getElementById(k) ?? undefined : undefined);
+Object.setPrototypeOf(Window.prototype, new Proxy(EventTarget.prototype, { get: (t, k, r) => (k in t ? Reflect.get(t, k, r) : byName(k)), has: (t, k) => k in t || byName(k) !== undefined, getOwnPropertyDescriptor: (t, k) => Reflect.getOwnPropertyDescriptor(t, k) }));
 handled(g, NAMES);
 const ctors = {
   Window, Navigator, Location, History, Storage, EventTarget, Event, ...kinds, DOMException, Node, Element, HTMLElement, SVGElement, SVGGraphicsElement, SVGSVGElement, ...classes, CharacterData, Text, Comment, Attr, Document, HTMLDocument, DocumentFragment, ShadowRoot, NodeList, HTMLCollection, DOMTokenList, CSSStyleDeclaration, CSSStyleSheet, DOMRect, DOMRectReadOnly, DOMPoint, DOMMatrix, Animation,
   MutationObserver, IntersectionObserver, ResizeObserver, PerformanceObserver, Performance, NodeFilter, TreeWalker, Range, Selection, DOMParser, XMLSerializer, CustomElementRegistry, MediaQueryList, Headers, Request, Response, AbortController, AbortSignal, XMLHttpRequest, XMLHttpRequestEventTarget, Blob, File, FileReader, FormData, ReadableStream, WritableStream, TransformStream, TextDecoder, TextEncoder, TextDecoderStream, URL, URLSearchParams,
-  MessageChannel, MessagePort, BroadcastChannel, CanvasRenderingContext2D, OffscreenCanvasRenderingContext2D, CanvasGradient, CanvasPattern, OffscreenCanvas, ImageBitmap, ImageData, TextMetrics, Path2D,
+  MessageChannel, MessagePort, BroadcastChannel, CanvasRenderingContext2D, OffscreenCanvasRenderingContext2D, CanvasGradient, CanvasPattern, OffscreenCanvas, WebGLRenderingContext, WebGL2RenderingContext, ...glClasses, WebGLActiveInfo, WebGLShaderPrecisionFormat, ImageBitmap, ImageData, TextMetrics, Path2D,
 };
 for (const [n, C] of Object.entries(ctors)) if (!Object.hasOwn(C.prototype, Symbol.toStringTag)) dp(C.prototype, Symbol.toStringTag, { value: n, configurable: true });
 hide(g, ctors);

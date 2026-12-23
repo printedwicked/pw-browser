@@ -3,7 +3,7 @@ class CanvasGradient {
   constructor(k, p) { hide(this, { _i: [k, p, []] }); }
   addColorStop(o, c) { if (!(o >= 0 && o <= 1)) throw new DOMException(`The provided value (${o}) is outside the range (0.0, 1.0).`, 'IndexSizeError'); this._i[2].push([+o, S(c)]); }
 }
-class CanvasPattern { constructor(src, r) { hide(this, { _i: ['pattern', src, r] }); } setTransform() {} }
+class CanvasPattern { constructor(src, r, far) { hide(this, { _i: ['pattern', src, r], _far: far }); } setTransform() {} }
 class ImageData {
   constructor(a, b, c) { if (typeof a === 'number') { this.width = a; this.height = b; this.data = new Uint8ClampedArray(a * b * 4); } else { this.data = a; this.width = b; this.height = c ?? a.length / 4 / b; } this.colorSpace = 'srgb'; }
 }
@@ -57,9 +57,11 @@ const svgPath = (d, p) => {
     last = C;
   }
 };
+// A canvas's picture as it is now, whichever way it is drawn.
+const padOf = (c) => { if (!c._cx) c.getContext('2d'); if (c._3d) $.glShow(c._pad); return c._pad; };
 // What drawImage can take: the picture's name on the other side, and its size.
 const sourceOf = (o) => {
-  if (o instanceof HTMLCanvasElement || o instanceof OffscreenCanvas) { o.getContext('2d'); return ['canvas:' + o._pad, o.width, o.height]; }
+  if (o instanceof HTMLCanvasElement || o instanceof OffscreenCanvas) { return ['canvas:' + padOf(o), o.width, o.height]; }
   if (o instanceof ImageBitmap) return [o._k, o.width, o.height];
   if (o instanceof HTMLImageElement) { if (o._st === 2) throw new DOMException("The HTMLImageElement provided is in the 'broken' state.", 'InvalidStateError'); return o._sz ? [o._pic, ...o._sz] : null; }
   return null;
@@ -108,7 +110,7 @@ class CanvasRenderingContext2D {
   createLinearGradient(...a) { return new CanvasGradient('linear', a.map(Number)); }
   createRadialGradient(...a) { return new CanvasGradient('radial', a.map(Number)); }
   createConicGradient(...a) { return new CanvasGradient('conic', a.map(Number)); }
-  createPattern(o, r) { const s = sourceOf(o); return s ? new CanvasPattern(s[0], r || 'repeat') : null; }
+  createPattern(o, r) { const s = sourceOf(o); return s ? new CanvasPattern(s[0], r || 'repeat', !!(o._tainted || o._far)) : null; }
   measureText(t) { return new TextMetrics(...$.letters(S(t), this._v.font)); }
   _text(t, x, y) {
     t = S(t).replace(/[\t\n\f\r]/g, ' '); x = +x; y = +y;
@@ -127,7 +129,7 @@ class CanvasRenderingContext2D {
 pathSteps(CanvasRenderingContext2D.prototype, (c, op, a) => { $.draw(c._p, op, ...a); });
 const untainted = (c) => { if (c._tainted) throw new DOMException('The canvas has been tainted by cross-origin data.', 'SecurityError'); };
 const ink = (c, w, v) => $.draw(c._p, 'ink', w, typeof v === 'string' ? v : v._i);
-const paint = (w) => (c, v) => { if (!(v instanceof CanvasGradient || v instanceof CanvasPattern)) v = S(v); const r = ink(c, w, v); return r === true ? v : r || undefined; };
+const paint = (w) => (c, v) => { if (!(v instanceof CanvasGradient || v instanceof CanvasPattern)) v = S(v); if (v._far) c.canvas._tainted = true; const r = ink(c, w, v); return r === true ? v : r || undefined; };
 const above0 = (op) => (c, v) => { v = +v; if (!(v > 0 && v < Infinity)) return; $.draw(c._p, op, v); return v; };
 const oneOf = (op, l) => (c, v) => { const i = l.indexOf(v); if (i < 0) return; $.draw(c._p, op, i); return v; };
 // Each returns the value to keep, or nothing if it isn't one.
@@ -142,16 +144,21 @@ for (const k of Object.keys(PEN)) dp(CanvasRenderingContext2D.prototype, k, {
   enumerable: true, configurable: true,
 });
 class OffscreenCanvasRenderingContext2D extends CanvasRenderingContext2D {}
-const blobOf = (c) => { c.getContext('2d'); untainted(c); return new Blob([$.png(c._pad)], { type: 'image/png' }); };
+const blobOf = (c) => { untainted(c); return new Blob([$.png(padOf(c))], { type: 'image/png' }); };
 const Drawable = {
-  getContext(k) {
-    if (k !== '2d') return null;
-    if (!this._cx) { this._pad = this[ID] ?? $.make(1, '#pad'); $.pad(this._pad, this.width, this.height); this._cx = new (this instanceof OffscreenCanvas ? OffscreenCanvasRenderingContext2D : CanvasRenderingContext2D)(this, this._pad); }
+  getContext(k, o) {
+    k = S(k);
+    const deep = { webgl: 1, 'experimental-webgl': 1, webgl2: 2 }[k] ?? 0;
+    if (!deep && k !== '2d') return null;
+    // A canvas is one kind for good.
+    if (this._cx) return this._3d === deep ? this._cx : null;
+    if (deep) { if (gl3d(this, k, o)) this._3d = deep; return this._cx; }
+    { this._pad = this[ID] ?? $.make(1, '#pad'); $.pad(this._pad, this.width, this.height); this._cx = new (this instanceof OffscreenCanvas ? OffscreenCanvasRenderingContext2D : CanvasRenderingContext2D)(this, this._pad); }
     return this._cx;
   },
   // Setting a canvas's size wipes it.
-  _reset() { if (this._cx) { $.pad(this._pad, this.width, this.height); this._cx._v = { ...PEN }; this._cx._d = []; this._cx._st = []; this._tainted = false; } },
-  _cx: null, _pad: null, _tainted: false,
+  _reset() { if (this._3d) { $.glSize(this._pad, this.width, this.height); return; } if (this._cx) { $.pad(this._pad, this.width, this.height); this._cx._v = { ...PEN }; this._cx._d = []; this._cx._st = []; this._tainted = false; } },
+  _cx: null, _pad: null, _3d: 0, _tainted: false,
 };
 const sizeAttr = (e, k, def) => { const v = parseInt(e.getAttribute(k)); return v >= 0 ? v : def; };
 const HTMLCanvasElement = make('HTMLCanvasElement', 'canvas', class extends HTMLElement {
@@ -159,7 +166,7 @@ const HTMLCanvasElement = make('HTMLCanvasElement', 'canvas', class extends HTML
   set width(v) { this.setAttribute('width', Math.max(0, v | 0)); }
   get height() { return sizeAttr(this, 'height', 150); }
   set height(v) { this.setAttribute('height', Math.max(0, v | 0)); }
-  toDataURL() { this.getContext('2d'); untainted(this); return 'data:image/png;base64,' + b64($.png(this._pad)); }
+  toDataURL() { untainted(this); return 'data:image/png;base64,' + b64($.png(padOf(this))); }
   toBlob(f) { const b = blobOf(this); setTimeout(() => f(b)); }
   captureStream() { return { getTracks: () => [] }; }
 });
@@ -173,8 +180,8 @@ class OffscreenCanvas extends EventTarget {
   transferToImageBitmap() { return bitmapOf(this, this.width, this.height, (x) => x.drawImage(this, 0, 0)); }
 }
 hide(HTMLCanvasElement.prototype, Drawable); hide(OffscreenCanvas.prototype, Drawable);
-class ImageBitmap { constructor(k, w, h) { hide(this, { _k: k }); this.width = w; this.height = h; } close() {} }
-const bitmapOf = (o, w, h, f) => { const c = new OffscreenCanvas(w, h); f(c.getContext('2d')); return new ImageBitmap('canvas:' + c._pad, w, h); };
+class ImageBitmap { constructor(k, w, h) { hide(this, { _k: k, _tainted: false }); this.width = w; this.height = h; } close() {} }
+const bitmapOf = (o, w, h, f) => { const c = new OffscreenCanvas(w, h); f(c.getContext('2d')); const b = new ImageBitmap('canvas:' + c._pad, w, h); b._tainted = c._tainted; return b; };
 let bitmaps = 0;
 const createImageBitmap = async (s, ...a) => {
   if (s instanceof Blob) { const k = 'bitmap:' + ++bitmaps, z = $.decode(k, s._b); if (!z) throw new DOMException('The source image could not be decoded.', 'InvalidStateError'); s = new ImageBitmap(k, z[0], z[1]); }

@@ -11,6 +11,7 @@ use crate::js::{Host, Vm, R};
 use crate::layout::{self, Metrics, Rect};
 use crate::raster::Bitmap;
 use crate::style::{self, Styles};
+use crate::gpu::{self, Gl};
 use crate::{color, form, html, url};
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -41,6 +42,8 @@ pub trait Outside: Send + Sync {
     fn zone(&self) -> String { "UTC".into() }
     /// `alert`, `confirm` and `prompt`: the answer, or nothing if it was dismissed.
     fn dialog(&self, _kind: &str, _text: &str, _value: &str) -> Option<String> { None }
+    /// The graphics card, for one 3D canvas, on the calling thread.
+    fn gpu(&self) -> Option<Box<dyn gpu::Device>> { None }
     /// Words as a mask: width, height, how far down the baseline is, and a byte a pixel.
     fn letters(&self, _text: &str, _font: &layout::Font) -> Option<(usize, usize, f32, Vec<u8>)> { None }
 }
@@ -64,7 +67,8 @@ pub struct Shot { pub dom: Dom, pub css: Option<String>, pub styles: Arc<Styles>
 #[derive(Debug, Clone, Default)]
 pub struct Ev { pub id: u64, pub kind: &'static str, pub node: NodeId, pub x: f32, pub y: f32, pub key: String, pub code: String, pub button: i32, /// 1 shift, 2 ctrl, 4 alt, 8 repeat
     pub mods: u8, pub value: Option<String> }
-pub enum Ask { Event(Ev), Reply(u32, Result<Resp, String>), Picture(String, Option<Bitmap>), /// Shown, and how many milliseconds drawing it took.
+pub enum Ask { Event(Ev), Reply(u32, Result<Resp, String>), /// Its address, itself, and whether it is another site's that this page may show but not read.
+    Picture(String, Option<Bitmap>, bool), /// Shown, and how many milliseconds drawing it took.
     Painted(u32), Size(f32, f32), Scrolled(f32, f32), Shown(bool), Hash(String), Stop }
 
 /// A running page, as the window holds it. Dropping it stops the page.
@@ -102,7 +106,8 @@ pub struct Web {
     dirty: bool, css_dirty: bool, stale: bool, css: String, sheets: HashMap<String, String>, extra: HashMap<NodeId, String>, look: String,
     styles: Option<Arc<Styles>>, boxes: HashMap<NodeId, Rect>, pinned: std::collections::HashSet<NodeId>, page: Option<layout::Page>, size: (f32, f32), cost: u32, paint: u32, asked: std::collections::HashSet<String>, queue: Arc<std::sync::Mutex<(Vec<String>, u32)>>, sizes: Arc<HashMap<String, (f32, f32)>>, pub pictures: HashMap<String, Arc<Bitmap>>, metrics: Option<Box<dyn Metrics>>,
     timers: BinaryHeap<std::cmp::Reverse<(Instant, u32)>>, dead: std::collections::HashSet<u32>, frame: bool, next: u32, flying: u32, wanted: bool,
-    pads: HashMap<NodeId, Pad>, hook: Val, saved: Option<(String, String)>, modules: HashMap<String, String>, wants: u8, dark: bool,
+    pads: HashMap<NodeId, Pad>, cards: HashMap<NodeId, Gl>, /// Pictures from other sites that didn't say this page may read them.
+    far: std::collections::HashSet<String>, hook: Val, saved: Option<(String, String)>, modules: HashMap<String, String>, wants: u8, dark: bool,
 }
 impl Host for Web {
     fn module(&mut self, name: &str, from: &str) -> Result<(String, Option<String>), String> {
@@ -242,8 +247,10 @@ impl Web {
             let ok = std::thread::Builder::new().name("pictures".into()).spawn(move || loop {
                 let src = { let Ok(mut q) = queue.lock() else { return }; match q.0.pop() { Some(s) => s, None => { q.1 -= 1; return; } } };
                 let r = guarded(&*out, "GET", &url::join(&base, &src), "", vec![], 3, true, &page);
-                let p = r.ok().filter(|r| r.status < 400).and_then(|r| out.picture(&r.body));
-                if tx.send(Ask::Picture(src, p)).is_err() { return; }
+                let r = r.ok().filter(|r| r.status < 400);
+                let far = r.as_ref().is_some_and(|r| !same_origin(&r.url, &page) && !src.starts_with("data:") && !cors(r, &page, false));
+                let p = r.and_then(|r| out.picture(&r.body));
+                if tx.send(Ask::Picture(src, p, far)).is_err() { return; }
             }).is_ok();
             if !ok { q.1 -= 1; break; }
         }
@@ -268,6 +275,16 @@ fn text(v: &mut Vm, a: A, i: u32) -> R<String> { let x = v.arg(a, i); v.to_strin
 fn id(n: Option<NodeId>) -> Val { n.map_or(Null, |n| Num(n as f64)) }
 fn ids(v: &mut Vm, l: Vec<NodeId>) -> Val { v.array(l.into_iter().map(|n| Num(n as f64)).collect()) }
 fn strs(v: &mut Vm, l: Vec<String>) -> Val { let l = l.iter().map(|s| v.text(s)).collect(); v.array(l) }
+
+fn real(v: &Vm, a: A, i: u32) -> f64 { if let Num(n) = v.arg(a, i) { n } else { 0.0 } }
+fn int(v: &Vm, a: A, i: u32) -> u32 { real(v, a, i) as i64 as u32 }
+fn ints(v: &mut Vm, a: A, i: u32) -> R<Vec<u32>> { let x = v.arg(a, i); Ok(v.list(x)?.into_iter().map(|x| if let Num(n) = x { n as i64 as u32 } else { 0 }).collect()) }
+/// A typed array's bytes, four at a time.
+fn quads(v: &Vm, a: A, i: u32) -> Vec<u32> { v.bytes_of(v.arg(a, i)).unwrap_or_default().chunks_exact(4).map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]])).collect() }
+/// Do something with a canvas's 3D context, if it has one and the card is listening.
+fn card<T>(v: &mut Vm, a: A, f: impl FnOnce(&mut Gl) -> T) -> Option<T> { let n = node(v, a, 0); web(v).cards.get_mut(&n).filter(|g| g.wake()).map(f) }
+/// Bring what the card drew into the canvas's own picture.
+fn show(w: &mut Web, n: NodeId) { if let (Some(g), Some(p)) = (w.cards.get_mut(&n).filter(|g| g.drawn && g.wake()), w.pads.get_mut(&n)) { p.pic = g.picture(); p.changed = true; } }
 
 type F = fn(&mut Vm, A) -> R<Val>;
 const NATIVES: &[(&str, u32, F, i32)] = &[
@@ -416,7 +433,7 @@ const NATIVES: &[(&str, u32, F, i32)] = &[
         for c in b.chunks(3) { let n = (c[0] as usize) << 16 | (*c.get(1).unwrap_or(&0) as usize) << 8 | *c.get(2).unwrap_or(&0) as usize; for i in 0..4 { s.push(if i > c.len() { '=' } else { A[n >> (18 - 6 * i) & 63] as char }); } }
         Ok(v.text(&s))
     }, 0),
-    ("random", 1, |v, a| { let x = v.arg(a, 0); let n = v.bytes_of(x).map_or(0, |b| b.len()); let b = noise(n); if let (Obj(o), Some((_, buf, off, _))) = (x, if let Obj(o) = x { v.typed(o) } else { None }) { let _ = o; if let Kind::Buffer(d, ..) = &mut v.h.m(buf).kind { d[off..off + n].copy_from_slice(&b); } } Ok(x) }, 0),
+    ("random", 1, |v, a| { let x = v.arg(a, 0); let n = v.bytes_of(x).map_or(0, |b| b.len()); v.fill_bytes(x, &noise(n)); Ok(x) }, 0),
     ("sha256", 1, |v, a| { let x = v.arg(a, 0); let b = v.bytes_of(x).unwrap_or_default(); Ok(v.bytes_array(sha256(&b).to_vec())) }, 0),
     // ---- pictures
     ("pictureSize", 1, |v, a| { let s = text(v, a, 0)?; Ok(match web(v).sizes.get(&s).copied() { Some((x, y)) => v.array(vec![Num(x as f64), Num(y as f64)]), None => Null }) }, 0),
@@ -426,6 +443,83 @@ const NATIVES: &[(&str, u32, F, i32)] = &[
     ("padRead", 5, |v, a| { let n = node(v, a, 0); let (x, y, w, h) = (num(v, a, 1) as i32, num(v, a, 2) as i32, num(v, a, 3) as usize, num(v, a, 4) as usize); if w * h > 1 << 27 { return Err(v.re("too big")); } let b = web(v).pads.get(&n).map_or(vec![0; w * h * 4], |p| p.read(x, y, w, h)); Ok(v.bytes_array(b)) }, 0),
     ("padWrite", 10, |v, a| { let n = node(v, a, 0); let d = v.arg(a, 1); let d = v.bytes_of(d).unwrap_or_default(); let q: Vec<i32> = (2..10).map(|i| num(v, a, i) as i32).collect(); if let Some(p) = web(v).pads.get_mut(&n) { p.write(&d, q[0].max(0) as usize, q[1].max(0) as usize, q[2], q[3], [q[4], q[5], q[6], q[7]]); } Ok(Undef) }, 0),
     ("png", 1, |v, a| { let n = node(v, a, 0); let b = web(v).pads.get(&n).map_or(vec![], |p| png(&p.read(0, 0, p.pic.w, p.pic.h), p.pic.w, p.pic.h)); Ok(v.bytes_array(b)) }, 0),
+    // ---- 3D: gpu.rs checks and passes on; the first argument is always the canvas
+    ("glNames", 0, |v, _| Ok(v.text(include_str!("webgl.txt").trim())), 0),
+    ("glOps", 0, |v, _| { let s = gpu::OPS.iter().map(|o| o.0).collect::<Vec<_>>().join(" "); Ok(v.text(&s)) }, 0),
+    ("glStart", 7, |v, a| {
+        let n = node(v, a, 0);
+        let (x, y) = (num(v, a, 1) as usize, num(v, a, 2) as usize);
+        let on = |i| v.arg(a, i) == Bool(true);
+        let wants = gpu::Wants { alpha: on(3), smooth: on(4), premultiplied: on(5), old: on(6) };
+        let w = web(v);
+        if w.cards.len() >= 16 { return Ok(Bool(false)); }
+        let Some(g) = w.out.gpu().and_then(|d| Gl::new(d, wants, x, y)) else { return Ok(Bool(false)) };
+        w.pads.insert(n, Pad::new(x, y));
+        w.cards.insert(n, g);
+        Ok(Bool(true))
+    }, 0),
+    ("glSize", 3, |v, a| { let (x, y) = (num(v, a, 1) as usize, num(v, a, 2) as usize); card(v, a, |g| g.size(x, y)); Ok(Undef) }, 0),
+    ("glShow", 1, |v, a| { let n = node(v, a, 0); show(web(v), n); Ok(Undef) }, 0),
+    ("glOp", 13, |v, a| {
+        let i = num(v, a, 1) as usize;
+        let mut q = [0f64; 12];
+        for (k, q) in q.iter_mut().enumerate() { *q = match v.arg(a, k as u32 + 2) { Num(n) => n, Bool(b) => b as u8 as f64, _ => 0.0 }; }
+        Ok(Num(card(v, a, |g| g.op(i, &q)).unwrap_or(0.0)))
+    }, 0),
+    ("glError", 1, |v, a| Ok(Num(card(v, a, Gl::error).unwrap_or(0) as f64)), 0),
+    ("glFail", 2, |v, a| { let e = int(v, a, 1); card(v, a, |g| g.fail(e)); Ok(Undef) }, 0),
+    ("glNew", 2, |v, a| { let k = int(v, a, 1); Ok(Num(card(v, a, |g| g.make(k)).unwrap_or(0) as f64)) }, 0),
+    ("glDel", 3, |v, a| { let (k, i) = (int(v, a, 1), int(v, a, 2)); card(v, a, |g| g.drop_one(k, i)); Ok(Undef) }, 0),
+    ("glBind", 4, |v, a| { let (k, t, i) = (int(v, a, 1), int(v, a, 2), int(v, a, 3)); card(v, a, |g| match k { 0 => g.buffer(t, i), 1 => g.framebuffer(t, i), _ => g.vertex_array(i) }); Ok(Undef) }, 0),
+    ("glInput", 3, |v, a| { let (i, on) = (int(v, a, 1), v.arg(a, 2) == Bool(true)); card(v, a, |g| g.input(i, on)); Ok(Undef) }, 0),
+    ("glPointer", 8, |v, a| { let (whole, i, n, k, norm, stride, at) = (v.arg(a, 1) == Bool(true), int(v, a, 2), int(v, a, 3) as i32, int(v, a, 4), v.arg(a, 5) == Bool(true), int(v, a, 6) as i32, real(v, a, 7)); card(v, a, |g| g.pointer(whole, i, n, k, norm, stride, at)); Ok(Undef) }, 0),
+    ("glElements", 6, |v, a| { let (m, n, k, at, t) = (int(v, a, 1), int(v, a, 2) as i32, int(v, a, 3), real(v, a, 4), int(v, a, 5) as i32); card(v, a, |g| g.elements(m, n, k, at, t)); Ok(Undef) }, 0),
+    ("glBufferData", 4, |v, a| { let (t, u, n) = (int(v, a, 1), int(v, a, 3), real(v, a, 2)); let b = v.bytes_of(v.arg(a, 2)); card(v, a, |g| g.buffer_data(t, b.as_deref(), n, u)); Ok(Undef) }, 0),
+    ("glBufferSub", 4, |v, a| { let (t, at) = (int(v, a, 1), real(v, a, 2)); let b = v.bytes_of(v.arg(a, 3)).unwrap_or_default(); card(v, a, |g| g.buffer_sub(t, at, &b)); Ok(Undef) }, 0),
+    ("glBufferRead", 4, |v, a| { let (t, at, x) = (int(v, a, 1), real(v, a, 2), v.arg(a, 3)); let n = v.bytes_of(x).map_or(0, |b| b.len()); if let Some(b) = card(v, a, |g| g.buffer_read(t, at, n)).flatten() { v.fill_bytes(x, &b); } Ok(Undef) }, 0),
+    ("glStore", 3, |v, a| { let (k, x) = (int(v, a, 1), real(v, a, 2)); card(v, a, |g| g.store(k, x)); Ok(Undef) }, 0),
+    ("glStored", 2, |v, a| { let k = int(v, a, 1); Ok(card(v, a, |g| g.stored(k)).flatten().map_or(Null, Num)) }, 0),
+    ("glTexture", 15, |v, a| {
+        let i = |k| int(v, a, k) as i32;
+        let p = gpu::Place { deep: v.arg(a, 1) == Bool(true), sub: v.arg(a, 2) == Bool(true), target: int(v, a, 3), level: i(4), inside: int(v, a, 5), at: (i(6), i(7), i(8)), size: (i(9), i(10), i(11)), format: int(v, a, 12), kind: int(v, a, 13) };
+        let x = v.arg(a, 14);
+        if let Str(_) = x {
+            let s = v.to_string(x)?;
+            let w = web(v);
+            let from = s.strip_prefix("canvas:").and_then(|c| c.parse().ok());
+            if let Some(c) = from { show(w, c); }
+            let pic = match from { Some(c) => w.pads.get(&c).map(|p| Arc::new(p.pic.clone())), None => w.pictures.get(&s).cloned() };
+            if let Some(pic) = pic { card(v, a, |g| g.texture(p, gpu::From::Picture(&pic))); }
+        } else if let Num(n) = x { card(v, a, |g| g.texture(p, gpu::From::Buffer(n))); } else {
+            let b = v.bytes_of(x);
+            card(v, a, |g| g.texture(p, b.as_deref().map_or(gpu::From::Nothing, gpu::From::Bytes)));
+        }
+        Ok(Undef)
+    }, 0),
+    ("glStorage", 8, |v, a| { let (deep, t, n, f, s) = (v.arg(a, 1) == Bool(true), int(v, a, 2), int(v, a, 3) as i32, int(v, a, 4), (int(v, a, 5) as i32, int(v, a, 6) as i32, int(v, a, 7) as i32)); card(v, a, |g| g.storage(deep, t, n, f, s)); Ok(Undef) }, 0),
+    ("glRender", 5, |v, a| { let (s, f, x, y) = (int(v, a, 1) as i32, int(v, a, 2), int(v, a, 3) as i32, int(v, a, 4) as i32); card(v, a, |g| g.renderbuffer(s, f, x, y)); Ok(Undef) }, 0),
+    ("glRead", 8, |v, a| {
+        let i = |k| int(v, a, k) as i32;
+        let (at, f, k, x) = ((i(1), i(2), i(3), i(4)), int(v, a, 5), int(v, a, 6), v.arg(a, 7));
+        if let Num(n) = x { card(v, a, |g| g.read_to_buffer(at, f, k, n)); return Ok(Undef); }
+        let mut b = v.bytes_of(x).unwrap_or_default();
+        card(v, a, |g| g.read(at, f, k, &mut b));
+        v.fill_bytes(x, &b);
+        Ok(Undef)
+    }, 0),
+    ("glDrawBuffers", 2, |v, a| { let l = ints(v, a, 1)?; card(v, a, |g| g.draw_buffers(&l)); Ok(Undef) }, 0),
+    ("glClearBuffer", 5, |v, a| { let (k, b, i, l) = (int(v, a, 1), int(v, a, 2), int(v, a, 3) as i32, quads(v, a, 4)); card(v, a, |g| g.clear_buffer(k, b, i, &l)); Ok(Undef) }, 0),
+    ("glUniform", 5, |v, a| { let (k, at, turn, l) = (int(v, a, 1) as usize, int(v, a, 2) as i32, v.arg(a, 3) == Bool(true), quads(v, a, 4)); card(v, a, |g| g.uniform(k, at, turn, &l)); Ok(Undef) }, 0),
+    ("glSource", 3, |v, a| { let (i, s) = (int(v, a, 1), text(v, a, 2)?); card(v, a, |g| g.source(i, &s)); Ok(Undef) }, 0),
+    ("glLog", 3, |v, a| { let (p, i) = (v.arg(a, 1) == Bool(true), int(v, a, 2)); let s = card(v, a, |g| g.log(p, i)).unwrap_or_default(); Ok(v.text(&s)) }, 0),
+    ("glFind", 4, |v, a| { let (k, p, s) = (int(v, a, 1), int(v, a, 2), text(v, a, 3)?); Ok(Num(card(v, a, |g| g.find(k, p, &s)).unwrap_or(-1.0))) }, 0),
+    ("glNameInput", 4, |v, a| { let (p, i, s) = (int(v, a, 1), int(v, a, 2), text(v, a, 3)?); card(v, a, |g| g.name_input(p, i, &s)); Ok(Undef) }, 0),
+    ("glNamed", 4, |v, a| { let p = int(v, a, 1); let mut l = vec![]; let x = v.arg(a, 2); for s in v.list(x)? { l.push(v.to_string(s)?); } let m = if let Num(m) = v.arg(a, 3) { Some(m as u32) } else { None }; let o = card(v, a, |g| g.names(m, p, &l)).unwrap_or_default(); Ok(v.array(o.into_iter().map(|n| Num(n as f64)).collect())) }, 0),
+    ("glActive", 4, |v, a| { let (k, p, i) = (int(v, a, 1), int(v, a, 2), int(v, a, 3)); Ok(match card(v, a, |g| g.active(k, p, i)).flatten() { Some((s, n, t)) => { let s = v.text(&s); v.array(vec![s, Num(n as f64), Num(t as f64)]) } None => Null }) }, 0),
+    ("glAsk", 6, |v, a| { let (k, q) = (int(v, a, 1), [int(v, a, 2), int(v, a, 3), int(v, a, 4)]); let l = if a.n > 5 { ints(v, a, 5)? } else { vec![] }; let mut o = card(v, a, |g| g.ask(k, q, &l)).unwrap_or_default(); if !matches!(k, 12 | 13) { o.truncate(64); } Ok(v.array(o.into_iter().map(|n| Num(n as f64)).collect())) }, 0),
+    ("glReal", 4, |v, a| { let (k, q) = (int(v, a, 1), [int(v, a, 2), int(v, a, 3)]); let o = card(v, a, |g| g.ask_real(k, q)).unwrap_or_default(); Ok(v.array(o.into_iter().map(|n| Num(n as f64)).collect())) }, 0),
+    ("glExtensions", 1, |v, a| { let l = card(v, a, |g| g.extensions()).unwrap_or_default(); Ok(strs(v, l)) }, 0),
+    ("far", 1, |v, a| { let s = text(v, a, 0)?; Ok(Bool(web(v).far.contains(&s))) }, 0),
     ("letters", 3, |v, a| { let (s, f) = (text(v, a, 0)?, font(&text(v, a, 1)?)); let w = web(v); let mut m = w.metrics.take().unwrap_or_else(|| w.out.metrics(w.sizes.clone())); let (x, (u, d)) = (m.width(&s, &f), m.vertical(&f)); w.metrics = Some(m); Ok(v.array(vec![Num(x as f64), Num(u as f64), Num(d as f64)])) }, 0),
 ];
 fn near(d: &Dom, n: NodeId, by: i32) -> Option<NodeId> { let p = d.nodes[n].parent?; let k = &d.nodes[p].children; let i = k.iter().position(|&c| c == n)? as i32 + by; if i < 0 { None } else { k.get(i as usize).copied() } }
@@ -542,6 +636,8 @@ fn flush(v: &mut Vm) {
             w.out.tell(Tell::Page(Box::new(Shot { dom: w.dom.clone(), css: had.then(|| w.css.clone()), styles, view, for_view: w.view })));
         }
     }
+    let live: Vec<NodeId> = w.cards.iter().filter(|c| c.1.drawn).map(|c| *c.0).collect();
+    for n in live { if w.attached(n) { show(w, n); } }
     let mut drawn = vec![];
     for (n, p) in &mut w.pads { if p.changed { p.changed = false; drawn.push((*n, Arc::new(p.pic.clone()))); } }
     for (n, p) in drawn { if w.attached(n) { w.wanted = true; w.out.tell(Tell::Canvas(n, p)); } else if let Some(p) = w.pads.get_mut(&n) { p.changed = true; } }
@@ -560,11 +656,11 @@ impl Page {
         for n in dom.find_tag("noscript") { dom.nodes[n].children.clear(); }
         vm.host = Some(Box::new(Web {
             dom, out, tx, url: s.url, base: s.base, view: s.view, scroll: (0.0, 0.0), dirty: false, css_dirty: true, stale: true, css: String::new(), sheets: s.sheets, extra: HashMap::new(), look: s.look, styles: None, boxes: HashMap::new(), pinned: Default::default(), page: None, size: (0.0, 0.0), cost: 0, paint: 0, asked: Default::default(), queue: Default::default(), sizes: Arc::default(), pictures: HashMap::new(), metrics: None,
-            timers: BinaryHeap::new(), dead: Default::default(), frame: false, next: 0, flying: 0, wanted: false, pads: HashMap::new(), hook: Undef, saved: None, modules: HashMap::new(), wants: 0, dark: s.dark,
+            timers: BinaryHeap::new(), dead: Default::default(), frame: false, next: 0, flying: 0, wanted: false, pads: HashMap::new(), cards: HashMap::new(), far: Default::default(), hook: Undef, saved: None, modules: HashMap::new(), wants: 0, dark: s.dark,
         }));
         let api = vm.new_obj();
         vm.fns(api, NATIVES);
-        let ready = vm.script(concat!(include_str!("events.js"), include_str!("dom.js"), include_str!("canvas.js"), include_str!("net.js"), include_str!("main.js")), "browser", crate::js::parse::Goal::Script, true).and_then(|f| vm.call(f, Undef, &[Obj(api)]));
+        let ready = vm.script(concat!(include_str!("events.js"), include_str!("dom.js"), include_str!("canvas.js"), include_str!("webgl.js"), include_str!("net.js"), include_str!("main.js")), "browser", crate::js::parse::Goal::Script, true).and_then(|f| vm.call(f, Undef, &[Obj(api)]));
         if let Err(e) = ready { let t = vm.describe(e); web(&mut vm).out.tell(Tell::Log("error".into(), format!("browser: {t}"))); return; }
         let now = Instant::now();
         let mut p = Page { vm, stop, shown: true, last: now, sent: now - Duration::from_secs(1) };
@@ -621,14 +717,14 @@ impl Page {
                 self.hook("frame", &[Num(t)]);
             }
             let w = web(&mut self.vm);
-            let changed = w.dirty || w.css_dirty || w.saved.is_some() || w.pads.values().any(|p| p.changed);
+            let changed = w.dirty || w.css_dirty || w.saved.is_some() || w.pads.values().any(|p| p.changed) || w.cards.values().any(|c| c.drawn);
             if changed && !(w.wanted && self.sent.elapsed() < Duration::from_millis(2000)) && self.sent.elapsed() >= gap { self.sent = Instant::now(); flush(&mut self.vm); }
             let w = web(&mut self.vm);
             if !quiet && w.flying == 0 && !w.dirty && held.is_empty() && w.timers.peek().is_none_or(|t| t.0 .0 > Instant::now() + Duration::from_millis(400)) { quiet = true; w.out.tell(Tell::Ready); }
             let mut wait = Duration::from_millis(500);
             if let Some(t) = w.timers.peek() { wait = wait.min(t.0 .0.saturating_duration_since(Instant::now())); }
             if w.frame && self.shown { wait = wait.min(Duration::from_millis(4)); }
-            if w.dirty || w.css_dirty || w.pads.values().any(|p| p.changed) { wait = wait.min(Duration::from_millis(8)); }
+            if w.dirty || w.css_dirty || w.pads.values().any(|p| p.changed) || w.cards.values().any(|c| c.drawn) { wait = wait.min(Duration::from_millis(8)); }
             let first = match held.pop_front() { Some(a) => a, None => match rx.recv_timeout(wait) { Ok(a) => a, Err(RecvTimeoutError::Timeout) => continue, Err(_) => return } };
             held.extend(std::iter::from_fn(|| rx.try_recv().ok()));
             // Only the latest of a run of mouse moves matters.
@@ -662,7 +758,7 @@ impl Page {
                     Err(e) => { let t = self.vm.text(&e); self.hook("reply", &[Num(i as f64), Num(-1.0), t]); }
                 }
             }
-            Ask::Picture(src, p) => { let ok = p.as_ref().map(|p| (p.w, p.h)); if let Some(p) = p { web(&mut self.vm).add_picture(src.clone(), p); } let s = self.vm.text(&src); let ok = match ok { Some((x, y)) => self.vm.array(vec![Num(x as f64), Num(y as f64)]), None => Null }; self.hook("picture", &[s, ok]); }
+            Ask::Picture(src, p, far) => { if far { web(&mut self.vm).far.insert(src.clone()); } let ok = p.as_ref().map(|p| (p.w, p.h)); if let Some(p) = p { web(&mut self.vm).add_picture(src.clone(), p); } let s = self.vm.text(&src); let ok = match ok { Some((x, y)) => self.vm.array(vec![Num(x as f64), Num(y as f64)]), None => Null }; self.hook("picture", &[s, ok]); }
             Ask::Painted(ms) => { let w = web(&mut self.vm); w.wanted = false; w.paint = (w.paint + ms) / 2; self.hook("painted", &[]); }
             Ask::Size(x, y) => { let w = web(&mut self.vm); w.view = Viewport { width: x, height: y }; w.stale = true; w.dirty = true; w.metrics = None; w.wanted = false; self.hook("resize", &[]); }
             Ask::Scrolled(x, y) => { web(&mut self.vm).scroll = (x, y); self.hook("scroll", &[]); }
