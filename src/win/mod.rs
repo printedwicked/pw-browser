@@ -18,6 +18,7 @@ mod map;
 mod net;
 mod panel;
 mod player;
+pub mod locker;
 pub mod private;
 mod relay;
 mod shelf;
@@ -709,6 +710,7 @@ impl Browser {
             return self.say("This page feeds its video through scripts in a way pwb can't play yet. Right-click for your other browser.".into());
         }
         let (page, title) = self.page.as_ref().map_or(Default::default(), |p| (p.url.clone(), p.title.clone()));
+        let title = private::title(&film).unwrap_or(title);
         self.play = Some((film, page, title));
         unsafe { PostMessageW(self.hwnd, MSG_PLAY, 0, 0) };
     }
@@ -2200,6 +2202,13 @@ impl Browser {
     /// Follow a link the page offered, if it leads somewhere a page may send him.
     fn follow(&mut self, l: &str, new: bool) {
         let from_web = self.page.as_ref().map_or(false, |p| p.url.starts_with("http"));
+        if !from_web && private::on() && l.starts_with(&locker::address("")) {
+            return self.watch(l.to_string());
+        }
+        if !from_web && l == "about:private?sign=in" {
+            unsafe { PostMessageW(self.hwnd, MSG_ASK, 0, 0) };
+            return;
+        }
         if from_web && ["file:", "about:"].iter().any(|s| l.to_ascii_lowercase().starts_with(s)) {
             return;
         }
