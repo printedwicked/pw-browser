@@ -10,6 +10,7 @@ pub mod dom;
 pub mod form;
 pub mod html;
 pub mod jar;
+pub mod js;
 pub mod json;
 pub mod layout;
 pub mod length;
