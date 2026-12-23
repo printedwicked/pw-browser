@@ -104,6 +104,7 @@ fn serve(mut s: TcpStream) -> std::io::Result<()> {
             return Err("refused".into());
         }
         if !begun {
+            begun = true;
             let kind = match bare.rsplit('.').next().unwrap_or("") {
                 _ if kind.starts_with("video/") || kind.starts_with("audio/") => kind,
                 "webm" => "video/webm",
@@ -128,7 +129,6 @@ fn serve(mut s: TcpStream) -> std::io::Result<()> {
             }
             write!(s, "HTTP/1.1 {}\r\n{say}\r\n", if status == 206 { "206 Partial Content" } else { "200 OK" }).map_err(|e| e.to_string())?;
         }
-        begun = true;
         s.write_all(bytes).map_err(|e| e.to_string())
     });
     if !begun && r.is_err() {
