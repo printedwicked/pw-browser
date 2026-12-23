@@ -132,14 +132,14 @@ impl Canvas<'_> {
     pub fn picture(&mut self, img: &Bitmap, x: i32, y: i32, shape: Px, clip: Px, r: f32, lay: &Lay) {
         let b = Px(x, y, x + img.w as i32, y + img.h as i32);
         let w = img.w;
-        if lay.mix == Mix::Plain && lay.fade.is_none() {
+        if lay.mix == Mix::Plain && lay.fade.is_none() && lay.solid > 0.996 {
             return self.each(shape, clip.and(b), r, |px, py| img.px[(py - y) as usize * w + (px - x) as usize]);
         }
         let v = shape.and(clip).and(b).and(self.bounds());
         for py in v.1..v.3.max(v.1) {
-            let k = lay.fade.map_or(255, |[a, ka, b, kb]| {
+            let k = lay.fade.map_or((lay.solid * 255.0) as u32, |[a, ka, b, kb]| {
                 let t = (py - shape.1) as f32 / (shape.3 - shape.1).max(1) as f32;
-                ((ka + (kb - ka) * ((t - a) / (b - a).max(1e-4)).clamp(0.0, 1.0)) * 255.0) as u32
+                ((ka + (kb - ka) * ((t - a) / (b - a).max(1e-4)).clamp(0.0, 1.0)) * lay.solid * 255.0) as u32
             });
             let row = py as usize * self.w as usize;
             for px in v.0..v.2 {
@@ -155,6 +155,17 @@ impl Canvas<'_> {
             }
         }
     }
+}
+
+/// Run a picture's colours through a filter.
+pub fn filtered(img: &Bitmap, m: &[[f32; 4]; 3]) -> Bitmap {
+    let px = img.px.iter().map(|&p| {
+        let a = (p >> 24) as f32;
+        let c = [(p >> 16 & 255) as f32, (p >> 8 & 255) as f32, (p & 255) as f32];
+        let f = |r: &[f32; 4]| (r[0] * c[0] + r[1] * c[1] + r[2] * c[2] + r[3] * a + 0.5).clamp(0.0, a) as u32;
+        p & 0xff00_0000 | f(&m[0]) << 16 | f(&m[1]) << 8 | f(&m[2])
+    });
+    Bitmap { w: img.w, h: img.h, px: px.collect() }
 }
 
 /// The box an image fills inside `b`: the whole box, or the largest or smallest one with the image's own shape.
@@ -308,7 +319,7 @@ mod tests {
     #[test]
     fn light_and_dark_pictures_mix() {
         let img = Bitmap { w: 1, h: 2, px: vec![0xff00_0000, 0xff80_8080] };
-        let mix = |mix, fade| { let mut px = vec![0xff40_4040u32; 2]; Canvas { w: 1, h: 2, px: &mut px }.picture(&img, 0, 0, Px(0, 0, 1, 2), Px(0, 0, 1, 2), 0.0, &Lay { at: (0.5, 0.5), mix, fade }); px };
+        let mix = |mix, fade| { let mut px = vec![0xff40_4040u32; 2]; Canvas { w: 1, h: 2, px: &mut px }.picture(&img, 0, 0, Px(0, 0, 1, 2), Px(0, 0, 1, 2), 0.0, &Lay { mix, fade, ..crate::layout::PLAIN }); px };
         assert_eq!(mix(Mix::Screen, None), [0xff40_4040, 0xffa0_a0a0]);
         assert_eq!(mix(Mix::Multiply, None), [0xff00_0000, 0xff20_2020]);
         assert_eq!(mix(Mix::Plain, Some([0.0, 0.0, 0.5, 1.0])), [0xff40_4040, 0xff80_8080]);

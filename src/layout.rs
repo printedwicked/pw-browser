@@ -74,9 +74,13 @@ pub struct Lay {
     pub at: (f32, f32),
     pub mix: Mix,
     pub fade: Option<[f32; 4]>,
+    /// How see-through, 0 to 1.
+    pub solid: f32,
+    /// `filter`, worked into one sum: for each of red, green and blue, how much of each goes in and what is added.
+    pub filter: Option<[[f32; 4]; 3]>,
 }
 
-pub const PLAIN: Lay = Lay { at: (0.5, 0.5), mix: Mix::Plain, fade: None };
+pub const PLAIN: Lay = Lay { at: (0.5, 0.5), mix: Mix::Plain, fade: None, solid: 1.0, filter: None };
 
 #[derive(Debug, Clone)]
 pub enum Paint {
@@ -1575,7 +1579,13 @@ impl Engine<'_> {
             _ => Mix::Plain,
         };
         let fade = ["mask-image", "-webkit-mask-image"].iter().find_map(|k| fading(self.get(n, k)));
-        Lay { at: (side(x), side(y)), mix, fade }
+        let mut solid = 1.0;
+        let mut up = Some(n);
+        while let Some(k) = up.filter(|&k| self.dom.is_element(k)) {
+            solid *= self.get(k, "opacity").trim().parse::<f32>().map_or(1.0, |o| o.clamp(0.0, 1.0));
+            up = self.dom.nodes[k].parent;
+        }
+        Lay { at: (side(x), side(y)), mix, fade, solid, filter: filter(self.get(n, "filter")) }
     }
 
     fn draw_replaced(&mut self, n: NodeId, w: f32, h: f32, out: &mut Frag) {
@@ -2498,6 +2508,51 @@ fn gradient(v: &str) -> Option<(Rgba, Rgba, bool)> {
     Some(if back { (b, a, across) } else { (a, b, across) })
 }
 
+/// `filter`: every colour change in the list as one sum. Blurs and shadows are left out.
+fn filter(v: &str) -> Option<[[f32; 4]; 3]> {
+    let mut all: Option<[[f32; 4]; 3]> = None;
+    for part in split_top(v, ' ') {
+        let Some((name, arg)) = part.strip_suffix(')').and_then(|p| p.split_once('(')) else { continue };
+        let arg = arg.trim();
+        let k = match arg.strip_suffix('%') {
+            Some(p) => p.parse::<f32>().ok().map(|v| v / 100.0),
+            None => arg.parse::<f32>().ok(),
+        }
+        .unwrap_or(1.0)
+        .max(0.0);
+        // Towards grey by `s`, with the weights eyes give to each colour.
+        let grey = |s: f32| [[0.213 + 0.787 * s, 0.715 - 0.715 * s, 0.072 - 0.072 * s, 0.0], [0.213 - 0.213 * s, 0.715 + 0.285 * s, 0.072 - 0.072 * s, 0.0], [0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s, 0.0]];
+        let each = |m: f32, add: f32| [[m, 0.0, 0.0, add], [0.0, m, 0.0, add], [0.0, 0.0, m, add]];
+        let m = match name.trim() {
+            "invert" => each(1.0 - 2.0 * k.min(1.0), k.min(1.0)),
+            "brightness" => each(k, 0.0),
+            "contrast" => each(k, 0.5 - 0.5 * k),
+            "saturate" => grey(k),
+            "grayscale" => grey(1.0 - k.min(1.0)),
+            "sepia" => {
+                let s = 1.0 - k.min(1.0);
+                let t = [[0.393, 0.769, 0.189], [0.349, 0.686, 0.168], [0.272, 0.534, 0.131]];
+                std::array::from_fn(|r| std::array::from_fn(|c| if c == 3 { 0.0 } else { t[r][c] * (1.0 - s) + if r == c { s } else { 0.0 } }))
+            }
+            "hue-rotate" => {
+                let turn = [("grad", 0.9), ("deg", 1.0), ("turn", 360.0), ("rad", 57.295_78)].iter().find_map(|(u, k)| arg.strip_suffix(u)?.parse::<f32>().ok().map(|v| v * k)).unwrap_or(0.0);
+                let (s, c) = turn.to_radians().sin_cos();
+                [
+                    [0.213 + c * 0.787 - s * 0.213, 0.715 - c * 0.715 - s * 0.715, 0.072 - c * 0.072 + s * 0.928, 0.0],
+                    [0.213 - c * 0.213 + s * 0.143, 0.715 + c * 0.285 + s * 0.140, 0.072 - c * 0.072 - s * 0.283, 0.0],
+                    [0.213 - c * 0.213 - s * 0.787, 0.715 - c * 0.715 + s * 0.715, 0.072 + c * 0.928 + s * 0.072, 0.0],
+                ]
+            }
+            _ => continue,
+        };
+        all = Some(match all {
+            None => m,
+            Some(was) => std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|i| m[r][i] * was[i][c]).sum::<f32>() + if c == 3 { m[r][3] } else { 0.0 })),
+        });
+    }
+    all
+}
+
 /// A mask that fades a picture out towards its top or bottom.
 fn fading(v: &str) -> Option<[f32; 4]> {
     let parts = split_top(v.trim().strip_prefix("linear-gradient(")?.strip_suffix(')')?, ',');
@@ -2588,6 +2643,16 @@ mod tests {
         p.items.iter().filter(|i| matches!(i.paint, Paint::Rect { .. })).map(|i| i.r).collect()
     }
 
+    #[test]
+    fn filters_add_up() {
+        let m = super::filter("invert(1) hue-rotate(180deg) saturate(1)").unwrap();
+        let on = |c: [f32; 3]| m.map(|r| (r[0] * c[0] + r[1] * c[1] + r[2] * c[2] + r[3]).clamp(0.0, 1.0));
+        assert!(on([0.0; 3]).iter().all(|v| *v > 0.99) && on([1.0; 3]).iter().all(|v| *v < 0.01));
+        // Gold stays warm.
+        let g = on([0.6, 0.4, 0.1]);
+        assert!(g[0] > g[2], "{g:?}");
+        assert!(super::filter("blur(3px)").is_none() && super::filter("none").is_none());
+    }
     #[test]
     fn text_wraps_and_margins_collapse() {
         let p = page("<p>aaaa bbbb cccc</p><p>dd</p>", 50.0);

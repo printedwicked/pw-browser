@@ -114,7 +114,7 @@ struct Tab {
     view: Option<Page>,
     live: Option<live::Live>,
     pictures: HashMap<String, Arc<Bitmap>>,
-    scaled: HashMap<(String, usize, usize), Arc<Bitmap>>,
+    scaled: HashMap<(String, usize, usize, u64), Arc<Bitmap>>,
     history: Vec<Entry>,
     at: usize,
     scroll: (f32, f32),
@@ -156,7 +156,7 @@ struct Browser {
     events: u64,
     clicked: Option<(std::time::Instant, i32, i32)>,
     pictures: HashMap<String, Arc<Bitmap>>,
-    scaled: HashMap<(String, usize, usize), Arc<Bitmap>>,
+    scaled: HashMap<(String, usize, usize, u64), Arc<Bitmap>>,
     gdi: Option<Gdi>,
     history: Vec<Entry>,
     at: usize,
@@ -1583,7 +1583,16 @@ impl Browser {
                     if fw == 0 || fh == 0 || fw * fh > 40_000_000 {
                         continue;
                     }
-                    let img = if (pic.w, pic.h) == (fw, fh) { pic } else { self.scaled.entry((src.clone(), fw, fh)).or_insert_with(|| Arc::new(if src.starts_with("canvas:") { raster::stretch(pic, fw, fh) } else { raster::scale(pic, fw, fh) })) };
+                    let same = (pic.w, pic.h) == (fw, fh);
+                    let img = if same && lay.filter.is_none() {
+                        pic
+                    } else {
+                        let tint = lay.filter.map_or(0, |m| m.iter().flatten().fold(1u64, |h, v| (h ^ v.to_bits() as u64).wrapping_mul(0x100_0000_01b3)));
+                        self.scaled.entry((src.clone(), fw, fh, tint)).or_insert_with(|| {
+                            let p = if same { Bitmap::clone(pic) } else if src.starts_with("canvas:") { raster::stretch(pic, fw, fh) } else { raster::scale(pic, fw, fh) };
+                            Arc::new(match &lay.filter { Some(m) => raster::filtered(&p, m), None => p })
+                        })
+                    };
                     c.picture(img, f.0, f.1, if *fit == layout::Fit::Contain { f } else { b }, clip, radius * s, lay);
                 }
                 Paint::Text { text, font, color, underline, strike } => {
