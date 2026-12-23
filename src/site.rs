@@ -205,6 +205,41 @@ pub fn videos(page: &str, base: &str) -> Vec<String> {
     out
 }
 
+/// The video pages a page lists, each with its title: the largest family of links with pictures in them, leaning towards
+/// addresses that say video. In the order they're shown.
+pub fn video_pages(dom: &Dom, base: &str) -> Vec<(String, String)> {
+    let host = url::split(base).map_or("", |x| x.1).to_string();
+    // What the addresses of one kind of page have in common: the first part, and how many parts.
+    let family = |u: &str| -> Option<(String, usize)> {
+        let (_, h, path) = url::split(u)?;
+        let mut parts = path.split(['?', '#']).next()?.split('/').filter(|p| !p.is_empty());
+        let first = parts.next()?.to_ascii_lowercase();
+        (h == host).then(|| (first, parts.count()))
+    };
+    let mut kinds: Vec<((String, usize), Vec<(String, String)>, bool)> = vec![];
+    for a in dom.find_tag("a") {
+        let Some(u) = dom.attr(a, "href").map(|h| url::without_fragment(&url::join(base, h)).to_string()) else { continue };
+        let Some(f) = family(&u).filter(|f| f.1 > 0) else { continue };
+        let under = dom.descendants(a);
+        let pictured = under.iter().any(|&n| matches!(dom.tag(n), Some("img" | "video" | "picture")));
+        let said = |t: &str| Some(t.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|t| t.chars().count() > 2);
+        let title = under.iter().find(|&&n| matches!(dom.tag(n), Some("h1" | "h2" | "h3" | "h4" | "h5"))).and_then(|&n| said(&dom.text_content(n)));
+        let title = title.or_else(|| dom.attr(a, "title").and_then(said)).or_else(|| under.iter().find_map(|&n| dom.attr(n, "alt").and_then(said))).or_else(|| said(&dom.text_content(a)).filter(|_| !pictured)).unwrap_or_default();
+        let i = kinds.iter().position(|k| k.0 == f).unwrap_or_else(|| {
+            kinds.push((f, vec![], false));
+            kinds.len() - 1
+        });
+        kinds[i].2 |= pictured;
+        match kinds[i].1.iter_mut().find(|x| x.0 == u) {
+            Some(x) if x.1.is_empty() => x.1 = title,
+            Some(_) => {}
+            None => kinds[i].1.push((u, title)),
+        }
+    }
+    let video = |f: &str| ["video", "videos", "watch", "clip", "clips", "v", "embed", "movie", "movies", "film", "films"].contains(&f);
+    kinds.into_iter().filter(|k| k.2 && k.1.len() > 1).max_by_key(|k| (video(&k.0 .0), k.1.len())).map_or(vec![], |k| k.1)
+}
+
 pub enum Playlist {
     /// Go here instead: the best picture on offer.
     Best(String),
@@ -734,6 +769,15 @@ mod tests {
         assert!(matches!(playlist("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5\nlo.m3u8\n#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=90,CODECS=\"a,b\"\nhi.m3u8", "https://a.com/v/m.m3u8"), Playlist::Best(u) if u == "https://a.com/v/hi.m3u8"));
         assert!(matches!(playlist("#EXTM3U\n#EXT-X-MAP:URI=\"i.mp4\"\n#EXTINF:4,\n1.m4s", "https://a.com/"), Playlist::Pieces(p, "mp4") if p.len() == 2));
         assert!(matches!(playlist("#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://x\"\n1.ts", "https://a.com/"), Playlist::No(LOCKED)));
+    }
+
+    #[test]
+    fn a_list_of_videos_is_told_from_the_rest() {
+        let card = |n: usize| format!("<a href='/video/clip-{n}?from=history'><div><img src=t{n}.jpg alt='thumb {n}'></div><h3>Clip  {n}</h3></a><a href='/profile/maker{n}'><img src=a.png>Maker</a><a href='/tag/t{n}'>tag</a>");
+        let d = html::parse(&format!("<a href=/><img src=logo.png></a><a href='https://ads.example/video/x'><img></a>{}{}<a href='/video/clip-2?from=history#c'>Clip 2 again</a><a href=/profile/me>Me</a><a href=/profile/you><img>You</a>", card(1), card(2)));
+        let l = video_pages(&d, "https://site.example/history?page=2");
+        assert_eq!(l, vec![("https://site.example/video/clip-1?from=history".to_string(), "Clip 1".to_string()), ("https://site.example/video/clip-2?from=history".into(), "Clip 2".into())]);
+        assert!(video_pages(&html::parse("<a href=/video/one><img></a><a href=/about/us>x</a>"), "https://site.example/").is_empty());
     }
 
     #[test]

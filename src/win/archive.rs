@@ -10,8 +10,11 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::SeqCst};
 use std::sync::Mutex;
 
-const ARCHIVE: &str = "http://100.64.0.5:8390";
-const OFF: u32 = net::NO_COOKIES | net::NO_REDIRECTS;
+/// The archive's address; a test in a store of its own may name another.
+pub fn home() -> String {
+    std::env::var("PWB_HOME").and_then(|_| std::env::var("PWB_ARCHIVE")).unwrap_or_else(|_| "http://100.64.0.5:8390".into())
+}
+pub const OFF: u32 = net::NO_COOKIES | net::NO_REDIRECTS;
 
 /// He closed the passphrase box: don't ask again until the browser is next opened.
 pub static DECLINED: AtomicBool = AtomicBool::new(false);
@@ -41,7 +44,7 @@ pub fn save(url: &str, title: &str, mode: &str, key: Option<&str>) -> Outcome {
     let Some(session) = kept() else { return Outcome::NeedKey };
     let body = format!("{{\"url\":{},\"title\":{},\"mode\":{}}}", quote(url), quote(title), quote(mode));
     let head = format!("Content-Type: application/json\r\nX-PW-Archive: 1\r\nCookie: pwa={session}\r\n");
-    match net::exchange("POST", &format!("{ARCHIVE}/api/fold"), &head, body.as_bytes(), None, OFF, &mut String::new()) {
+    match net::exchange("POST", &format!("{}/api/fold", home()), &head, body.as_bytes(), None, OFF, &mut String::new()) {
         Ok(r) if r.status == 200 && !String::from_utf8_lossy(&r.body).contains("\"refused\"") => Outcome::Said("PW Archive has it and is making its copy now.".into()),
         Ok(r) if r.status == 401 && key.is_none() => Outcome::NeedKey,
         Ok(r) if r.status == 403 || r.status == 200 => Outcome::Said("PW Archive won't save that address.".into()),
@@ -54,9 +57,9 @@ fn unreachable() -> String {
     "Couldn't reach PW Archive. Check the VPN is on, and that the archive is unlocked (100.64.0.5:8392).".into()
 }
 
-fn sign_in(key: &str) -> Result<bool, String> {
+pub fn sign_in(key: &str) -> Result<bool, String> {
     let body = format!("{{\"key\":{}}}", quote(key));
-    let r = net::exchange("POST", &format!("{ARCHIVE}/login"), "Content-Type: application/json\r\n", body.as_bytes(), None, OFF, &mut String::new()).map_err(|_| unreachable())?;
+    let r = net::exchange("POST", &format!("{}/login", home()), "Content-Type: application/json\r\n", body.as_bytes(), None, OFF, &mut String::new()).map_err(|_| unreachable())?;
     let cookie = r.head.lines().find_map(|l| {
         let (k, v) = l.split_once(':')?;
         k.eq_ignore_ascii_case("set-cookie").then(|| v.trim().strip_prefix("pwa=")).flatten().map(|v| v.split(';').next().unwrap_or("").to_string())
@@ -71,7 +74,7 @@ fn sign_in(key: &str) -> Result<bool, String> {
 }
 
 /// A JSON string.
-fn quote(s: &str) -> String {
+pub fn quote(s: &str) -> String {
     let mut o = String::from("\"");
     for c in s.chars() {
         match c {
@@ -106,7 +109,7 @@ pub fn sealed(data: &[u8], open: bool) -> Option<Vec<u8>> {
     }
 }
 
-fn kept() -> Option<String> {
+pub fn kept() -> Option<String> {
     let s = String::from_utf8(sealed(&std::fs::read(file()?).ok()?, true)?).ok()?;
     s.bytes().all(|b| b.is_ascii_graphic()).then_some(s)
 }
@@ -171,7 +174,7 @@ pub fn ask(main: H) {
         make("STATIC", "Archive passphrase. You only do this once in a while.", 0, 0, 5, [16.0, 14.0, 400.0, 22.0]);
         // Password dots
         let edit = make("EDIT", "", 0x0001_0000 | 0x0080 | 0x0020, 0x200, 3, [16.0, 42.0, 392.0, 28.0]);
-        make("BUTTON", "Save the page", 0x0001_0001, 0, 1, [196.0, 86.0, 122.0, 34.0]);
+        make("BUTTON", if WANTED.lock().is_ok_and(|w| w.is_none()) { "Sign in" } else { "Save the page" }, 0x0001_0001, 0, 1, [196.0, 86.0, 122.0, 34.0]);
         make("BUTTON", "Cancel", 0x0001_0000, 0, 2, [326.0, 86.0, 82.0, 34.0]);
         ASKING.store(hwnd as isize, SeqCst);
         ShowWindow(hwnd, 1);
@@ -197,9 +200,15 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
                             b.say("Saving to PW Archive...".into());
                             b.archive_as(url, title, Some(key), "page")
                         });
+                    } else {
+                        // Asked for by private mode, for its locker.
+                        std::thread::spawn(move || super::private::signed_in(sign_in(&key)));
                     }
                 }
                 2 => {
+                    if let Ok(mut w) = WANTED.lock() {
+                        *w = None;
+                    }
                     DECLINED.store(true, SeqCst);
                     DestroyWindow(h);
                 }

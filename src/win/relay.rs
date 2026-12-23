@@ -94,6 +94,7 @@ fn serve(mut s: TcpStream) -> std::io::Result<()> {
         None if method == "HEAD" => ask.push_str("Range: bytes=0-0\r\n"),
         None => {}
     }
+    ask.push_str(&super::locker::sign(&film));
     let mut begun = false;
     let r = net::stream("GET", &film, &ask, b"", Some(&page), grab::off(&page), &mut String::new(), &mut |status, kind, head, bytes| {
         if status >= 300 || kind.contains("html") {

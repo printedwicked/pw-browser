@@ -18,6 +18,7 @@ mod map;
 mod net;
 mod panel;
 mod player;
+pub mod locker;
 pub mod private;
 mod relay;
 mod shelf;
@@ -709,6 +710,7 @@ impl Browser {
             return self.say("This page feeds its video through scripts in a way pwb can't play yet. Right-click for your other browser.".into());
         }
         let (page, title) = self.page.as_ref().map_or(Default::default(), |p| (p.url.clone(), p.title.clone()));
+        let title = private::title(&film).unwrap_or(title);
         self.play = Some((film, page, title));
         unsafe { PostMessageW(self.hwnd, MSG_PLAY, 0, 0) };
     }
@@ -811,6 +813,11 @@ impl Browser {
         }
     }
 
+    /// The video pages this page lists.
+    fn listed(&self) -> Vec<(String, String)> {
+        self.page.as_ref().map_or(vec![], |p| crate::site::video_pages(&p.dom, &p.base))
+    }
+
     /// Follow a choice from a menu. The numbers are the menu's own.
     fn chose(&mut self, n: usize) {
         let from = self.here();
@@ -846,6 +853,15 @@ impl Browser {
                 }
             }
             11 => self.look_for(true),
+            12 => {
+                let list = self.listed();
+                let n = private::later_all(&list);
+                self.say(match (n, list.len() - n) {
+                    (0, _) => "All of these are in line or saved already.".into(),
+                    (n, 0) => format!("{n} videos in line. They'll come one at a time while private mode is on."),
+                    (n, old) => format!("{n} more videos in line; {old} were there already."),
+                });
+            }
             6 => {
                 let list = self.page.as_ref().map_or(vec![], |p| p.videos.clone());
                 self.take_videos(list);
@@ -2186,6 +2202,13 @@ impl Browser {
     /// Follow a link the page offered, if it leads somewhere a page may send him.
     fn follow(&mut self, l: &str, new: bool) {
         let from_web = self.page.as_ref().map_or(false, |p| p.url.starts_with("http"));
+        if !from_web && private::on() && l.starts_with(&locker::address("")) {
+            return self.watch(l.to_string());
+        }
+        if !from_web && l == "about:private?sign=in" {
+            unsafe { PostMessageW(self.hwnd, MSG_ASK, 0, 0) };
+            return;
+        }
         if from_web && ["file:", "about:"].iter().any(|s| l.to_ascii_lowercase().starts_with(s)) {
             return;
         }
@@ -2995,6 +3018,10 @@ unsafe fn menu(h: H, videos: bool) {
         if !films.is_empty() {
             line();
         }
+        let listed = if secret { with(|b| b.listed().len()).unwrap_or(0) } else { 0 };
+        if listed > 1 {
+            add(12, &format!("Watch later: all {listed} videos on this page"));
+        }
         if web {
             add(7, if secret { "Watch this page later" } else { "Send this page to the Vault (YouTube and most others)" });
         }
@@ -3019,6 +3046,10 @@ unsafe fn menu(h: H, videos: bool) {
         if secret {
             if link {
                 add(4, "Watch later");
+            }
+            let listed = with(|b| b.listed().len()).unwrap_or(0);
+            if listed > 1 {
+                add(12, &format!("Watch later: all {listed} videos on this page"));
             }
             if web {
                 add(5, "Pin this site");
