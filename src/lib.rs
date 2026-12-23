@@ -1,10 +1,16 @@
 //! pwb: a web browser engine written from scratch, with no dependencies.
 //!
 //! Pipeline: HTML text -> [`html`] -> [`dom`] tree -> [`css`] + [`style`] -> computed styles
-//! -> layout -> paint. Stages 1 and 2 exist; layout and paint are next.
+//! -> [`layout`] boxes -> [`raster`] pixels. The window, network and text drawing are in `win` (Windows only).
 
 pub mod color;
 pub mod css;
 pub mod dom;
 pub mod html;
+pub mod layout;
+pub mod length;
+pub mod raster;
 pub mod style;
+pub mod url;
+#[cfg(windows)]
+pub mod win;

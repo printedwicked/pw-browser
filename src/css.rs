@@ -18,6 +18,19 @@ pub enum Pseudo {
     Root,
     FirstChild,
     LastChild,
+    FirstOfType,
+    LastOfType,
+    OnlyChild,
+    Empty,
+    Link,
+    /// `:nth-child(an+b)`
+    NthChild(i32, i32),
+    NthLastChild(i32, i32),
+    NthOfType(i32, i32),
+    Not(Vec<Selector>),
+    Is(Vec<Selector>),
+    /// `~=`, `|=`, `^=`, `$=`, `*=`: (operator, name, value)
+    Attr(u8, String, String),
     /// `:hover`, `::before` and anything else this engine does not act on: never matches.
     Never,
 }
@@ -150,6 +163,9 @@ fn parse_rules(mut s: &str, vp: Viewport, out: &mut Vec<Rule>) {
                     parse_rules(&body[..end], vp, out);
                 }
             }
+            if prelude.starts_with("supports") && !prelude.contains("not ") || prelude.starts_with("layer") {
+                parse_rules(&body[..end], vp, out);
+            }
             s = &body[(end + 1).min(body.len())..];
             continue;
         }
@@ -158,12 +174,79 @@ fn parse_rules(mut s: &str, vp: Viewport, out: &mut Vec<Rule>) {
         let body = &s[b + 1..];
         let end = block_end(body);
         let selectors: Vec<Selector> = split_top(prelude, ',').iter().filter_map(|x| parse_selector(x)).collect();
-        let declarations = parse_declarations(&body[..end]);
+        let block = &body[..end];
+        let declarations = if block.contains('{') { nested(block, prelude, vp, out) } else { parse_declarations(block) };
         if !selectors.is_empty() && !declarations.is_empty() {
             out.push(Rule { selectors, declarations });
         }
         s = &body[(end + 1).min(body.len())..];
     }
+}
+
+/// A block with rules inside it (CSS nesting). Pushes the inner rules with their parent written in and returns the
+/// block's own declarations.
+fn nested(block: &str, parent: &str, vp: Viewport, out: &mut Vec<Rule>) -> Vec<Declaration> {
+    let (mut own, mut rest) = (String::new(), block);
+    while let Some(b) = rest.find('{') {
+        let start = rest[..b].rfind(';').map_or(0, |i| i + 1);
+        own.push_str(&rest[..start]);
+        let head = rest[start..b].trim();
+        let body = &rest[b + 1..];
+        let end = block_end(body);
+        if head.starts_with('@') {
+            if head.strip_prefix("@media").map_or(false, |q| media_matches(q, vp)) {
+                parse_rules(&format!("{parent} {{ {} }}", &body[..end]), vp, out);
+            }
+        } else {
+            for p in split_top(parent, ',') {
+                let sel: Vec<String> =
+                    split_top(head, ',').iter().map(|h| if h.contains('&') { h.replace('&', &p) } else { format!("{p} {h}") }).collect();
+                parse_rules(&format!("{} {{ {} }}", sel.join(","), &body[..end]), vp, out);
+            }
+        }
+        rest = &body[(end + 1).min(body.len())..];
+    }
+    own.push_str(rest);
+    parse_declarations(&own)
+}
+
+/// `odd`, `even`, `3`, `2n+1`, `-n+3` -> (a, b)
+fn nth(text: &str) -> Option<(i32, i32)> {
+    let t: String = text.to_ascii_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
+    match t.as_str() {
+        "odd" => return Some((2, 1)),
+        "even" => return Some((2, 0)),
+        _ => {}
+    }
+    match t.split_once('n') {
+        None => Some((0, t.parse().ok()?)),
+        Some((a, b)) => {
+            let a = match a {
+                "" | "+" => 1,
+                "-" => -1,
+                _ => a.parse().ok()?,
+            };
+            Some((a, if b.is_empty() { 0 } else { b.trim_start_matches('+').parse().ok()? }))
+        }
+    }
+}
+
+/// Index just past the `)` that closes the `(` at `open`.
+fn close_paren(s: &str, open: usize) -> usize {
+    let mut depth = 0;
+    for (i, c) in s[open..].char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return open + i + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    s.len()
 }
 
 /// Split on `sep`, ignoring separators inside parentheses, brackets or quotes.
@@ -322,7 +405,11 @@ fn parse_compound(text: &str) -> Option<Compound> {
         while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'-' || b[j] == b'_' || b[j] == b'\\' || b[j] >= 0x80) {
             j += if b[j] == b'\\' { 2 } else { 1 };
         }
-        j.min(b.len())
+        let mut j = j.min(b.len());
+        while !text.is_char_boundary(j) {
+            j += 1;
+        }
+        j
     };
     while i < b.len() {
         match b[i] {
@@ -341,8 +428,11 @@ fn parse_compound(text: &str) -> Option<Compound> {
                 let e = text[i..].find(']')? + i;
                 let inner = &text[i + 1..e];
                 match inner.split_once('=') {
-                    // Only exact `=` is understood; `~=`, `^=` and the like never match.
-                    Some((k, _)) if k.ends_with(|ch| matches!(ch, '~' | '|' | '^' | '$' | '*')) => c.pseudo.push(Pseudo::Never),
+                    Some((k, v)) if k.ends_with(|ch| matches!(ch, '~' | '|' | '^' | '$' | '*')) => c.pseudo.push(Pseudo::Attr(
+                        k.as_bytes()[k.len() - 1],
+                        k[..k.len() - 1].trim().to_ascii_lowercase(),
+                        v.trim().trim_matches(|q| q == '"' || q == '\'').to_string(),
+                    )),
                     Some((k, v)) => c.attrs.push((k.trim().to_ascii_lowercase(), Some(v.trim().trim_matches(|q| q == '"' || q == '\'').to_string()))),
                     None => c.attrs.push((inner.trim().to_ascii_lowercase(), None)),
                 }
@@ -352,13 +442,30 @@ fn parse_compound(text: &str) -> Option<Compound> {
                 let start = if b.get(i + 1) == Some(&b':') { i + 2 } else { i + 1 };
                 let mut e = ident_end(start);
                 let name = text[start..e].to_ascii_lowercase();
+                let mut arg = "";
                 if b.get(e) == Some(&b'(') {
-                    e = text[e..].find(')').map_or(b.len(), |j| e + j + 1);
+                    let close = close_paren(text, e);
+                    arg = text[e + 1..close].trim_end_matches(')');
+                    if text[e + 1..close].matches(')').count() > 1 {
+                        arg = &text[e + 1..close - 1];
+                    }
+                    e = close;
                 }
+                let list = || split_top(arg, ',').iter().filter_map(|x| parse_selector(x)).collect::<Vec<_>>();
                 c.pseudo.push(match (start - i, name.as_str()) {
                     (1, "root") => Pseudo::Root,
                     (1, "first-child") => Pseudo::FirstChild,
                     (1, "last-child") => Pseudo::LastChild,
+                    (1, "first-of-type") => Pseudo::FirstOfType,
+                    (1, "last-of-type") => Pseudo::LastOfType,
+                    (1, "only-child") => Pseudo::OnlyChild,
+                    (1, "empty") => Pseudo::Empty,
+                    (1, "link") | (1, "any-link") => Pseudo::Link,
+                    (1, "nth-child") => nth(arg).map_or(Pseudo::Never, |(a, b)| Pseudo::NthChild(a, b)),
+                    (1, "nth-last-child") => nth(arg).map_or(Pseudo::Never, |(a, b)| Pseudo::NthLastChild(a, b)),
+                    (1, "nth-of-type") => nth(arg).map_or(Pseudo::Never, |(a, b)| Pseudo::NthOfType(a, b)),
+                    (1, "not") => Pseudo::Not(list()),
+                    (1, "is") | (1, "where") => Pseudo::Is(list()),
                     _ => Pseudo::Never,
                 });
                 i = e;

@@ -1,0 +1,239 @@
+//! Stage 4a: shapes and pictures -> pixels. Text is drawn by the window system on top of the same buffer.
+//!
+//! Pixels are premultiplied `0xAARRGGBB`.
+
+use crate::color::Rgba;
+use crate::layout::{Fit, Rect};
+
+#[derive(Debug, Clone)]
+pub struct Bitmap {
+    pub w: usize,
+    pub h: usize,
+    pub px: Vec<u32>,
+}
+
+pub struct Canvas<'a> {
+    pub w: i32,
+    pub h: i32,
+    pub px: &'a mut [u32],
+}
+
+/// Whole-pixel box: left, top, right, bottom.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Px(pub i32, pub i32, pub i32, pub i32);
+
+impl Px {
+    pub fn from(r: Rect) -> Px {
+        let f = |v: f32| v.clamp(-1e8, 1e8).round() as i32;
+        Px(f(r.x), f(r.y), f(r.x + r.w), f(r.y + r.h))
+    }
+    pub fn and(self, o: Px) -> Px {
+        Px(self.0.max(o.0), self.1.max(o.1), self.2.min(o.2), self.3.min(o.3))
+    }
+    pub fn empty(self) -> bool {
+        self.0 >= self.2 || self.1 >= self.3
+    }
+}
+
+fn premul(c: Rgba) -> u32 {
+    let a = c.3 as u32;
+    let f = |v: u8| (v as u32 * a + 127) / 255;
+    a << 24 | f(c.0) << 16 | f(c.1) << 8 | f(c.2)
+}
+
+/// Scale a premultiplied pixel by 0..=255.
+fn fade(p: u32, k: u32) -> u32 {
+    if k >= 255 {
+        return p;
+    }
+    let f = |s: u32| ((p >> s & 255) * k + 127) / 255 << s;
+    f(24) | f(16) | f(8) | f(0)
+}
+
+fn over(dst: u32, src: u32) -> u32 {
+    match src >> 24 {
+        255 => src,
+        0 if src == 0 => dst,
+        a => {
+            let k = 255 - a;
+            let f = |s: u32| ((src >> s & 255) + ((dst >> s & 255) * k + 127) / 255).min(255) << s;
+            f(24) | f(16) | f(8) | f(0)
+        }
+    }
+}
+
+/// How much of the pixel at (x, y) is inside a rounded box, 0..=255.
+fn cover(x: i32, y: i32, b: Px, r: f32) -> u32 {
+    if r <= 0.0 {
+        return 255;
+    }
+    let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+    let dx = (b.0 as f32 + r - fx).max(fx - (b.2 as f32 - r)).max(0.0);
+    let dy = (b.1 as f32 + r - fy).max(fy - (b.3 as f32 - r)).max(0.0);
+    if dx == 0.0 || dy == 0.0 {
+        return 255;
+    }
+    ((r - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0) * 255.0) as u32
+}
+
+impl Canvas<'_> {
+    fn bounds(&self) -> Px {
+        Px(0, 0, self.w, self.h)
+    }
+
+    fn each(&mut self, b: Px, clip: Px, r: f32, mut f: impl FnMut(i32, i32) -> u32) {
+        let v = b.and(clip).and(self.bounds());
+        if v.empty() {
+            return;
+        }
+        for y in v.1..v.3 {
+            let row = y as usize * self.w as usize;
+            for x in v.0..v.2 {
+                let p = &mut self.px[row + x as usize];
+                *p = over(*p, fade(f(x, y), cover(x, y, b, r)));
+            }
+        }
+    }
+
+    pub fn fill(&mut self, b: Px, clip: Px, c: Rgba, r: f32) {
+        let p = premul(c);
+        self.each(b, clip, r, |_, _| p);
+    }
+
+    pub fn gradient(&mut self, b: Px, clip: Px, from: Rgba, to: Rgba, across: bool, r: f32) {
+        let mix = |t: f32| {
+            let f = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+            premul(Rgba(f(from.0, to.0), f(from.1, to.1), f(from.2, to.2), f(from.3, to.3)))
+        };
+        self.each(b, clip, r, |x, y| {
+            mix(if across { (x - b.0) as f32 / (b.2 - b.0).max(1) as f32 } else { (y - b.1) as f32 / (b.3 - b.1).max(1) as f32 })
+        });
+    }
+
+    /// `w` and `c` are top, right, bottom, left.
+    pub fn border(&mut self, b: Px, clip: Px, w: [f32; 4], c: [Rgba; 4], r: f32) {
+        let t = w.map(|v| if v <= 0.0 { 0 } else { (v.round() as i32).max(1) });
+        if r > 0.0 && t[0] > 0 && t.iter().all(|v| *v == t[0]) {
+            let (p, inner) = (premul(c[0]), Px(b.0 + t[0], b.1 + t[0], b.2 - t[0], b.3 - t[0]));
+            let ir = (r - t[0] as f32).max(0.0);
+            self.each(b, clip, r, |x, y| {
+                let inside = x >= inner.0 && x < inner.2 && y >= inner.1 && y < inner.3;
+                if inside { fade(p, 255 - cover(x, y, inner, ir)) } else { p }
+            });
+            return;
+        }
+        self.fill(Px(b.0, b.1, b.2, b.1 + t[0]), clip, c[0], 0.0);
+        self.fill(Px(b.0, b.3 - t[2], b.2, b.3), clip, c[2], 0.0);
+        self.fill(Px(b.0, b.1 + t[0], b.0 + t[3], b.3 - t[2]), clip, c[3], 0.0);
+        self.fill(Px(b.2 - t[1], b.1 + t[0], b.2, b.3 - t[2]), clip, c[1], 0.0);
+    }
+
+    /// Draw a picture already scaled to its box.
+    pub fn picture(&mut self, img: &Bitmap, x: i32, y: i32, shape: Px, clip: Px, r: f32) {
+        let b = Px(x, y, x + img.w as i32, y + img.h as i32);
+        let w = img.w;
+        self.each(shape, clip.and(b), r, |px, py| img.px[(py - y) as usize * w + (px - x) as usize]);
+    }
+}
+
+/// The box an image fills inside `b`: the whole box, or the largest or smallest one with the image's own shape.
+pub fn fitted(b: Px, iw: usize, ih: usize, fit: Fit) -> Px {
+    let (w, h) = ((b.2 - b.0) as f32, (b.3 - b.1) as f32);
+    let (kx, ky) = (w / iw.max(1) as f32, h / ih.max(1) as f32);
+    let k = match fit {
+        Fit::Fill => return b,
+        Fit::Cover => kx.max(ky),
+        Fit::Contain => kx.min(ky),
+    };
+    let (nw, nh) = ((iw as f32 * k).round() as i32, (ih as f32 * k).round() as i32);
+    let (x, y) = (b.0 + (b.2 - b.0 - nw) / 2, b.1 + (b.3 - b.1 - nh) / 2);
+    Px(x, y, x + nw, y + nh)
+}
+
+/// Resize: averages the pixels a smaller picture covers, blends between neighbours for a larger one.
+pub fn scale(img: &Bitmap, w: usize, h: usize) -> Bitmap {
+    let (w, h) = (w.max(1), h.max(1));
+    if (w, h) == (img.w, img.h) || img.w == 0 || img.h == 0 {
+        return img.clone();
+    }
+    // One axis at a time: for each output pixel, the input pixels under it and their weights.
+    let spans = |n: usize, m: usize| -> Vec<(usize, Vec<f32>)> {
+        let k = n as f32 / m as f32;
+        let half = (k / 2.0).max(0.5);
+        (0..m)
+            .map(|i| {
+                let c = (i as f32 + 0.5) * k;
+                let (a, b) = ((c - half - 0.5).floor().max(0.0) as usize, ((c + half + 0.5).ceil() as usize).min(n));
+                let mut ws: Vec<f32> = (a..b)
+                    .map(|j| {
+                        if k > 1.0 {
+                            ((j as f32 + 1.0).min(c + half) - (j as f32).max(c - half)).max(0.0)
+                        } else {
+                            (1.0 - (j as f32 + 0.5 - c).abs()).max(0.0)
+                        }
+                    })
+                    .collect();
+                let s: f32 = ws.iter().sum::<f32>().max(1e-6);
+                ws.iter_mut().for_each(|w| *w /= s);
+                (a, ws)
+            })
+            .collect()
+    };
+    let ch = |p: u32| [(p >> 24) as f32, (p >> 16 & 255) as f32, (p >> 8 & 255) as f32, (p & 255) as f32];
+    let xs = spans(img.w, w);
+    let ys = spans(img.h, h);
+    let mut mid = vec![[0f32; 4]; w * img.h];
+    for y in 0..img.h {
+        let row = &img.px[y * img.w..(y + 1) * img.w];
+        for (x, (a, ws)) in xs.iter().enumerate() {
+            let mut s = [0f32; 4];
+            for (p, k) in row[*a..].iter().zip(ws) {
+                let c = ch(*p);
+                for i in 0..4 {
+                    s[i] += c[i] * k;
+                }
+            }
+            mid[y * w + x] = s;
+        }
+    }
+    let mut px = vec![0u32; w * h];
+    for (y, (a, ws)) in ys.iter().enumerate() {
+        for x in 0..w {
+            let mut s = [0f32; 4];
+            for (j, k) in ws.iter().enumerate() {
+                let c = mid[(a + j) * w + x];
+                for i in 0..4 {
+                    s[i] += c[i] * k;
+                }
+            }
+            let f = |v: f32| (v + 0.5).clamp(0.0, 255.0) as u32;
+            px[y * w + x] = f(s[0]) << 24 | f(s[1]) << 16 | f(s[2]) << 8 | f(s[3]);
+        }
+    }
+    Bitmap { w, h, px }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fills_blend_and_clip() {
+        let mut px = vec![0xFFFF_FFFF; 16];
+        let mut c = Canvas { w: 4, h: 4, px: &mut px };
+        c.fill(Px(-5, -5, 2, 2), Px(1, 0, 9, 9), Rgba(255, 0, 0, 255), 0.0);
+        c.fill(Px(3, 3, 9, 9), Px(0, 0, 4, 4), Rgba(0, 0, 0, 128), 0.0);
+        assert_eq!((px[0], px[1], px[2], px[5]), (0xFFFF_FFFF, 0xFFFF_0000, 0xFFFF_FFFF, 0xFFFF_0000));
+        assert_eq!(px[15] & 255, 127);
+    }
+
+    #[test]
+    fn scaling_keeps_flat_colour_and_averages() {
+        let b = Bitmap { w: 2, h: 1, px: vec![0xFF00_0000, 0xFFFF_FFFF] };
+        assert_eq!(scale(&b, 1, 1).px[0], 0xFF80_8080);
+        let flat = Bitmap { w: 3, h: 3, px: vec![0xFF12_3456; 9] };
+        assert!(scale(&flat, 7, 5).px.iter().all(|p| *p == 0xFF12_3456));
+        assert!(scale(&flat, 2, 1).px.iter().all(|p| *p == 0xFF12_3456));
+        assert_eq!(fitted(Px(0, 0, 100, 100), 200, 100, Fit::Contain), Px(0, 25, 100, 75));
+    }
+}

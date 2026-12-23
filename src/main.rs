@@ -5,10 +5,16 @@ use std::collections::BTreeMap;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(windows)]
+    if args.get(1).map_or(false, |a| a == "snap") && args.len() > 3 {
+        // Open a page in a real window, save a picture of it, and close.
+        pwb::win::run(Some(&args[2]), Some(&args[3]));
+        return;
+    }
     let (cmd, path) = match (args.get(1), args.get(2)) {
         (Some(c), Some(p)) => (c.as_str(), p),
         _ => {
-            eprintln!("usage: pwb tree <page.html>\n       pwb stats <page.html> [extra.css ...]\n       pwb style <page.html> <tag> [extra.css ...]");
+            eprintln!("usage: pwb tree <page.html>\n       pwb stats <page.html> [extra.css ...]\n       pwb style <page.html> <tag> [extra.css ...]\n       pwb snap <address> <out.bmp>   (Windows)");
             std::process::exit(2);
         }
     };

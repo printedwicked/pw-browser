@@ -1,0 +1,2529 @@
+//! Stage 3: computed styles -> boxes with a size and a position, flattened into a list of things to paint.
+//!
+//! Every box is laid out in its own coordinates and returned as a [`Frag`]; the parent moves it into place. Covers
+//! block and inline flow, floats, flexbox, grid, tables, replaced elements and positioned boxes.
+
+use crate::color::{self, Rgba};
+use crate::css::{split_top, Viewport};
+use crate::dom::{Dom, NodeData, NodeId};
+use crate::length;
+use crate::style::Styles;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Font {
+    /// The CSS family list, as written.
+    pub family: String,
+    /// Tenths of a CSS pixel, so fonts can be compared and hashed.
+    pub size10: u32,
+    pub weight: u16,
+    pub italic: bool,
+}
+
+/// What layout needs to know about the outside world.
+pub trait Metrics {
+    fn width(&mut self, text: &str, font: &Font) -> f32;
+    /// (ascent, descent)
+    fn vertical(&mut self, font: &Font) -> (f32, f32);
+    /// Natural size of a loaded image.
+    fn image(&self, src: &str) -> Option<(f32, f32)>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Rect { x, y, w, h }
+    }
+    pub fn intersect(self, o: Rect) -> Rect {
+        let (x, y) = (self.x.max(o.x), self.y.max(o.y));
+        Rect { x, y, w: ((self.x + self.w).min(o.x + o.w) - x).max(0.0), h: ((self.y + self.h).min(o.y + o.h) - y).max(0.0) }
+    }
+    pub fn contains(self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Fit {
+    Fill,
+    Contain,
+    Cover,
+}
+
+#[derive(Debug, Clone)]
+pub enum Paint {
+    Rect { color: Rgba, radius: f32 },
+    Gradient { from: Rgba, to: Rgba, across: bool, radius: f32 },
+    /// Border: widths and colours in top, right, bottom, left order.
+    Border { width: [f32; 4], color: [Rgba; 4], radius: f32 },
+    Text { text: String, font: std::sync::Arc<Font>, color: Rgba, underline: bool, strike: bool },
+    Image { src: String, fit: Fit, radius: f32 },
+}
+
+#[derive(Debug, Clone)]
+pub struct Item {
+    pub r: Rect,
+    pub clip: Option<Rect>,
+    pub paint: Paint,
+}
+
+#[derive(Debug, Clone)]
+pub struct Link {
+    pub r: Rect,
+    pub href: String,
+}
+
+pub struct Page {
+    pub items: Vec<Item>,
+    pub links: Vec<Link>,
+    /// `id` and `name` targets with their vertical position.
+    pub anchors: Vec<(String, f32)>,
+    pub width: f32,
+    pub height: f32,
+    pub background: Rgba,
+}
+
+struct Abs {
+    node: NodeId,
+    x: f32,
+    y: f32,
+    fixed: bool,
+}
+
+#[derive(Default)]
+struct Frag {
+    w: f32,
+    h: f32,
+    /// Margins: top, right, bottom, left. None = auto.
+    m: [Option<f32>; 4],
+    items: Vec<Item>,
+    /// How many of `items`, from the front, are this box's own background and border.
+    own: usize,
+    /// Positioned content, painted later, by z-index.
+    top: Vec<(i32, Item)>,
+    links: Vec<Link>,
+    anchors: Vec<(String, f32)>,
+    abs: Vec<Abs>,
+    baseline: Option<f32>,
+}
+
+impl Frag {
+    fn shift(&mut self, dx: f32, dy: f32) {
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        for i in self.items.iter_mut().chain(self.top.iter_mut().map(|t| &mut t.1)) {
+            i.r.x += dx;
+            i.r.y += dy;
+            if let Some(c) = &mut i.clip {
+                c.x += dx;
+                c.y += dy;
+            }
+        }
+        for l in &mut self.links {
+            l.r.x += dx;
+            l.r.y += dy;
+        }
+        for a in &mut self.anchors {
+            a.1 += dy;
+        }
+        for a in &mut self.abs {
+            a.x += dx;
+            a.y += dy;
+        }
+        if let Some(b) = &mut self.baseline {
+            *b += dy;
+        }
+    }
+
+    /// Move `child` to (x, y) and take over everything it paints.
+    fn take(&mut self, mut child: Frag, x: f32, y: f32) {
+        child.shift(x, y);
+        self.items.append(&mut child.items);
+        self.top.append(&mut child.top);
+        self.links.append(&mut child.links);
+        self.anchors.append(&mut child.anchors);
+        self.abs.append(&mut child.abs);
+    }
+
+    fn margin(&self, side: usize) -> f32 {
+        self.m[side].unwrap_or(0.0)
+    }
+
+    /// Stretch the box itself to a new height; its content stays where it is.
+    fn grow(&mut self, h: f32) {
+        let old = self.h;
+        for i in &mut self.items[..self.own] {
+            if (i.r.h - old).abs() < 0.6 {
+                i.r.h = h;
+            }
+        }
+        for l in &mut self.links {
+            if l.r.y == 0.0 && (l.r.h - old).abs() < 0.6 {
+                l.r.h = h;
+            }
+        }
+        self.h = h;
+    }
+}
+
+#[derive(Default)]
+struct Floats {
+    v: Vec<(Rect, bool)>,
+}
+
+impl Floats {
+    /// Free horizontal span at `y` between `x0` and `x1`.
+    fn band(&self, y: f32, h: f32, x0: f32, x1: f32) -> (f32, f32) {
+        let (mut a, mut b) = (x0, x1);
+        for (r, left) in &self.v {
+            if r.y < y + h.max(1.0) && r.y + r.h > y {
+                if *left {
+                    a = a.max(r.x + r.w)
+                } else {
+                    b = b.min(r.x)
+                }
+            }
+        }
+        (a, b)
+    }
+    fn next_edge(&self, y: f32) -> Option<f32> {
+        self.v.iter().map(|(r, _)| r.y + r.h).filter(|e| *e > y + 0.01).min_by(f32::total_cmp)
+    }
+    fn clear(&self, which: &str) -> f32 {
+        self.v.iter().filter(|(_, l)| which == "both" || (which == "left") == *l).map(|(r, _)| r.y + r.h).fold(0.0, f32::max)
+    }
+}
+
+/// The formatting context a box is laid out in: its floats, and where the box sits among them.
+struct Env<'a> {
+    floats: &'a mut Floats,
+    x: f32,
+    y: f32,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Want {
+    /// Border-box size imposed by the parent.
+    w: Option<f32>,
+    h: Option<f32>,
+    /// Shrink to fit instead of filling the container.
+    shrink: bool,
+    /// Height of the containing block, for percentages.
+    cbh: Option<f32>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Edges {
+    m: [Option<f32>; 4],
+    p: [f32; 4],
+    b: [f32; 4],
+}
+
+impl Edges {
+    fn across(&self) -> f32 {
+        self.p[1] + self.p[3] + self.b[1] + self.b[3]
+    }
+    fn down(&self) -> f32 {
+        self.p[0] + self.p[2] + self.b[0] + self.b[2]
+    }
+}
+
+const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
+const MAX_DEPTH: u32 = 600;
+
+/// How a run of inline text looks.
+struct Look {
+    font: std::sync::Arc<Font>,
+    color: Rgba,
+    bg: Option<Rgba>,
+    underline: bool,
+    strike: bool,
+    link: Option<Rc<str>>,
+    line: f32,
+    raise: f32,
+    keep_lines: bool,
+    no_wrap: bool,
+    break_word: bool,
+    hidden: bool,
+    upper: u8,
+}
+
+enum Tok {
+    Word(String, f32, Rc<Look>),
+    Space(f32, Rc<Look>),
+    Br(Rc<Look>),
+    Gap(f32),
+    Atom(Frag, u8),
+    Out(NodeId),
+    Anchor(String),
+}
+
+pub fn layout(dom: &Dom, styles: &Styles, vp: Viewport, metrics: &mut dyn Metrics) -> Page {
+    let mut e = Engine { dom, st: styles, vp, m: metrics, widths: HashMap::new(), intr: HashMap::new(), blocky: HashMap::new(), depth: 0, relays: 0 };
+    let root = dom.nodes[Dom::ROOT].children.iter().copied().find(|&c| dom.tag(c) == Some("html")).unwrap_or(Dom::ROOT);
+    let mut floats = Floats::default();
+    let mut f = Frag::default();
+    if dom.is_element(root) {
+        let r = e.boxed(root, vp.width, Want { cbh: Some(vp.height), ..Want::default() }, Some(Env { floats: &mut floats, x: 0.0, y: 0.0 }));
+        let (x, y) = (r.margin(3), r.margin(0));
+        f.h = r.h + y + r.margin(2);
+        f.take(r, x, y);
+    } else {
+        // No <html> tag: lay out whatever is there.
+        let kids = e.children(root);
+        f.h = e.flow(root, &kids, vp.width, (false, false), Some(vp.height), &mut Env { floats: &mut floats, x: 0.0, y: 0.0 }, &mut f).0;
+    }
+    f.w = vp.width;
+    let page_h = f.h.max(vp.height);
+    e.place_abs(&mut f, vp.width, vp.height, true);
+    // Stack: negative z-index, then normal content, then positioned content by z-index.
+    let mut top = std::mem::take(&mut f.top);
+    top.sort_by_key(|t| t.0);
+    let split = top.iter().position(|t| t.0 >= 0).unwrap_or(top.len());
+    let above = top.split_off(split);
+    let mut items: Vec<Item> = top.into_iter().map(|t| t.1).collect();
+    items.append(&mut f.items);
+    items.extend(above.into_iter().map(|t| t.1));
+    items.retain(|i| i.clip.map_or(true, |c| c.w > 0.0 && c.h > 0.0) && i.r.x.is_finite() && i.r.y.is_finite());
+    let body = dom.find_tag("body").first().copied();
+    let bg = |n: Option<NodeId>| n.and_then(|n| styles.get(n, "background-color")).and_then(color::parse).filter(|c| c.3 > 0);
+    let height = items.iter().filter(|i| i.clip.is_none()).map(|i| i.r.y + i.r.h).fold(page_h.min(f.h.max(1.0)), f32::max).min(2_000_000.0);
+    let width = items.iter().filter(|i| i.clip.is_none()).map(|i| i.r.x + i.r.w).fold(vp.width, f32::max).min(vp.width * 4.0);
+    Page { items, links: f.links, anchors: f.anchors, width, height, background: bg(Some(root).filter(|&r| dom.is_element(r))).or(bg(body)).unwrap_or(Rgba(255, 255, 255, 255)) }
+}
+
+struct Engine<'a> {
+    dom: &'a Dom,
+    st: &'a Styles,
+    vp: Viewport,
+    m: &'a mut dyn Metrics,
+    widths: HashMap<(std::sync::Arc<Font>, String), f32>,
+    /// Outer (min-content, max-content) width per node.
+    intr: HashMap<NodeId, (f32, f32)>,
+    blocky: HashMap<NodeId, bool>,
+    depth: u32,
+    relays: u32,
+}
+
+impl Engine<'_> {
+    fn get(&self, n: NodeId, p: &str) -> &str {
+        self.st.get(n, p).unwrap_or("")
+    }
+
+    fn len(&self, n: NodeId, p: &str, base: Option<f32>) -> Option<f32> {
+        let v = self.st.get(n, p)?;
+        length::resolve(v, self.st.font_px(n), base, self.vp).map(|x| x.clamp(-1e6, 1e6))
+    }
+
+    /// Element whose style applies to this node: itself, or its parent for text.
+    fn styled(&self, n: NodeId) -> NodeId {
+        if self.dom.is_element(n) { n } else { self.dom.nodes[n].parent.unwrap_or(n) }
+    }
+
+    fn edges(&self, n: NodeId, cbw: f32) -> Edges {
+        let mut e = Edges::default();
+        for (i, s) in SIDES.iter().enumerate() {
+            let v = self.get(n, &format!("margin-{s}"));
+            e.m[i] = if v == "auto" { None } else { Some(length::resolve(v, self.st.font_px(n), Some(cbw), self.vp).unwrap_or(0.0)) };
+            e.p[i] = self.len(n, &format!("padding-{s}"), Some(cbw)).unwrap_or(0.0).max(0.0);
+            let line = self.get(n, &format!("border-{s}-style"));
+            if !matches!(line, "" | "none" | "hidden") {
+                e.b[i] = match self.get(n, &format!("border-{s}-width")) {
+                    "" | "medium" => 3.0,
+                    "thin" => 1.0,
+                    "thick" => 5.0,
+                    v => length::resolve(v, self.st.font_px(n), None, self.vp).unwrap_or(0.0).max(0.0),
+                };
+            }
+        }
+        e
+    }
+
+    fn hidden_node(&self, n: NodeId) -> bool {
+        match &self.dom.nodes[n].data {
+            NodeData::Element { .. } => self.st.display(n) == "none",
+            NodeData::Text(_) => false,
+            _ => true,
+        }
+    }
+
+    fn position(&self, n: NodeId) -> &str {
+        if self.dom.is_element(n) { self.get(n, "position") } else { "" }
+    }
+
+    fn out_of_flow(&self, n: NodeId) -> bool {
+        matches!(self.position(n), "absolute" | "fixed")
+    }
+
+    fn floated(&self, n: NodeId) -> bool {
+        self.dom.is_element(n) && matches!(self.get(n, "float"), "left" | "right")
+    }
+
+    fn is_block(&mut self, n: NodeId) -> bool {
+        if !self.dom.is_element(n) {
+            return false;
+        }
+        if let Some(&b) = self.blocky.get(&n) {
+            return b;
+        }
+        let b = match self.st.display(n) {
+            "none" | "inline-block" | "inline-flex" | "inline-grid" | "inline-table" => false,
+            // An inline element that wraps block content behaves as a block.
+            "inline" | "contents" => {
+                !matches!(self.dom.tag(n), Some("svg" | "img" | "button" | "select" | "textarea" | "video" | "canvas" | "iframe"))
+                    && self.dom.nodes[n].children.clone().into_iter().any(|c| !self.out_of_flow(c) && !self.floated(c) && self.is_block(c))
+            }
+            _ => true,
+        };
+        self.blocky.insert(n, b);
+        b
+    }
+
+    fn color(&self, n: NodeId, prop: &str) -> Option<Rgba> {
+        match self.get(n, prop) {
+            "" => None,
+            "currentcolor" | "currentColor" => color::parse(self.get(n, "color")),
+            v => color::parse(v),
+        }
+    }
+
+    fn font(&self, n: NodeId) -> std::sync::Arc<Font> {
+        let weight = match self.get(n, "font-weight") {
+            "" | "normal" => 400,
+            "bold" | "bolder" => 700,
+            "lighter" => 300,
+            v => v.parse::<f32>().map_or(400, |w| w.clamp(100.0, 900.0) as u16),
+        };
+        std::sync::Arc::new(Font {
+            family: self.get(n, "font-family").to_string(),
+            size10: (self.st.font_px(n).clamp(1.0, 600.0) * 10.0).round() as u32,
+            weight,
+            italic: matches!(self.get(n, "font-style"), "italic" | "oblique"),
+        })
+    }
+
+    fn look(&self, n: NodeId, link: Option<Rc<str>>, up: Option<&Look>) -> Look {
+        let px = self.st.font_px(n);
+        let line = match self.get(n, "line-height") {
+            "" | "normal" => px * 1.2,
+            v => v.parse::<f32>().map(|k| k * px).ok().or_else(|| length::resolve(v, px, Some(px), self.vp)).unwrap_or(px * 1.2),
+        };
+        let deco = self.get(n, "text-decoration");
+        let white = self.get(n, "white-space");
+        Look {
+            font: self.font(n),
+            color: self.color(n, "color").unwrap_or(Rgba(0, 0, 0, 255)),
+            bg: self.color(n, "background-color").filter(|c| c.3 > 0 && up.is_some()).or(up.and_then(|u| u.bg)),
+            underline: deco.contains("underline") || (up.map_or(false, |u| u.underline) && !deco.contains("none")),
+            strike: deco.contains("line-through") || up.map_or(false, |u| u.strike),
+            link,
+            line: line.max(0.0),
+            raise: match self.get(n, "vertical-align") {
+                "super" => px * 0.45,
+                "sub" => -px * 0.2,
+                _ => up.map_or(0.0, |u| u.raise),
+            },
+            keep_lines: white.starts_with("pre") || white == "break-spaces",
+            no_wrap: matches!(white, "nowrap" | "pre"),
+            break_word: matches!(self.get(n, "overflow-wrap"), "anywhere" | "break-word")
+                || matches!(self.get(n, "word-break"), "break-all" | "break-word")
+                || self.get(n, "word-wrap") == "break-word",
+            hidden: matches!(self.get(n, "visibility"), "hidden" | "collapse"),
+            upper: match self.get(n, "text-transform") {
+                "uppercase" => 1,
+                "lowercase" => 2,
+                "capitalize" => 3,
+                _ => 0,
+            },
+        }
+    }
+
+    fn text_width(&mut self, t: &str, f: &std::sync::Arc<Font>) -> f32 {
+        let key = (f.clone(), t.to_string());
+        if let Some(w) = self.widths.get(&key) {
+            return *w;
+        }
+        let w = self.m.width(t, f);
+        self.widths.insert(key, w);
+        w
+    }
+
+    fn href(&self, n: NodeId) -> Option<Rc<str>> {
+        (self.dom.tag(n) == Some("a")).then(|| self.dom.attr(n, "href")).flatten().map(Rc::from)
+    }
+
+    fn link_above(&self, n: NodeId) -> Option<Rc<str>> {
+        let mut cur = Some(n);
+        while let Some(c) = cur {
+            if let Some(h) = self.href(c) {
+                return Some(h);
+            }
+            cur = self.dom.nodes[c].parent;
+        }
+        None
+    }
+
+    // ------------------------------------------------------------------ inline content
+
+    fn tokens(&mut self, n: NodeId, look: &Rc<Look>, cbw: f32, out: &mut Vec<Tok>, space: &mut bool, measure: bool) {
+        if self.hidden_node(n) || self.depth > MAX_DEPTH {
+            return;
+        }
+        if let NodeData::Text(t) = &self.dom.nodes[n].data {
+            let t = t.clone();
+            self.words(&t, look, out, space);
+            return;
+        }
+        if self.out_of_flow(n) || self.floated(n) {
+            out.push(Tok::Out(n));
+            return;
+        }
+        let tag = self.dom.tag(n).unwrap_or("").to_string();
+        if tag == "br" {
+            out.push(Tok::Br(look.clone()));
+            *space = true;
+            return;
+        }
+        if let Some(id) = self.dom.attr(n, "id").or_else(|| self.dom.attr(n, "name")) {
+            out.push(Tok::Anchor(id.to_string()));
+        }
+        let display = self.st.display(n).to_string();
+        let replaced = self.replaced(n);
+        let boxy = (display == "inline" || display == "contents") && {
+            let bg = self.color(n, "background-color").map_or(false, |c| c.3 > 0) || self.get(n, "background-image").contains('(');
+            let e = self.edges(n, cbw);
+            (bg && e.across() > 0.0 || e.b[0] + e.b[1] + e.b[3] > 0.0) && self.dom.text_content(n).trim().len() < 60
+        };
+        if replaced || boxy || display.starts_with("inline-") || !matches!(display.as_str(), "inline" | "contents") {
+            let align = match self.get(n, "vertical-align") {
+                "middle" => 1,
+                "top" | "text-top" => 2,
+                "bottom" | "text-bottom" => 3,
+                _ => 0,
+            };
+            let f = if measure {
+                let (_, max) = self.intrinsic(n);
+                Frag { w: max, ..Frag::default() }
+            } else {
+                self.boxed(n, cbw, Want { shrink: true, ..Want::default() }, None)
+            };
+            out.push(Tok::Atom(f, align));
+            *space = false;
+            return;
+        }
+        let link = self.href(n).or_else(|| look.link.clone());
+        let mine = Rc::new(self.look(n, link, Some(look)));
+        let e = self.edges(n, cbw);
+        let (l, r) = (e.m[3].unwrap_or(0.0) + e.p[3] + e.b[3], e.m[1].unwrap_or(0.0) + e.p[1] + e.b[1]);
+        if l != 0.0 {
+            out.push(Tok::Gap(l));
+        }
+        self.depth += 1;
+        for c in self.dom.nodes[n].children.clone() {
+            self.tokens(c, &mine, cbw, out, space, measure);
+        }
+        self.depth -= 1;
+        if r != 0.0 {
+            out.push(Tok::Gap(r));
+        }
+    }
+
+    fn words(&mut self, t: &str, look: &Rc<Look>, out: &mut Vec<Tok>, space: &mut bool) {
+        let mut word = String::new();
+        let sp = self.text_width(" ", &look.font);
+        let flush = |e: &mut Self, word: &mut String, out: &mut Vec<Tok>| {
+            if word.is_empty() {
+                return;
+            }
+            let w = std::mem::take(word);
+            let w = match look.upper {
+                1 => w.to_uppercase(),
+                2 => w.to_lowercase(),
+                3 => {
+                    let mut c = w.chars();
+                    c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+                }
+                _ => w,
+            };
+            let width = e.text_width(&w, &look.font);
+            out.push(Tok::Word(w, width, look.clone()));
+        };
+        for c in t.chars() {
+            match c {
+                // Private-use characters are icon fonts, soft hyphens and joiners have no shape: nothing to draw.
+                '\u{E000}'..='\u{F8FF}' | '\u{AD}' | '\u{200B}'..='\u{200F}' | '\u{FEFF}' | '\u{2060}' | '\r' => {}
+                '\n' if look.keep_lines => {
+                    flush(self, &mut word, out);
+                    out.push(Tok::Br(look.clone()));
+                    *space = false;
+                }
+                ' ' | '\t' if look.keep_lines => {
+                    flush(self, &mut word, out);
+                    out.push(Tok::Space(if c == '\t' { sp * 8.0 } else { sp }, look.clone()));
+                    *space = false;
+                }
+                ' ' | '\t' | '\n' | '\x0c' => {
+                    flush(self, &mut word, out);
+                    if !*space {
+                        out.push(Tok::Space(sp, look.clone()));
+                    }
+                    *space = true;
+                }
+                _ => {
+                    word.push(c);
+                    *space = false;
+                    // Scripts without spaces may break after any character.
+                    if matches!(c as u32, 0x2E80..=0x9FFF | 0xAC00..=0xD7AF | 0xFF00..=0xFF60) {
+                        flush(self, &mut word, out);
+                        out.push(Tok::Space(0.0, look.clone()));
+                    }
+                }
+            }
+        }
+        flush(self, &mut word, out);
+    }
+
+    /// Lay a run of inline nodes into lines. Returns the height used.
+    fn lines(&mut self, block: NodeId, nodes: &[NodeId], w: f32, y0: f32, env: &mut Env, out: &mut Frag) -> f32 {
+        let base = Rc::new(self.look(block, self.link_above(block), None));
+        let (mut toks, mut space) = (vec![], true);
+        for &n in nodes {
+            self.tokens(n, &base, w, &mut toks, &mut space, false);
+        }
+        if !toks.iter().any(|t| !matches!(t, Tok::Space(_, l) if !l.keep_lines)) {
+            return 0.0;
+        }
+        let align = match self.get(block, "text-align") {
+            "center" | "-webkit-center" => 0.5,
+            "right" | "end" => 1.0,
+            _ => 0.0,
+        };
+        let indent = self.len(block, "text-indent", Some(w)).filter(|i| i.abs() < 400.0).unwrap_or(0.0);
+        let mut y = y0;
+        let mut line: Vec<(f32, Tok)> = vec![];
+        let mut x = indent;
+        let mut toks: std::collections::VecDeque<Tok> = toks.into();
+        let mut band = env.floats.band(env.y + y, base.line, env.x, env.x + w);
+        while let Some(t) = toks.pop_front() {
+            match t {
+                Tok::Out(n) if self.floated(n) => {
+                    let used = if line.iter().all(|t| matches!(t.1, Tok::Space(..) | Tok::Anchor(_))) { y } else { y + base.line };
+                    self.place_float(n, w, used, env, out);
+                    band = env.floats.band(env.y + y, base.line, env.x, env.x + w);
+                }
+                Tok::Out(n) => out.abs.push(Abs { node: n, x: x + band.0 - env.x, y, fixed: self.position(n) == "fixed" }),
+                Tok::Anchor(a) => out.anchors.push((a, y)),
+                Tok::Br(l) => {
+                    y += self.finish(&mut line, y, band, env.x, align, &base, l.line, out);
+                    x = 0.0;
+                    band = env.floats.band(env.y + y, base.line, env.x, env.x + w);
+                }
+                Tok::Gap(g) => {
+                    line.push((x, Tok::Gap(g)));
+                    x += g;
+                }
+                Tok::Space(g, l) => {
+                    if !line.is_empty() || l.keep_lines {
+                        line.push((x, Tok::Space(g, l)));
+                        x += g;
+                    }
+                }
+                t => {
+                    // Everything up to the next space moves to the next line together.
+                    let mut chunk = vec![t];
+                    if !matches!(chunk[0], Tok::Atom(..)) {
+                        while matches!(toks.front(), Some(Tok::Word(..) | Tok::Gap(_))) {
+                            chunk.push(toks.pop_front().unwrap());
+                        }
+                    }
+                    let size = |t: &Tok| match t {
+                        Tok::Word(_, w, _) | Tok::Gap(w) => *w,
+                        Tok::Atom(f, _) => f.w + f.margin(1) + f.margin(3),
+                        _ => 0.0,
+                    };
+                    let cw: f32 = chunk.iter().map(size).sum();
+                    let fixed = matches!(&chunk[0], Tok::Word(_, _, l) if l.no_wrap);
+                    let has = line.iter().any(|t| matches!(t.1, Tok::Word(..) | Tok::Atom(..)));
+                    if x + cw > band.1 - band.0 + 0.5 && !(fixed && has && !matches!(line.last(), Some((_, Tok::Atom(..))))) {
+                        if has {
+                            y += self.finish(&mut line, y, band, env.x, align, &base, 0.0, out);
+                            x = 0.0;
+                            band = env.floats.band(env.y + y, base.line, env.x, env.x + w);
+                        }
+                        // Beside a float with too little room: go below it.
+                        while cw > band.1 - band.0 && (band.0 > env.x || band.1 < env.x + w) {
+                            let Some(next) = env.floats.next_edge(env.y + y) else { break };
+                            y = next - env.y;
+                            band = env.floats.band(env.y + y, base.line, env.x, env.x + w);
+                        }
+                        // One long word that may be cut.
+                        if cw > band.1 - band.0 && chunk.len() == 1 {
+                            if let Tok::Word(text, _, l) = &chunk[0] {
+                                if l.break_word && text.chars().count() > 1 {
+                                    let (mut head, l) = (String::new(), l.clone());
+                                    for c in text.chars() {
+                                        head.push(c);
+                                        if self.m.width(&head, &l.font) > (band.1 - band.0).max(1.0) && head.chars().count() > 1 {
+                                            head.pop();
+                                            break;
+                                        }
+                                    }
+                                    let tail = text[head.len()..].to_string();
+                                    if !tail.is_empty() {
+                                        let tw = self.text_width(&tail, &l.font);
+                                        toks.push_front(Tok::Word(tail, tw, l.clone()));
+                                    }
+                                    let hw = self.text_width(&head, &l.font);
+                                    chunk = vec![Tok::Word(head, hw, l)];
+                                }
+                            }
+                        }
+                    }
+                    for t in chunk {
+                        let s = size(&t);
+                        line.push((x, t));
+                        x += s;
+                    }
+                }
+            }
+        }
+        y += self.finish(&mut line, y, band, env.x, align, &base, 0.0, out);
+        y - y0
+    }
+
+    /// Put one line's pieces on a common baseline. Returns the line's height.
+    #[allow(clippy::too_many_arguments)]
+    fn finish(&mut self, line: &mut Vec<(f32, Tok)>, y: f32, band: (f32, f32), x0: f32, align: f32, base: &Rc<Look>, min: f32, out: &mut Frag) -> f32 {
+        while matches!(line.last(), Some((_, Tok::Space(..)))) {
+            line.pop();
+        }
+        let mut line = std::mem::take(line);
+        if line.is_empty() {
+            return min;
+        }
+        let (mut above, mut below, mut tall) = (0.0f32, 0.0f32, 0.0f32);
+        let mut end = 0.0f32;
+        for (x, t) in &line {
+            match t {
+                Tok::Word(_, w, l) => {
+                    let (a, d) = self.m.vertical(&l.font);
+                    let half = (l.line - a - d) / 2.0;
+                    above = above.max(a + half + l.raise);
+                    below = below.max(d + half - l.raise);
+                    end = end.max(x + w);
+                }
+                Tok::Atom(f, al) => {
+                    let h = f.h + f.margin(0) + f.margin(2);
+                    match al {
+                        0 => {
+                            let b = f.baseline.map_or(h, |b| b + f.margin(0));
+                            above = above.max(b);
+                            below = below.max(h - b);
+                        }
+                        1 => {
+                            let mid = base.font.size10 as f32 / 10.0 * 0.25;
+                            above = above.max(h / 2.0 + mid);
+                            below = below.max(h / 2.0 - mid);
+                        }
+                        _ => tall = tall.max(h),
+                    }
+                    end = end.max(x + f.w + f.margin(1) + f.margin(3));
+                }
+                Tok::Gap(g) => end = end.max(x + g),
+                _ => {}
+            }
+        }
+        // The block's own font sets a minimum line, unless the line only holds images and boxes.
+        if line.iter().any(|t| matches!(t.1, Tok::Word(..))) {
+            let (a, d) = self.m.vertical(&base.font);
+            let half = (base.line - a - d) / 2.0;
+            above = above.max(a + half);
+            below = below.max(d + half);
+        }
+        let height = (above + below).max(tall).max(min);
+        let dx = band.0 - x0 + ((band.1 - band.0 - end) * align).max(0.0);
+        let baseline = y + above;
+        out.baseline = Some(baseline);
+        let mut run: Option<(f32, f32, String, Rc<Look>)> = None;
+        let mut items: Vec<Item> = vec![];
+        let mut links: Vec<Link> = vec![];
+        let mut emit = |e: &mut Self, r: Option<(f32, f32, String, Rc<Look>)>| {
+            let Some((x, w, text, l)) = r else { return };
+            let (a, d) = e.m.vertical(&l.font);
+            let r = Rect::new(x + dx, baseline - a - l.raise, w, a + d);
+            if let Some(h) = &l.link {
+                links.push(Link { r, href: h.to_string() });
+            }
+            if l.hidden {
+                return;
+            }
+            if let Some(bg) = l.bg {
+                items.push(Item { r, clip: None, paint: Paint::Rect { color: bg, radius: 0.0 } });
+            }
+            items.push(Item { r, clip: None, paint: Paint::Text { text, font: l.font.clone(), color: l.color, underline: l.underline, strike: l.strike } });
+        };
+        let mut frags = vec![];
+        let mut pending: Option<(f32, Rc<Look>)> = None;
+        for (x, t) in line.drain(..) {
+            match t {
+                Tok::Word(s, w, l) => {
+                    match &mut run {
+                        Some((rx, rw, text, rl)) if Rc::ptr_eq(rl, &l) => {
+                            if pending.is_some() {
+                                text.push(' ');
+                            }
+                            text.push_str(&s);
+                            *rw = x + w - *rx;
+                        }
+                        _ => {
+                            emit(self, run.take());
+                            run = Some((x, w, s, l));
+                        }
+                    }
+                    pending = None;
+                }
+                Tok::Space(g, l) if l.keep_lines || g == 0.0 => {
+                    emit(self, run.take());
+                    pending = None;
+                }
+                Tok::Space(g, l) => pending = Some((g, l)),
+                Tok::Atom(f, al) => {
+                    emit(self, run.take());
+                    let h = f.h + f.margin(0) + f.margin(2);
+                    let top = match al {
+                        0 => baseline - f.baseline.map_or(h, |b| b + f.margin(0)),
+                        1 => baseline - h / 2.0 - base.font.size10 as f32 / 40.0,
+                        2 => y,
+                        _ => y + height - h,
+                    };
+                    frags.push((x + dx + f.margin(3), top + f.margin(0), f));
+                }
+                _ => {
+                    emit(self, run.take());
+                    pending = None;
+                }
+            }
+        }
+        emit(self, run.take());
+        out.items.append(&mut items);
+        out.links.append(&mut links);
+        for (x, y, f) in frags {
+            out.take(f, x, y);
+        }
+        height
+    }
+
+    fn place_float(&mut self, n: NodeId, w: f32, y: f32, env: &mut Env, out: &mut Frag) {
+        let f = self.boxed(n, w, Want { shrink: true, ..Want::default() }, None);
+        let left = self.get(n, "float") == "left";
+        let (fw, fh) = (f.w + f.margin(1) + f.margin(3), f.h + f.margin(0) + f.margin(2));
+        let mut fy = env.y + y.max(env.floats.clear(self.get(n, "clear")) - env.y);
+        // Not above an earlier float.
+        fy = env.floats.v.iter().map(|(r, _)| r.y).fold(fy, f32::max);
+        let mut band = env.floats.band(fy, fh, env.x, env.x + w);
+        while fw > band.1 - band.0 + 0.5 {
+            let Some(next) = env.floats.next_edge(fy) else { break };
+            fy = next;
+            band = env.floats.band(fy, fh, env.x, env.x + w);
+        }
+        let fx = if left { band.0 } else { band.1 - fw };
+        env.floats.v.push((Rect::new(fx, fy, fw, fh), left));
+        let (ml, mt) = (f.margin(3), f.margin(0));
+        out.take(f, fx - env.x + ml, fy - env.y + mt);
+    }
+
+    // ------------------------------------------------------------------ block content
+
+    /// Lay out children one under another, with inline runs between them turned into lines.
+    /// Returns (height, margin that sticks out at the top, margin that sticks out at the bottom).
+    fn flow(&mut self, block: NodeId, nodes: &[NodeId], w: f32, open: (bool, bool), cbh: Option<f32>, env: &mut Env, out: &mut Frag) -> (f32, f32, f32) {
+        let (mut y, mut run) = (0.0f32, vec![]);
+        // Margin waiting to be collapsed with the next one.
+        let mut gap = 0.0f32;
+        let (mut first, mut top_margin) = (true, 0.0f32);
+        for &n in nodes {
+            if self.hidden_node(n) {
+                continue;
+            }
+            let block_child = self.dom.is_element(n) && !self.out_of_flow(n) && !self.floated(n) && self.is_block(n);
+            if !block_child {
+                run.push(n);
+                continue;
+            }
+            if !run.is_empty() {
+                let run = std::mem::take(&mut run);
+                let h = self.lines(block, &run, w, y + gap, env, out);
+                if h > 0.0 {
+                    y += gap + h;
+                    gap = 0.0;
+                    first = false;
+                }
+            }
+            let e = self.edges(n, w);
+            let mt = e.m[0].unwrap_or(0.0);
+            let clear = self.get(n, "clear").to_string();
+            let clear_y = if matches!(clear.as_str(), "left" | "right" | "both") { env.floats.clear(&clear) - env.y } else { f32::MIN };
+            let guess = if first && open.0 { 0.0 } else { collapse(gap, mt) };
+            let at = (y + guess).max(clear_y);
+            // A box with its own formatting context sits beside floats; any other box runs under them and only its
+            // lines get shorter.
+            let own = self.own_context(n);
+            let (mut bx, mut bw) = (0.0, w);
+            if own && !env.floats.v.is_empty() {
+                let (min, _) = self.intrinsic(n);
+                let mut yy = env.y + at;
+                loop {
+                    let band = env.floats.band(yy, 1.0, env.x, env.x + w);
+                    if band.1 - band.0 >= min.min(w) || (band.0 <= env.x && band.1 >= env.x + w) {
+                        bx = band.0 - env.x;
+                        bw = band.1 - band.0;
+                        break;
+                    }
+                    match env.floats.next_edge(yy) {
+                        Some(next) => yy = next,
+                        None => break,
+                    }
+                }
+            }
+            let f = {
+                let inner = Env { floats: env.floats, x: env.x + bx, y: env.y + at };
+                self.boxed(n, bw, Want { cbh, ..Want::default() }, if own { None } else { Some(inner) })
+            };
+            let mt = f.margin(0);
+            let at = if first && open.0 {
+                top_margin = collapse(gap, mt);
+                y.max(clear_y)
+            } else {
+                (y + collapse(gap, mt)).max(clear_y)
+            };
+            let x = match (f.m[3], f.m[1]) {
+                (None, None) => ((bw - f.w) / 2.0).max(0.0),
+                (None, Some(r)) => (bw - f.w - r).max(0.0),
+                (Some(l), _) if matches!(self.get(block, "text-align"), "-webkit-center") => l.max((bw - f.w) / 2.0),
+                (Some(l), _) => l,
+            };
+            let empty = f.h == 0.0;
+            y = at + f.h;
+            if empty && first && open.0 {
+                gap = collapse(top_margin, f.margin(2));
+            } else {
+                gap = if empty { collapse(collapse(gap, mt), f.margin(2)) } else { f.margin(2) };
+                if empty {
+                    y = at - collapse(0.0, mt).max(0.0).min(at);
+                }
+                first = false;
+            }
+            out.take(f, bx + x, at);
+        }
+        if !run.is_empty() {
+            let h = self.lines(block, &run, w, y + gap, env, out);
+            if h > 0.0 {
+                y += gap + h;
+                gap = 0.0;
+            }
+        }
+        if open.1 { (y, top_margin, gap) } else { (y + gap, top_margin, 0.0) }
+    }
+
+    fn own_context(&self, n: NodeId) -> bool {
+        matches!(self.st.display(n), "flex" | "grid" | "table" | "flow-root" | "inline-block" | "inline-flex" | "inline-grid" | "table-cell")
+            || self.clips(n)
+            || self.replaced(n)
+    }
+
+    fn clips(&self, n: NodeId) -> bool {
+        !matches!(self.dom.tag(n), Some("html" | "body"))
+            && ["overflow", "overflow-x", "overflow-y"].iter().any(|p| matches!(self.get(n, p).split(' ').next(), Some("hidden" | "auto" | "scroll" | "clip")))
+    }
+
+    fn replaced(&self, n: NodeId) -> bool {
+        matches!(self.dom.tag(n), Some("img" | "svg" | "video" | "canvas" | "iframe" | "input" | "textarea" | "select" | "hr" | "object" | "embed" | "progress" | "meter"))
+            && self.dom.tag(n) != Some("hr")
+    }
+
+    /// Natural content size of a replaced element.
+    fn natural(&mut self, n: NodeId) -> (f32, f32, bool) {
+        let num = |v: Option<&str>| v.and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok());
+        match self.dom.tag(n).unwrap_or("") {
+            "img" => {
+                let got = self.source(n).and_then(|s| self.m.image(&s));
+                let (aw, ah) = (num(self.dom.attr(n, "width")), num(self.dom.attr(n, "height")));
+                match (got, aw, ah) {
+                    (Some((w, h)), _, _) => (w, h, true),
+                    (None, Some(w), Some(h)) => (w, h, true),
+                    (None, Some(w), None) => (w, 0.0, false),
+                    _ => (0.0, 0.0, false),
+                }
+            }
+            "svg" => {
+                let vb: Vec<f32> = self.dom.attr(n, "viewbox").or(self.dom.attr(n, "viewBox")).unwrap_or("").split(|c: char| c == ',' || c.is_whitespace()).filter_map(|x| x.parse().ok()).collect();
+                match (num(self.dom.attr(n, "width")), num(self.dom.attr(n, "height"))) {
+                    (Some(w), Some(h)) => (w, h, true),
+                    _ if vb.len() == 4 && vb[3] > 0.0 => (vb[2].min(300.0), vb[3] * vb[2].min(300.0) / vb[2].max(1.0), true),
+                    _ => (24.0, 24.0, true),
+                }
+            }
+            "video" | "canvas" | "iframe" | "object" | "embed" => (300.0, 150.0, false),
+            "textarea" => (num(self.dom.attr(n, "cols")).unwrap_or(20.0) * 8.0, num(self.dom.attr(n, "rows")).unwrap_or(2.0) * 18.0, false),
+            "select" => (120.0, 18.0, false),
+            "progress" | "meter" => (160.0, 14.0, false),
+            _ => match self.dom.attr(n, "type").unwrap_or("text") {
+                "hidden" => (0.0, 0.0, false),
+                "checkbox" | "radio" => (13.0, 13.0, false),
+                "submit" | "button" | "reset" => {
+                    let f = self.font(n);
+                    let label = self.label(n);
+                    (self.text_width(&label, &f) + 16.0, self.st.font_px(n) * 1.35, false)
+                }
+                _ => (num(self.dom.attr(n, "size")).unwrap_or(20.0) * 8.0, self.st.font_px(n) * 1.35, false),
+            },
+        }
+    }
+
+    fn label(&self, n: NodeId) -> String {
+        let v = self.dom.attr(n, "value").unwrap_or("");
+        match (self.dom.attr(n, "type").unwrap_or("text"), v) {
+            ("submit", "") => "Submit".into(),
+            ("reset", "") => "Reset".into(),
+            _ => v.to_string(),
+        }
+    }
+
+    /// The image address this engine will ask for.
+    fn source(&self, n: NodeId) -> Option<String> {
+        image_source(self.dom, n)
+    }
+
+    /// Outer width range: (min-content, max-content), margins included.
+    fn intrinsic(&mut self, n: NodeId) -> (f32, f32) {
+        if let Some(&r) = self.intr.get(&n) {
+            return r;
+        }
+        if self.depth > MAX_DEPTH || self.hidden_node(n) {
+            return (0.0, 0.0);
+        }
+        self.depth += 1;
+        let r = self.intrinsic_inner(n);
+        self.depth -= 1;
+        self.intr.insert(n, r);
+        r
+    }
+
+    fn intrinsic_inner(&mut self, n: NodeId) -> (f32, f32) {
+        if !self.dom.is_element(n) {
+            let p = self.styled(n);
+            return self.run_width(p, &[n]);
+        }
+        let e = self.edges(n, 0.0);
+        let margins = e.m[1].unwrap_or(0.0) + e.m[3].unwrap_or(0.0);
+        let border_box = self.get(n, "box-sizing") == "border-box";
+        let extra = if border_box { 0.0 } else { e.across() };
+        let (min, max);
+        if let Some(w) = self.len(n, "width", None) {
+            (min, max) = (w + extra, w + extra);
+        } else if self.replaced(n) {
+            let (mut w, h, ratio) = self.natural(n);
+            if let (Some(hh), true) = (self.len(n, "height", None), ratio && h > 0.0) {
+                w = hh * w / h;
+            }
+            let pct = self.get(n, "width").ends_with('%') || self.get(n, "max-width").ends_with('%');
+            (min, max) = (if pct { 0.0 } else { w + e.across() }, w + e.across());
+        } else {
+            let kids: Vec<NodeId> = self.dom.nodes[n].children.iter().copied().filter(|&c| !self.hidden_node(c) && !self.out_of_flow(c)).collect();
+            let display = self.st.display(n).to_string();
+            let gap = self.len(n, "column-gap", None).unwrap_or(0.0);
+            let (mut lo, mut hi) = (0.0f32, 0.0f32);
+            match display.trim_start_matches("inline-") {
+                "flex" if !self.get(n, "flex-direction").starts_with("column") => {
+                    let kids: Vec<_> = kids.into_iter().filter(|&c| !self.blank(c)).collect();
+                    let wrap = self.get(n, "flex-wrap").starts_with("wrap");
+                    for (i, &c) in kids.iter().enumerate() {
+                        let (a, b) = self.intrinsic(c);
+                        let g = if i > 0 { gap } else { 0.0 };
+                        lo = if wrap { lo.max(a) } else { lo + a + g };
+                        hi += b + g;
+                    }
+                }
+                "flex" => {
+                    for c in kids {
+                        let (a, b) = self.intrinsic(c);
+                        (lo, hi) = (lo.max(a), hi.max(b));
+                    }
+                }
+                "grid" => {
+                    let (mut a, mut b) = (0.0f32, 0.0f32);
+                    for &c in &kids {
+                        let (x, y) = self.intrinsic(c);
+                        (a, b) = (a.max(x), b.max(y));
+                    }
+                    let tracks = self.tracks(self.get(n, "grid-template-columns"), n, 1.0, gap).len().max(1) as f32;
+                    let auto = self.get(n, "grid-template-columns").contains("auto-fi");
+                    (lo, hi) = if auto { (a, b * kids.len() as f32) } else { (a * tracks + gap * (tracks - 1.0), b * tracks + gap * (tracks - 1.0)) };
+                }
+                "table" => {
+                    let t = self.table_cells(n);
+                    let cols = self.table_columns(&t);
+                    let sp = self.len(n, "border-spacing", None).unwrap_or(0.0) * (cols.len() as f32 + 1.0);
+                    lo = cols.iter().map(|c| c.0).sum::<f32>() + sp;
+                    hi = cols.iter().map(|c| c.1).sum::<f32>() + sp;
+                }
+                _ => {
+                    let (mut run, mut floats) = (vec![], 0.0);
+                    for c in kids {
+                        if self.floated(c) {
+                            let (a, b) = self.intrinsic(c);
+                            lo = lo.max(a);
+                            floats += b;
+                        } else if self.is_block(c) {
+                            let r = self.run_width(n, &std::mem::take(&mut run));
+                            let (a, b) = self.intrinsic(c);
+                            (lo, hi) = (lo.max(a).max(r.0), hi.max(b).max(r.1));
+                        } else {
+                            run.push(c);
+                        }
+                    }
+                    let r = self.run_width(n, &run);
+                    (lo, hi) = (lo.max(r.0), hi.max(r.1) + floats);
+                }
+            }
+            if self.clips(n) {
+                lo = lo.min(20.0);
+            }
+            (min, max) = (lo + e.across(), hi + e.across());
+        }
+        let floor = self.len(n, "min-width", None).map_or(0.0, |w| w + extra);
+        let ceil = self.len(n, "max-width", None).map_or(f32::MAX, |w| w + extra);
+        (min.min(ceil).max(floor) + margins, max.min(ceil).max(floor) + margins)
+    }
+
+    fn run_width(&mut self, block: NodeId, nodes: &[NodeId]) -> (f32, f32) {
+        if nodes.is_empty() {
+            return (0.0, 0.0);
+        }
+        let look = Rc::new(self.look(block, None, None));
+        let (mut toks, mut space) = (vec![], true);
+        for &n in nodes {
+            self.tokens(n, &look, 0.0, &mut toks, &mut space, true);
+        }
+        let (mut lo, mut hi, mut word, mut line, mut trail) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for t in toks {
+            match t {
+                Tok::Word(_, w, l) => {
+                    word += w;
+                    line += trail + w;
+                    trail = 0.0;
+                    if !l.break_word {
+                        lo = lo.max(word);
+                    }
+                }
+                Tok::Gap(w) => {
+                    word += w;
+                    line += w;
+                }
+                Tok::Atom(f, _) => {
+                    lo = lo.max(f.w);
+                    line += trail + f.w;
+                    trail = 0.0;
+                    word = 0.0;
+                }
+                Tok::Space(w, l) => {
+                    trail += w;
+                    if l.no_wrap { word += w } else { word = 0.0 }
+                }
+                Tok::Br(_) => {
+                    hi = hi.max(line);
+                    (line, word, trail) = (0.0, 0.0, 0.0);
+                }
+                _ => {}
+            }
+        }
+        (lo, hi.max(line).max(lo) + 0.01)
+    }
+
+    fn blank(&self, n: NodeId) -> bool {
+        matches!(&self.dom.nodes[n].data, NodeData::Text(t) if t.trim().is_empty())
+    }
+
+    // ------------------------------------------------------------------ any box
+
+    fn boxed(&mut self, n: NodeId, cbw: f32, want: Want, env: Option<Env>) -> Frag {
+        if self.depth > MAX_DEPTH {
+            return Frag::default();
+        }
+        if !self.dom.is_element(n) {
+            // Loose text inside a flex or grid container.
+            let p = self.styled(n);
+            let (_, max) = self.intrinsic(n);
+            let w = want.w.unwrap_or(if want.shrink { max.min(cbw) } else { cbw });
+            let (mut f, mut fl) = (Frag { w, m: [Some(0.0); 4], ..Frag::default() }, Floats::default());
+            f.h = self.lines(p, &[n], w, 0.0, &mut Env { floats: &mut fl, x: 0.0, y: 0.0 }, &mut f);
+            return f;
+        }
+        self.depth += 1;
+        let f = self.boxed_inner(n, cbw, want, env);
+        self.depth -= 1;
+        f
+    }
+
+    fn boxed_inner(&mut self, n: NodeId, cbw: f32, want: Want, env: Option<Env>) -> Frag {
+        let mut e = self.edges(n, cbw);
+        let border_box = self.get(n, "box-sizing") == "border-box";
+        let (dx, dy) = (if border_box { e.across() } else { 0.0 }, if border_box { e.down() } else { 0.0 });
+        let avail = (cbw - e.m[1].unwrap_or(0.0) - e.m[3].unwrap_or(0.0) - e.across()).max(0.0);
+        let display = self.st.display(n).to_string();
+        let inner = display.trim_start_matches("inline-").to_string();
+        let replaced = self.replaced(n);
+        let min_w = self.len(n, "min-width", Some(cbw)).map_or(0.0, |v| (v - dx).max(0.0));
+        let max_w = self.len(n, "max-width", Some(cbw)).map_or(f32::MAX, |v| (v - dx).max(0.0));
+        let min_h = self.len(n, "min-height", want.cbh).map_or(0.0, |v| (v - dy).max(0.0));
+        let max_h = self.len(n, "max-height", want.cbh).map_or(f32::MAX, |v| (v - dy).max(0.0));
+        let css_w = self.len(n, "width", Some(cbw)).map(|v| (v - dx).max(0.0));
+        let css_h = self.len(n, "height", want.cbh).map(|v| (v - dy).max(0.0));
+        let ratio = self.get(n, "aspect-ratio").to_string();
+        let ratio = {
+            let r = ratio.trim_start_matches("auto").trim();
+            let mut p = r.split('/').map(|x| x.trim().parse::<f32>().ok());
+            match (p.next().flatten(), p.next()) {
+                (Some(a), Some(Some(b))) if b > 0.0 && a > 0.0 => Some(a / b),
+                (Some(a), None) if a > 0.0 => Some(a),
+                _ => None,
+            }
+        };
+
+        let (w, mut fixed_h);
+        if replaced {
+            let (nw, nh, keep) = self.natural(n);
+            let r = ratio.or(if keep && nh > 0.0 && nw > 0.0 { Some(nw / nh) } else { None });
+            let fw = want.w.map(|v| (v - e.across()).max(0.0)).or(css_w);
+            let fh = want.h.map(|v| (v - e.down()).max(0.0)).or(css_h);
+            let clamp_w = |v: f32| v.min(max_w).max(min_w);
+            let (rw, rh) = match (fw, fh, r) {
+                (Some(a), Some(b), _) => (clamp_w(a), b),
+                (Some(a), None, Some(r)) => (clamp_w(a), clamp_w(a) / r),
+                (Some(a), None, None) => (clamp_w(a), nh),
+                (None, Some(b), Some(r)) => (clamp_w(b * r), b),
+                (None, Some(b), None) => (clamp_w(nw), b),
+                (None, None, Some(r)) => {
+                    let mut a = clamp_w(nw);
+                    if a / r > max_h {
+                        a = max_h * r;
+                    }
+                    (a, a / r)
+                }
+                (None, None, None) => (clamp_w(nw), nh),
+            };
+            (w, fixed_h) = (rw, Some(rh));
+        } else {
+            let mut v = match (want.w, css_w) {
+                (Some(v), _) => (v - e.across()).max(0.0),
+                (None, Some(v)) => v,
+                (None, None) if want.shrink || inner == "table" => {
+                    let (lo, hi) = self.intrinsic(n);
+                    let out = e.across() + e.m[1].unwrap_or(0.0) + e.m[3].unwrap_or(0.0);
+                    let auto_ratio = ratio.filter(|_| hi <= out).zip(css_h).map(|(r, h)| r * h);
+                    auto_ratio.unwrap_or((hi - out).min(avail).max((lo - out).min(avail.max(lo - out))).max(0.0))
+                }
+                _ => match self.get(n, "width") {
+                    "max-content" | "fit-content" | "min-content" | "-moz-fit-content" => {
+                        let (lo, hi) = self.intrinsic(n);
+                        let out = e.across() + e.m[1].unwrap_or(0.0) + e.m[3].unwrap_or(0.0);
+                        match self.get(n, "width") {
+                            "min-content" => lo - out,
+                            "max-content" => hi - out,
+                            _ => (hi - out).min(avail),
+                        }
+                        .max(0.0)
+                    }
+                    _ => avail,
+                },
+            };
+            if want.w.is_none() {
+                v = v.min(max_w).max(min_w);
+            }
+            w = v;
+            fixed_h = want.h.map(|v| (v - e.down()).max(0.0)).or(css_h.map(|h| h.min(max_h).max(min_h)));
+            if fixed_h.is_none() {
+                fixed_h = ratio.map(|r| w / r).filter(|_| self.dom.nodes[n].children.iter().all(|&c| self.blank(c) || self.out_of_flow(c) || self.replaced(c)));
+            }
+        }
+        let bw = w + e.across();
+        // A box narrower than its container with one `auto` margin is pushed by it; flow() handles that.
+        let (px, py) = (e.b[3] + e.p[3], e.b[0] + e.p[0]);
+        let mut c = Frag { w: bw, ..Frag::default() };
+        let kids: Vec<NodeId> = if replaced { vec![] } else { self.children(n) };
+        let mut content_h = 0.0;
+        if replaced {
+            self.draw_replaced(n, w, fixed_h.unwrap_or(0.0), &mut c);
+        } else {
+            match inner.as_str() {
+                "flex" => content_h = self.flex(n, &kids, w, fixed_h, min_h, &mut c),
+                "grid" => content_h = self.grid(n, &kids, w, fixed_h, &mut c),
+                "table" => content_h = self.table(n, w, &mut c),
+                _ => {
+                    let own = env.is_none() || self.own_context(n) || self.floated(n);
+                    let open = (
+                        !own && e.p[0] + e.b[0] == 0.0,
+                        !own && e.p[2] + e.b[2] == 0.0 && fixed_h.is_none() && min_h == 0.0,
+                    );
+                    let mut local = Floats::default();
+                    let (h, mt, mb) = match env {
+                        Some(env) if !own => self.flow(n, &kids, w, open, fixed_h, &mut Env { floats: env.floats, x: env.x + px + e.m[3].unwrap_or(0.0), y: env.y + py }, &mut c),
+                        _ => {
+                            let r = self.flow(n, &kids, w, open, fixed_h, &mut Env { floats: &mut local, x: 0.0, y: 0.0 }, &mut c);
+                            (r.0.max(local.clear("both")), r.1, r.2)
+                        }
+                    };
+                    content_h = h;
+                    if open.0 {
+                        e.m[0] = Some(collapse(e.m[0].unwrap_or(0.0), mt));
+                    }
+                    if open.1 {
+                        e.m[2] = Some(collapse(e.m[2].unwrap_or(0.0), mb));
+                    }
+                }
+            }
+        }
+        let h = fixed_h.unwrap_or_else(|| content_h.min(max_h).max(min_h)) + e.down();
+        if display == "list-item" {
+            self.marker(n, &mut c);
+        }
+        // Buttons centre their label.
+        let nudge = if self.dom.tag(n) == Some("button") && !matches!(inner.as_str(), "flex" | "grid") { ((h - e.down() - content_h) / 2.0).max(0.0) } else { 0.0 };
+
+        let mut f = Frag { w: bw, h, m: e.m, ..Frag::default() };
+        let unseen = matches!(self.get(n, "visibility"), "hidden" | "collapse");
+        if !unseen && !matches!(self.dom.tag(n), Some("html" | "body")) {
+            self.background(n, bw, h, &e, &mut f);
+        } else if self.dom.tag(n) == Some("body") {
+            self.background(n, bw, h, &e, &mut f);
+        }
+        f.own = f.items.len();
+        let base = c.baseline;
+        f.take(c, px, py + nudge);
+        f.baseline = base.map(|b| b + py + nudge).filter(|_| !self.clips(n) || self.dom.tag(n) == Some("button"));
+        if matches!(self.dom.tag(n), Some("input" | "select")) {
+            f.baseline = Some(h - e.b[2] - e.p[2] - self.st.font_px(n) * 0.3);
+        }
+        if let Some(id) = self.dom.attr(n, "id").or_else(|| self.dom.attr(n, "name")) {
+            f.anchors.push((id.to_string(), 0.0));
+        }
+        if let Some(href) = self.href(n) {
+            f.links.insert(0, Link { r: Rect::new(0.0, 0.0, bw, h), href: href.to_string() });
+        } else if replaced {
+            if let Some(href) = self.link_above(n) {
+                f.links.push(Link { r: Rect::new(0.0, 0.0, bw, h), href: href.to_string() });
+            }
+        }
+        let pos = self.position(n).to_string();
+        let z = self.get(n, "z-index").parse::<i32>().ok();
+        let transform = self.get(n, "transform").to_string();
+        if matches!(pos.as_str(), "relative" | "absolute" | "fixed" | "sticky") || (transform.contains('(') && transform != "none") {
+            f.shift(-e.b[3], -e.b[0]);
+            self.place_abs(&mut f, bw - e.b[1] - e.b[3], h - e.b[0] - e.b[2], false);
+            f.shift(e.b[3], e.b[0]);
+        }
+        if self.clips(n) {
+            let r = Rect::new(e.b[3], e.b[0], bw - e.b[1] - e.b[3], h - e.b[0] - e.b[2]);
+            let own = f.own;
+            for i in f.items[own..].iter_mut().chain(f.top.iter_mut().map(|t| &mut t.1)) {
+                i.clip = Some(i.clip.map_or(r, |c| c.intersect(r)));
+            }
+            f.items.retain(|i| i.clip.map_or(true, |c| c.w > 0.0 && c.h > 0.0));
+            f.top.retain(|i| i.1.clip.map_or(true, |c| c.w > 0.0 && c.h > 0.0));
+            for l in &mut f.links {
+                l.r = l.r.intersect(Rect::new(0.0, 0.0, bw, h));
+            }
+            f.links.retain(|l| l.r.w > 0.0 && l.r.h > 0.0);
+        }
+        if self.get(n, "opacity").parse::<f32>().map_or(false, |o| o <= 0.01) || clipped_away(self.get(n, "clip")) || self.get(n, "clip-path").contains("inset(50%") {
+            f.items.clear();
+            f.top.clear();
+            f.links.clear();
+            f.own = 0;
+        }
+        if pos == "relative" {
+            let dx = self.len(n, "left", Some(cbw)).or_else(|| self.len(n, "right", Some(cbw)).map(|r| -r)).unwrap_or(0.0);
+            let dy = self.len(n, "top", want.cbh).or_else(|| self.len(n, "bottom", want.cbh).map(|r| -r)).unwrap_or(0.0);
+            f.shift(dx, dy);
+        }
+        if let Some((tx, ty)) = self.translate(&transform, n, bw, h) {
+            f.shift(tx, ty);
+        }
+        // A positioned box paints after its normal siblings, as one layer.
+        if matches!(pos.as_str(), "relative" | "absolute" | "fixed" | "sticky") {
+            let z = z.unwrap_or(0);
+            if pos != "relative" || z != 0 {
+                let mut top = std::mem::take(&mut f.top);
+                top.sort_by_key(|t| t.0);
+                let at = top.iter().position(|t| t.0 >= 0).unwrap_or(top.len());
+                let above = top.split_off(at);
+                let mut layer: Vec<(i32, Item)> = f.items.drain(..f.own.min(f.items.len())).map(|i| (z, i)).collect();
+                layer.extend(top.into_iter().map(|t| (z, t.1)));
+                layer.extend(f.items.drain(..).map(|i| (z, i)));
+                layer.extend(above.into_iter().map(|t| (z, t.1)));
+                f.top = layer;
+                f.own = 0;
+            }
+        }
+        f
+    }
+
+    /// Children as layout sees them: `display: contents` boxes give way to their own children.
+    fn children(&self, n: NodeId) -> Vec<NodeId> {
+        let mut out = vec![];
+        for &c in &self.dom.nodes[n].children {
+            if self.dom.is_element(c) && self.st.display(c) == "contents" {
+                out.extend(self.children(c));
+            } else if !self.hidden_node(c) {
+                out.push(c);
+            }
+        }
+        // A closed <details> shows only its summary.
+        if self.dom.tag(n) == Some("details") && self.dom.attr(n, "open").is_none() {
+            out.retain(|&c| self.dom.tag(c) == Some("summary"));
+        }
+        out
+    }
+
+    fn translate(&self, t: &str, n: NodeId, w: f32, h: f32) -> Option<(f32, f32)> {
+        let (mut x, mut y, mut any) = (0.0, 0.0, false);
+        for part in split_top(t, ' ') {
+            let Some((name, args)) = part.split_once('(') else { continue };
+            let args: Vec<&str> = args.trim_end_matches(')').split(',').collect();
+            let len = |v: &str, base| length::resolve(v, self.st.font_px(n), Some(base), self.vp).unwrap_or(0.0);
+            match name {
+                "translate" | "translate3d" => {
+                    x += len(args[0], w);
+                    y += args.get(1).map_or(0.0, |v| len(v, h));
+                }
+                "translateX" => x += len(args[0], w),
+                "translateY" => y += len(args[0], h),
+                _ => continue,
+            }
+            any = true;
+        }
+        any.then_some((x, y))
+    }
+
+    /// Lay out the positioned boxes collected in `f`, whose padding box is `w` by `h` at the origin.
+    fn place_abs(&mut self, f: &mut Frag, w: f32, h: f32, root: bool) {
+        let (mine, later): (Vec<Abs>, Vec<Abs>) = std::mem::take(&mut f.abs).into_iter().partition(|a| root || !a.fixed);
+        f.abs = later;
+        for a in mine {
+            let n = a.node;
+            let (l, r) = (self.len(n, "left", Some(w)), self.len(n, "right", Some(w)));
+            let (t, b) = (self.len(n, "top", Some(h)), self.len(n, "bottom", Some(h)));
+            let e = self.edges(n, w);
+            let auto_w = matches!(self.get(n, "width"), "" | "auto");
+            let auto_h = matches!(self.get(n, "height"), "" | "auto");
+            let ends = |x: Option<f32>, y: Option<f32>, m: (Option<f32>, Option<f32>), full: f32| {
+                x.zip(y).map(|(x, y)| (full - x - y - m.0.unwrap_or(0.0) - m.1.unwrap_or(0.0)).max(0.0))
+            };
+            let want = Want {
+                w: if auto_w && !self.replaced(n) { ends(l, r, (e.m[3], e.m[1]), w) } else { None },
+                h: if auto_h && !self.replaced(n) { ends(t, b, (e.m[0], e.m[2]), h) } else { None },
+                shrink: true,
+                cbh: Some(h),
+            };
+            let room = if l.is_some() || r.is_some() { w - l.unwrap_or(0.0) - r.unwrap_or(0.0) } else { (w - a.x).max(w * 0.3) };
+            let fit = if auto_w && !self.replaced(n) {
+                Some((self.intrinsic(n).1 - e.m[1].unwrap_or(0.0) - e.m[3].unwrap_or(0.0)).min(room.max(1.0)))
+            } else {
+                None
+            };
+            let mut c = self.boxed(n, w, Want { w: want.w.or(fit), ..want }, None);
+            let x = match (l, r) {
+                (Some(l), Some(r)) if c.m[3].is_none() && c.m[1].is_none() => l + ((w - l - r - c.w) / 2.0).max(0.0),
+                (Some(l), _) => l + c.margin(3),
+                (None, Some(r)) => w - r - c.w - c.margin(1),
+                _ => a.x + c.margin(3),
+            };
+            let y = match (t, b) {
+                (Some(t), Some(b)) if c.m[0].is_none() && c.m[2].is_none() => t + ((h - t - b - c.h) / 2.0).max(0.0),
+                (Some(t), _) => t + c.margin(0),
+                (None, Some(b)) => h - b - c.h - c.margin(2),
+                _ => a.y + c.margin(0),
+            };
+            // Its own descendants may be fixed: leave those for the root.
+            let abs = std::mem::take(&mut c.abs);
+            f.take(c, x, y);
+            f.abs.extend(abs);
+        }
+    }
+
+    fn background(&mut self, n: NodeId, w: f32, h: f32, e: &Edges, f: &mut Frag) {
+        let r = Rect::new(0.0, 0.0, w, h);
+        let radius = split_top(self.get(n, "border-radius"), ' ').first().and_then(|v| length::resolve(v, self.st.font_px(n), Some(w.min(h)), self.vp)).unwrap_or(0.0).clamp(0.0, w.min(h) / 2.0);
+        let mut add = |paint| f.items.push(Item { r, clip: None, paint });
+        if let Some(color) = self.color(n, "background-color").filter(|c| c.3 > 0) {
+            add(Paint::Rect { color, radius });
+        }
+        // Layers are listed front to back.
+        for layer in split_top(self.get(n, "background-image"), ',').iter().rev() {
+            if let Some(g) = gradient(layer) {
+                add(Paint::Gradient { from: g.0, to: g.1, across: g.2, radius });
+            } else if let Some(src) = css_url(layer) {
+                let all = format!("{} {}", self.get(n, "background"), self.get(n, "background-size"));
+                let fit = if all.contains("cover") {
+                    Fit::Cover
+                } else if all.contains("contain") || all.contains("no-repeat") {
+                    Fit::Contain
+                } else {
+                    Fit::Cover
+                };
+                add(Paint::Image { src, fit, radius });
+            }
+        }
+        if e.b.iter().any(|b| *b > 0.0) {
+            let own = self.color(n, "color").unwrap_or(Rgba(0, 0, 0, 255));
+            let mut color = [own; 4];
+            for (i, s) in SIDES.iter().enumerate() {
+                color[i] = self.color(n, &format!("border-{s}-color")).unwrap_or(own);
+            }
+            add(Paint::Border { width: e.b, color, radius });
+        }
+    }
+
+    fn draw_replaced(&mut self, n: NodeId, w: f32, h: f32, out: &mut Frag) {
+        let r = Rect::new(0.0, 0.0, w, h);
+        if self.get(n, "visibility") == "hidden" || w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let tag = self.dom.tag(n).unwrap_or("").to_string();
+        let grey = Rgba(118, 118, 118, 255);
+        let mut push = |r, paint| out.items.push(Item { r, clip: Some(Rect::new(-6.0, -4.0, w + 12.0, h + 8.0)), paint });
+        let framed = |e: &Self| ["top", "bottom"].iter().any(|s| !e.get(n, &format!("border-{s}-style")).is_empty());
+        match tag.as_str() {
+            "img" => {
+                if let Some(src) = self.source(n) {
+                    let fit = match self.get(n, "object-fit") {
+                        "cover" => Fit::Cover,
+                        "contain" | "scale-down" | "none" => Fit::Contain,
+                        _ => Fit::Fill,
+                    };
+                    let radius = length::resolve(self.get(n, "border-radius"), 16.0, Some(w.min(h)), self.vp).unwrap_or(0.0).min(w.min(h) / 2.0);
+                    if self.m.image(&src).is_some() {
+                        push(r, Paint::Image { src, fit, radius });
+                    } else if let Some(alt) = self.dom.attr(n, "alt").filter(|a| !a.trim().is_empty() && h >= 12.0) {
+                        let look = self.look(n, None, None);
+                        push(Rect::new(0.0, 0.0, w, h), Paint::Text { text: alt.to_string(), font: look.font, color: look.color, underline: false, strike: false });
+                    }
+                }
+            }
+            "video" | "iframe" | "object" | "embed" => push(r, Paint::Rect { color: Rgba(225, 225, 228, 255), radius: 0.0 }),
+            "input" | "textarea" | "select" => {
+                let kind = self.dom.attr(n, "type").unwrap_or("text").to_string();
+                if kind == "hidden" {
+                    return;
+                }
+                let button = matches!(kind.as_str(), "submit" | "button" | "reset") && tag == "input";
+                let edges = self.edges(n, 0.0);
+                let plain = self.color(n, "background-color").is_none() && !framed(self);
+                let full = Rect::new(-edges.p[3], -edges.p[0], w + edges.p[1] + edges.p[3], h + edges.p[0] + edges.p[2]);
+                if plain {
+                    push(full, Paint::Rect { color: if button { Rgba(239, 239, 239, 255) } else { Rgba(255, 255, 255, 255) }, radius: 2.0 });
+                    push(full, Paint::Border { width: [1.0; 4], color: [grey; 4], radius: 2.0 });
+                }
+                let (text, faint) = match tag.as_str() {
+                    "textarea" => (self.dom.text_content(n).trim().to_string(), false),
+                    "select" => {
+                        let opts: Vec<NodeId> = self.dom.descendants(n).into_iter().filter(|&c| self.dom.tag(c) == Some("option")).collect();
+                        let pick = opts.iter().find(|&&c| self.dom.attr(c, "selected").is_some()).or(opts.first());
+                        (pick.map_or(String::new(), |&c| self.dom.text_content(c).trim().to_string()), false)
+                    }
+                    _ if matches!(kind.as_str(), "checkbox" | "radio") => {
+                        let mark = if self.dom.attr(n, "checked").is_some() { "\u{2713}" } else { "" };
+                        (mark.to_string(), false)
+                    }
+                    _ => (self.label(n), false),
+                };
+                let (text, faint) = if text.is_empty() { (self.dom.attr(n, "placeholder").unwrap_or("").to_string(), true) } else { (text, faint) };
+                if !text.is_empty() {
+                    let look = self.look(n, None, None);
+                    let (a, d) = self.m.vertical(&look.font);
+                    let tw = self.text_width(&text, &look.font);
+                    let x = if button { ((w - tw) / 2.0).max(0.0) } else if kind == "text" || !plain { 2.0 } else { 3.0 };
+                    let y = if tag == "textarea" { 2.0 } else { (h - a - d) / 2.0 };
+                    push(Rect::new(x, y, tw, a + d), Paint::Text { text, font: look.font, color: if faint { grey } else { look.color }, underline: false, strike: false });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn marker(&mut self, n: NodeId, c: &mut Frag) {
+        let kind = self.get(n, "list-style-type").to_string();
+        if kind == "none" {
+            return;
+        }
+        let index = || {
+            let start = self.dom.nodes[n].parent.and_then(|p| self.dom.attr(p, "start")).and_then(|s| s.parse::<i32>().ok()).unwrap_or(1);
+            self.dom.attr(n, "value").and_then(|v| v.parse().ok()).unwrap_or(start + self.dom.prev_elements(n).len() as i32)
+        };
+        let text = match kind.as_str() {
+            "decimal" | "decimal-leading-zero" => format!("{}.", index()),
+            "lower-alpha" | "lower-latin" => format!("{}.", (b'a' + ((index() - 1).rem_euclid(26)) as u8) as char),
+            "upper-alpha" | "upper-latin" => format!("{}.", (b'A' + ((index() - 1).rem_euclid(26)) as u8) as char),
+            "lower-roman" => format!("{}.", roman(index()).to_lowercase()),
+            "upper-roman" => format!("{}.", roman(index())),
+            "circle" => "\u{25E6}".into(),
+            "square" => "\u{25AA}".into(),
+            _ => "\u{2022}".into(),
+        };
+        let look = self.look(n, None, None);
+        if look.hidden {
+            return;
+        }
+        let (a, d) = self.m.vertical(&look.font);
+        let w = self.text_width(&text, &look.font);
+        let first = c.items.iter().filter(|i| matches!(i.paint, Paint::Text { .. })).map(|i| i.r).next();
+        let y = first.map_or((look.line - a - d) / 2.0, |r| r.y + (r.h - a - d) * 0.8);
+        c.items.push(Item { r: Rect::new(-w - 7.0, y, w, a + d), clip: None, paint: Paint::Text { text, font: look.font, color: look.color, underline: false, strike: false } });
+    }
+
+    // ------------------------------------------------------------------ flexbox
+
+    fn flex(&mut self, n: NodeId, kids: &[NodeId], w: f32, fixed_h: Option<f32>, min_h: f32, out: &mut Frag) -> f32 {
+        let dir = self.get(n, "flex-direction").to_string();
+        let column = dir.starts_with("column");
+        let (rg, cg) = (self.len(n, "row-gap", Some(w)).unwrap_or(0.0), self.len(n, "column-gap", Some(w)).unwrap_or(0.0));
+        let mut items: Vec<NodeId> = vec![];
+        for &k in kids {
+            if self.out_of_flow(k) {
+                out.abs.push(Abs { node: k, x: 0.0, y: 0.0, fixed: self.position(k) == "fixed" });
+            } else if !self.blank(k) && self.dom.nodes.get(k).is_some() {
+                items.push(k);
+            }
+        }
+        let order = |e: &Self, k: NodeId| if e.dom.is_element(k) { e.get(k, "order").parse::<i32>().unwrap_or(0) } else { 0 };
+        items.sort_by_key(|&k| order(self, k));
+        if dir.ends_with("reverse") {
+            items.reverse();
+        }
+        if items.is_empty() {
+            return 0.0;
+        }
+        let align_items = self.get(n, "align-items").to_string();
+        let justify = self.get(n, "justify-content").to_string();
+        let align = |e: &Self, k: NodeId| {
+            let own = if e.dom.is_element(k) { e.get(k, "align-self") } else { "" };
+            let v = if own.is_empty() || own == "auto" { align_items.as_str() } else { own };
+            match v.trim_start_matches("safe ").trim_start_matches("first ") {
+                "center" => 1,
+                "flex-end" | "end" => 2,
+                "flex-start" | "start" => 3,
+                "baseline" => 4,
+                _ => 0,
+            }
+        };
+        let auto = |v: Option<f32>| v.is_none() as u32 as f32;
+
+        if column {
+            let mut frags = vec![];
+            for &k in &items {
+                let a = align(self, k);
+                let e = if self.dom.is_element(k) { self.edges(k, w) } else { Edges { m: [Some(0.0); 4], ..Edges::default() } };
+                let has_w = self.dom.is_element(k) && !matches!(self.get(k, "width"), "" | "auto");
+                let fill = a == 0 && !has_w && e.m[1].is_some() && e.m[3].is_some();
+                let mut f = self.boxed(k, w, Want { shrink: !fill, cbh: fixed_h, ..Want::default() }, None);
+                if let Some(b) = self.flex_of(k, fixed_h).2 {
+                    if b > f.h {
+                        f.grow(b);
+                    }
+                }
+                frags.push((k, a, f));
+            }
+            let used: f32 = frags.iter().map(|(_, _, f)| f.h + f.margin(0) + f.margin(2)).sum::<f32>() + rg * (frags.len() as f32 - 1.0);
+            let height = fixed_h.unwrap_or(used.max(min_h));
+            let mut free = height - used;
+            let grow: f32 = frags.iter().map(|(k, ..)| self.flex_of(*k, None).0).sum();
+            if free > 0.5 && grow > 0.0 {
+                for (k, a, f) in &mut frags {
+                    let g = self.flex_of(*k, None).0;
+                    if g > 0.0 {
+                        let h = f.h + free * g / grow.max(1.0);
+                        self.relay(*k, w, f, h, *a);
+                    }
+                }
+                free = 0.0;
+            }
+            let autos: f32 = frags.iter().map(|(_, _, f)| auto(f.m[0]) + auto(f.m[2])).sum();
+            let (mut y, gap) = if autos > 0.0 { (0.0, 0.0) } else { spread(&justify, free, frags.len()) };
+            let each = if autos > 0.0 { free.max(0.0) / autos } else { 0.0 };
+            for (_, a, f) in frags {
+                y += f.m[0].unwrap_or(each);
+                let room = w - f.w - f.margin(1) - f.margin(3);
+                let x = match (f.m[3], f.m[1]) {
+                    (None, None) => room / 2.0,
+                    (None, _) => room,
+                    (Some(l), None) => l,
+                    (Some(l), _) => l + if a == 1 { room / 2.0 } else if a == 2 { room } else { 0.0 },
+                };
+                let (h, mb) = (f.h, f.m[2].unwrap_or(each));
+                if out.baseline.is_none() {
+                    out.baseline = f.baseline.map(|b| b + y);
+                }
+                let base = out.baseline;
+                out.take(f, x, y);
+                out.baseline = base;
+                y += h + mb + rg + gap;
+            }
+            return used.max(if fixed_h.is_some() { height } else { 0.0 });
+        }
+
+        // Row: hypothetical sizes, lines, then grow or shrink each line.
+        struct It {
+            k: NodeId,
+            base: f32,
+            lo: f32,
+            hi: f32,
+            m: f32,
+            grow: f32,
+            shrink: f32,
+            size: f32,
+        }
+        let mut list = vec![];
+        for &k in &items {
+            let (min, max) = self.intrinsic(k);
+            if !self.dom.is_element(k) {
+                list.push(It { k, base: max, lo: min, hi: f32::MAX, m: 0.0, grow: 0.0, shrink: 1.0, size: max });
+                continue;
+            }
+            let e = self.edges(k, w);
+            let m = e.m[1].unwrap_or(0.0) + e.m[3].unwrap_or(0.0);
+            // Percent padding is unknown to intrinsic(); add what it missed.
+            let more = e.across() - self.edges(k, 0.0).across();
+            let extra = if self.get(k, "box-sizing") == "border-box" { 0.0 } else { e.across() };
+            let (grow, shrink, basis) = self.flex_of(k, Some(w));
+            let css_w = self.len(k, "width", Some(w)).map(|v| v + extra);
+            let content = (max - m + more).max(0.0);
+            let base = basis.map(|b| b + extra).or(css_w).unwrap_or(content).max(e.across());
+            let lo = match self.len(k, "min-width", Some(w)) {
+                Some(v) => v + extra,
+                None if self.clips(k) => 0.0,
+                None => (min - m + more).max(0.0).min(css_w.unwrap_or(f32::MAX)),
+            };
+            let hi = self.len(k, "max-width", Some(w)).map_or(f32::MAX, |v| v + extra);
+            list.push(It { k, base, lo: lo.min(hi), hi, m, grow, shrink, size: base.min(hi).max(lo.min(hi)) });
+        }
+        let wrap = self.get(n, "flex-wrap").starts_with("wrap");
+        let mut rows: Vec<Vec<It>> = vec![vec![]];
+        let mut used = 0.0;
+        for it in list {
+            let need = it.size + it.m;
+            if wrap && !rows.last().unwrap().is_empty() && used + cg + need > w + 0.5 {
+                rows.push(vec![]);
+                used = 0.0;
+            }
+            used += need + if rows.last().unwrap().is_empty() { 0.0 } else { cg };
+            rows.last_mut().unwrap().push(it);
+        }
+        let single = rows.len() == 1;
+        let mut y = 0.0;
+        let count = rows.len();
+        for (ri, mut row) in rows.into_iter().enumerate() {
+            let gaps = cg * (row.len() as f32 - 1.0);
+            let growing = row.iter().map(|i| i.size + i.m).sum::<f32>() + gaps < w;
+            let mut frozen = vec![false; row.len()];
+            for i in &mut row {
+                i.size = i.base;
+            }
+            for _ in 0..row.len() + 1 {
+                let total: f32 = row.iter().map(|i| i.size + i.m).sum::<f32>() + gaps;
+                let free = w - total;
+                let weight = |i: &It| if growing { i.grow } else { i.shrink * i.base };
+                let sum: f32 = row.iter().zip(&frozen).filter(|(_, f)| !**f).map(|(i, _)| weight(i)).sum();
+                let mut hit = false;
+                if sum > 0.0 && (free > 0.01) == growing && free.abs() > 0.01 {
+                    let share = if growing { free * sum.min(1.0) / sum } else { free / sum };
+                    for (i, f) in row.iter_mut().zip(&frozen) {
+                        if !f {
+                            i.size += share * weight(i);
+                        }
+                    }
+                }
+                for (i, f) in row.iter_mut().zip(&mut frozen) {
+                    let c = i.size.min(i.hi).max(i.lo);
+                    if !*f && (c - i.size).abs() > 0.01 {
+                        *f = true;
+                        hit = true;
+                    }
+                    i.size = c;
+                }
+                if !hit {
+                    break;
+                }
+            }
+            let mut frags: Vec<(NodeId, u8, Frag)> = vec![];
+            for i in &row {
+                let a = align(self, i.k);
+                frags.push((i.k, a, self.boxed(i.k, w, Want { w: Some(i.size), cbh: fixed_h, ..Want::default() }, None)));
+            }
+            let base_of = |f: &Frag| f.baseline.unwrap_or(f.h) + f.margin(0);
+            let base = frags.iter().filter(|f| f.1 == 4).map(|f| base_of(&f.2)).fold(0.0, f32::max);
+            let mut line = frags
+                .iter()
+                .map(|(_, a, f)| if *a == 4 { base - base_of(f) + f.h + f.margin(0) + f.margin(2) } else { f.h + f.margin(0) + f.margin(2) })
+                .fold(0.0, f32::max);
+            if single {
+                line = fixed_h.unwrap_or(line.max(min_h));
+            }
+            let total: f32 = frags.iter().map(|(_, _, f)| f.w + f.margin(1) + f.margin(3)).sum::<f32>() + gaps;
+            let free = w - total;
+            let autos: f32 = frags.iter().map(|(_, _, f)| auto(f.m[1]) + auto(f.m[3])).sum();
+            let (mut x, gap) = if autos > 0.0 && free > 0.0 { (0.0, 0.0) } else { spread(&justify, free, frags.len()) };
+            let each = if autos > 0.0 { free.max(0.0) / autos } else { 0.0 };
+            for (k, a, mut f) in frags {
+                let room = line - f.h - f.margin(0) - f.margin(2);
+                if a == 0 && room > 0.5 && f.m[0].is_some() && f.m[2].is_some() && (!self.dom.is_element(k) || matches!(self.get(k, "height"), "" | "auto")) && !(self.dom.is_element(k) && self.replaced(k)) {
+                    let (h, fw) = (f.h + room, f.w);
+                    self.relay_w(k, w, &mut f, fw, h);
+                }
+                let room = line - f.h - f.margin(0) - f.margin(2);
+                let dy = match (f.m[0], f.m[2]) {
+                    (None, None) => room / 2.0,
+                    (None, _) => room,
+                    (Some(t), _) => t + match a {
+                        1 => room / 2.0,
+                        2 => room,
+                        4 => base - base_of(&f),
+                        _ => 0.0,
+                    },
+                };
+                x += f.m[3].unwrap_or(each);
+                let (fw, mr) = (f.w, f.m[1].unwrap_or(each));
+                if out.baseline.is_none() {
+                    out.baseline = f.baseline.map(|b| b + y + dy);
+                }
+                let keep = out.baseline;
+                out.take(f, x, y + dy);
+                out.baseline = keep;
+                x += fw + mr + cg + gap;
+            }
+            y += line + if ri + 1 < count { rg } else { 0.0 };
+        }
+        y
+    }
+
+    /// Give a flex or grid item its final height. Containers are laid out again so their content can use it.
+    fn relay_w(&mut self, k: NodeId, cbw: f32, f: &mut Frag, w: f32, h: f32) {
+        let nested = self.dom.is_element(k)
+            && (matches!(self.st.display(k), "flex" | "grid" | "inline-flex" | "inline-grid")
+                || self.dom.nodes[k].children.iter().any(|&c| self.dom.is_element(c) && (self.get(c, "height").ends_with('%') || self.out_of_flow(c))));
+        if nested && self.relays < 3 {
+            self.relays += 1;
+            *f = self.boxed(k, cbw, Want { w: Some(w), h: Some(h), cbh: Some(h), shrink: false }, None);
+            self.relays -= 1;
+        } else {
+            f.grow(h);
+        }
+    }
+
+    fn relay(&mut self, k: NodeId, cbw: f32, f: &mut Frag, h: f32, _align: u8) {
+        let w = f.w;
+        self.relay_w(k, cbw, f, w, h);
+    }
+
+    /// (grow, shrink, basis in pixels)
+    fn flex_of(&self, k: NodeId, base: Option<f32>) -> (f32, f32, Option<f32>) {
+        if !self.dom.is_element(k) {
+            return (0.0, 1.0, None);
+        }
+        let (mut g, mut s, mut b) = (0.0, 1.0, None);
+        let font = self.st.font_px(k);
+        let flex = self.get(k, "flex");
+        match flex {
+            "" | "initial" => {}
+            "none" => (g, s) = (0.0, 0.0),
+            "auto" => (g, s) = (1.0, 1.0),
+            v => {
+                let parts = split_top(v, ' ');
+                let nums: Vec<f32> = parts.iter().filter_map(|p| p.parse().ok()).collect();
+                g = nums.first().copied().unwrap_or(1.0);
+                s = nums.get(1).copied().unwrap_or(1.0);
+                match parts.iter().find(|p| p.parse::<f32>().is_err()) {
+                    Some(p) => b = length::resolve(p, font, base, self.vp),
+                    None => b = nums.get(2).copied().or(Some(0.0)),
+                }
+            }
+        }
+        if let Ok(v) = self.get(k, "flex-grow").parse() {
+            g = v;
+        }
+        if let Ok(v) = self.get(k, "flex-shrink").parse() {
+            s = v;
+        }
+        if let Some(v) = self.len(k, "flex-basis", base) {
+            b = Some(v);
+        }
+        (g, s, b)
+    }
+
+    // ------------------------------------------------------------------ grid
+
+    /// Track list -> (min px, max px or fr). A `fr` track has `.2 > 0`; an auto track has all zero.
+    fn tracks(&self, spec: &str, n: NodeId, w: f32, gap: f32) -> Vec<(f32, f32, f32)> {
+        let font = self.st.font_px(n);
+        let one = |t: &str| -> (f32, f32, f32) {
+            let t = t.trim();
+            let side = |t: &str| -> (f32, f32) {
+                match t.strip_suffix("fr").and_then(|x| x.parse::<f32>().ok()) {
+                    Some(f) => (0.0, f.max(0.001)),
+                    None => (length::resolve(t, font, Some(w), self.vp).unwrap_or(0.0).max(0.0), 0.0),
+                }
+            };
+            if let Some(a) = t.strip_prefix("minmax(").and_then(|a| a.strip_suffix(')')) {
+                let p = split_top(a, ',');
+                if p.len() == 2 {
+                    let (lo, hi) = (side(&p[0]), side(&p[1]));
+                    return (lo.0, hi.0.max(lo.0), hi.1);
+                }
+            }
+            if t.starts_with("fit-content") {
+                return (0.0, 0.0, 0.0);
+            }
+            let s = side(t);
+            (s.0, s.0, s.1)
+        };
+        let mut out = vec![];
+        for part in split_top(spec, ' ') {
+            if part.starts_with('[') {
+                continue;
+            }
+            if let Some(a) = part.strip_prefix("repeat(").and_then(|a| a.strip_suffix(')')) {
+                let Some((count, rest)) = a.split_once(',') else { continue };
+                let inner: Vec<_> = split_top(rest, ' ').iter().filter(|t| !t.starts_with('[')).map(|t| one(t)).collect();
+                let times = match count.trim() {
+                    "auto-fill" | "auto-fit" => {
+                        let each: f32 = inner.iter().map(|t| if t.0 > 0.0 { t.0 } else { t.1 }).sum::<f32>() + gap * inner.len() as f32;
+                        if each > gap { ((w + gap) / each).floor().max(1.0) as usize } else { 1 }
+                    }
+                    c => c.parse().unwrap_or(1),
+                };
+                for _ in 0..times.min(200) {
+                    out.extend(inner.iter().copied());
+                }
+            } else if part != "none" && part != "subgrid" {
+                out.push(one(&part));
+            }
+        }
+        out.truncate(400);
+        out
+    }
+
+    fn grid(&mut self, n: NodeId, kids: &[NodeId], w: f32, fixed_h: Option<f32>, out: &mut Frag) -> f32 {
+        let (rg, cg) = (self.len(n, "row-gap", Some(w)).unwrap_or(0.0), self.len(n, "column-gap", Some(w)).unwrap_or(0.0));
+        let spec = self.get(n, "grid-template-columns").to_string();
+        let mut cols = self.tracks(&spec, n, w, cg);
+        let rows_spec = self.tracks(&self.get(n, "grid-template-rows").to_string(), n, fixed_h.unwrap_or(0.0), rg);
+        // Named areas: name -> (row, column, rows, columns)
+        let mut areas: HashMap<String, (usize, usize, usize, usize)> = HashMap::new();
+        for (r, line) in self.get(n, "grid-template-areas").split(['"', '\'']).filter(|s| !s.trim().is_empty()).enumerate() {
+            for (c, name) in line.split_whitespace().enumerate() {
+                let a = areas.entry(name.to_string()).or_insert((r, c, 1, 1));
+                a.2 = r + 1 - a.0;
+                a.3 = (c + 1).max(a.1 + 1) - a.1;
+                while cols.len() < c + 1 {
+                    cols.push((0.0, 0.0, 0.0));
+                }
+            }
+        }
+        if cols.is_empty() {
+            cols.push((0.0, 0.0, 0.001));
+        }
+        let nc = cols.len();
+        let mut items: Vec<(NodeId, Option<usize>, usize, Option<usize>, usize)> = vec![];
+        for &k in kids {
+            if self.out_of_flow(k) {
+                out.abs.push(Abs { node: k, x: 0.0, y: 0.0, fixed: self.position(k) == "fixed" });
+                continue;
+            }
+            if self.blank(k) {
+                continue;
+            }
+            if !self.dom.is_element(k) {
+                items.push((k, None, 1, None, 1));
+                continue;
+            }
+            let area = self.get(k, "grid-area").to_string();
+            if let Some(&(r, c, rs, cs)) = areas.get(area.trim()) {
+                items.push((k, Some(c), cs, Some(r), rs));
+                continue;
+            }
+            let line = |e: &Self, axis: &str, count: Option<usize>| -> (Option<usize>, usize) {
+                let short = e.get(k, &format!("grid-{axis}"));
+                let (s, t) = short.split_once('/').unwrap_or((short, ""));
+                let s = if s.trim().is_empty() { e.get(k, &format!("grid-{axis}-start")) } else { s }.trim().to_string();
+                let t = if t.trim().is_empty() { e.get(k, &format!("grid-{axis}-end")) } else { t }.trim().to_string();
+                let span = |v: &str| v.strip_prefix("span").and_then(|x| x.trim().parse::<usize>().ok());
+                let at = |v: &str| v.parse::<i32>().ok().and_then(|i| if i > 0 { Some(i as usize - 1) } else { count.map(|c| (c as i32 + 1 + i).max(0) as usize) });
+                match (at(&s), at(&t), span(&s).or(span(&t))) {
+                    (Some(a), Some(b), _) => (Some(a.min(b)), (b.max(a) - a.min(b)).max(1)),
+                    (Some(a), None, sp) => (Some(a), sp.unwrap_or(1)),
+                    (None, Some(b), sp) => (Some(b.saturating_sub(sp.unwrap_or(1))), sp.unwrap_or(1)),
+                    (None, None, sp) => (None, sp.unwrap_or(1)),
+                }
+            };
+            let (c, cs) = line(self, "column", Some(nc));
+            let (r, rs) = line(self, "row", Some(rows_spec.len()));
+            items.push((k, c.map(|c| c.min(nc - 1)), cs.clamp(1, nc), r.map(|r| r.min(500)), rs.clamp(1, 500)));
+        }
+        items.sort_by_key(|i| if self.dom.is_element(i.0) { self.get(i.0, "order").parse::<i32>().unwrap_or(0) } else { 0 });
+        // Placement.
+        let mut taken: Vec<Vec<bool>> = vec![];
+        let free = |taken: &mut Vec<Vec<bool>>, r: usize, c: usize, rs: usize, cs: usize| {
+            while taken.len() < r + rs {
+                taken.push(vec![false; nc]);
+            }
+            c + cs <= nc && (r..r + rs).all(|r| (c..c + cs).all(|c| !taken[r][c]))
+        };
+        let mut placed: Vec<(NodeId, usize, usize, usize, usize)> = vec![];
+        let mut fill = |taken: &mut Vec<Vec<bool>>, k, r: usize, c: usize, rs: usize, cs: usize| {
+            for row in taken.iter_mut().skip(r).take(rs) {
+                for x in row.iter_mut().skip(c).take(cs) {
+                    *x = true;
+                }
+            }
+            placed.push((k, r, c, rs, cs));
+        };
+        for &(k, c, cs, r, rs) in &items {
+            if let (Some(c), Some(r)) = (c, r) {
+                let cs = cs.min(nc - c);
+                free(&mut taken, r, c, rs, cs);
+                fill(&mut taken, k, r, c, rs, cs);
+            }
+        }
+        let (mut cr, mut cc) = (0, 0);
+        for &(k, c, cs, r, rs) in &items {
+            if c.is_some() && r.is_some() {
+                continue;
+            }
+            let cs = c.map_or(cs, |c| cs.min(nc - c));
+            let (mut y, mut x) = (r.unwrap_or(cr), c.unwrap_or(if r.is_some() { 0 } else { cc }));
+            if let (Some(c), None) = (c, r) {
+                if c < cc {
+                    y += 1;
+                }
+            }
+            for _ in 0..20000 {
+                if free(&mut taken, y, x, rs, cs) {
+                    break;
+                }
+                x = if c.is_some() { nc } else { x + 1 };
+                if x + cs > nc {
+                    y += 1;
+                    x = c.unwrap_or(0);
+                }
+            }
+            if x + cs > nc {
+                continue;
+            }
+            fill(&mut taken, k, y, x, rs, cs);
+            if r.is_none() {
+                (cr, cc) = (y, x + cs);
+                if cc >= nc {
+                    (cr, cc) = (y + 1, 0);
+                }
+            }
+        }
+        // Column widths: fixed, then auto by content, then fr share what is left.
+        let total_gap = cg * (nc as f32 - 1.0);
+        let mut width: Vec<f32> = cols.iter().map(|c| if c.2 > 0.0 { c.0 } else { c.1 }).collect();
+        let mut grow: Vec<f32> = vec![0.0; nc];
+        for (i, c) in cols.iter().enumerate() {
+            if c.2 > 0.0 || c.1 > 0.0 {
+                continue;
+            }
+            let (mut lo, mut hi) = (0.0f32, 0.0f32);
+            for p in placed.iter().filter(|p| p.2 == i && p.4 == 1) {
+                let (a, b) = self.intrinsic(p.0);
+                (lo, hi) = (lo.max(a), hi.max(b));
+            }
+            width[i] = lo;
+            grow[i] = hi - lo;
+        }
+        let mut left = w - total_gap - width.iter().sum::<f32>();
+        let want: f32 = grow.iter().sum();
+        if want > 0.0 && left > 0.0 {
+            let k = (left / want).min(1.0);
+            for i in 0..nc {
+                width[i] += grow[i] * k;
+            }
+            left -= want * k;
+        }
+        let fr: f32 = cols.iter().map(|c| c.2).sum();
+        if fr > 0.0 {
+            let mut lows: Vec<f32> = vec![0.0; nc];
+            for (i, c) in cols.iter().enumerate().filter(|(_, c)| c.2 > 0.0) {
+                lows[i] = c.0;
+                if !spec.contains("minmax(0") {
+                    for p in placed.iter().filter(|p| p.2 == i && p.4 == 1) {
+                        lows[i] = lows[i].max(self.intrinsic(p.0).0);
+                    }
+                }
+            }
+            let mut space = left + cols.iter().enumerate().filter(|(_, c)| c.2 > 0.0).map(|(i, _)| width[i]).sum::<f32>();
+            let mut open: Vec<usize> = (0..nc).filter(|&i| cols[i].2 > 0.0).collect();
+            loop {
+                let sum: f32 = open.iter().map(|&i| cols[i].2).sum();
+                let share = (space / sum.max(0.0001)).max(0.0);
+                let tight: Vec<usize> = open.iter().copied().filter(|&i| lows[i] > share * cols[i].2 + 0.01).collect();
+                if tight.is_empty() {
+                    for &i in &open {
+                        width[i] = share * cols[i].2;
+                    }
+                    break;
+                }
+                for i in tight {
+                    width[i] = lows[i];
+                    space -= lows[i];
+                    open.retain(|&o| o != i);
+                }
+                if open.is_empty() {
+                    break;
+                }
+            }
+        } else if left > 0.0 && !matches!(self.get(n, "justify-content"), "center" | "start" | "end" | "space-between") {
+            let autos: Vec<usize> = (0..nc).filter(|&i| cols[i].1 == 0.0).collect();
+            for &i in &autos {
+                width[i] += left / autos.len() as f32;
+            }
+        }
+        let used = width.iter().sum::<f32>() + total_gap;
+        let shift = match self.get(n, "justify-content") {
+            "center" => ((w - used) / 2.0).max(0.0),
+            "end" | "flex-end" => (w - used).max(0.0),
+            _ => 0.0,
+        };
+        let mut xs = vec![shift];
+        for cw in &width {
+            xs.push(xs.last().unwrap() + cw + cg);
+        }
+        let ji = self.get(n, "justify-items").to_string();
+        let ai = self.get(n, "align-items").to_string();
+        let nr = placed.iter().map(|p| p.1 + p.3).max().unwrap_or(0).max(rows_spec.len());
+        let auto_row = self.tracks(&self.get(n, "grid-auto-rows").to_string(), n, 0.0, 0.0);
+        let mut heights: Vec<f32> = (0..nr).map(|r| rows_spec.get(r).or(auto_row.first()).map_or(0.0, |t| t.0.max(t.1))).collect();
+        let mut frags: Vec<(usize, usize, usize, usize, NodeId, Frag, String)> = vec![];
+        for (k, r, c, rs, cs) in placed {
+            let cell = xs[c + cs] - cg - xs[c];
+            let own = if self.dom.is_element(k) { self.get(k, "justify-self") } else { "" };
+            let j = if own.is_empty() || own == "auto" { ji.clone() } else { own.to_string() };
+            let shrink = matches!(j.as_str(), "center" | "start" | "end" | "flex-start" | "flex-end" | "left" | "right");
+            let f = self.boxed(k, cell, Want { shrink, ..Want::default() }, None);
+            if rs == 1 {
+                heights[r] = heights[r].max(f.h + f.margin(0) + f.margin(2));
+            }
+            frags.push((r, c, rs, cs, k, f, j));
+        }
+        for (r, _, rs, _, _, f, _) in &frags {
+            let have: f32 = heights[*r..r + rs].iter().sum::<f32>() + rg * (*rs as f32 - 1.0);
+            let need = f.h + f.margin(0) + f.margin(2) - have;
+            if *rs > 1 && need > 0.0 {
+                for h in &mut heights[*r..r + rs] {
+                    *h += need / *rs as f32;
+                }
+            }
+        }
+        if let Some(h) = fixed_h {
+            let free = h - heights.iter().sum::<f32>() - rg * (nr as f32 - 1.0).max(0.0);
+            let grow: Vec<usize> = (0..nr).filter(|&r| rows_spec.get(r).map_or(true, |t| t.2 > 0.0 || t.1 == 0.0)).collect();
+            if free > 0.0 && !grow.is_empty() && !matches!(self.get(n, "align-content"), "center" | "start") {
+                for &r in &grow {
+                    heights[r] += free / grow.len() as f32;
+                }
+            }
+        }
+        let mut ys = vec![0.0];
+        for h in &heights {
+            ys.push(ys.last().unwrap() + h + rg);
+        }
+        for (r, c, rs, cs, k, mut f, j) in frags {
+            let (cw, ch) = (xs[c + cs] - cg - xs[c], ys[r + rs] - rg - ys[r]);
+            let own = if self.dom.is_element(k) { self.get(k, "align-self") } else { "" };
+            let a = if own.is_empty() || own == "auto" { ai.clone() } else { own.to_string() };
+            let room = ch - f.h - f.margin(0) - f.margin(2);
+            let stretch = !matches!(a.as_str(), "center" | "start" | "end" | "flex-start" | "flex-end" | "baseline");
+            if stretch && room > 0.5 && self.dom.is_element(k) && matches!(self.get(k, "height"), "" | "auto") && !self.replaced(k) {
+                let (h, fw) = (f.h + room, f.w);
+                self.relay_w(k, cw, &mut f, fw, h);
+            }
+            let (rx, ry) = (cw - f.w - f.margin(1) - f.margin(3), ch - f.h - f.margin(0) - f.margin(2));
+            let x = match (f.m[3], f.m[1]) {
+                (None, None) => rx / 2.0,
+                (None, _) => rx,
+                (Some(l), _) => l + match j.as_str() { "center" => rx / 2.0, "end" | "flex-end" | "right" => rx, _ => 0.0 },
+            };
+            let y = f.margin(0) + match a.as_str() { "center" => ry / 2.0, "end" | "flex-end" => ry, _ => 0.0 };
+            out.take(f, xs[c] + x, ys[r] + y);
+        }
+        (ys.last().unwrap() - if nr > 0 { rg } else { 0.0 }).max(0.0)
+    }
+
+    // ------------------------------------------------------------------ tables
+
+    /// Every cell with its row, column, column span and row span.
+    fn table_cells(&self, n: NodeId) -> Vec<(NodeId, usize, usize, usize, usize)> {
+        let mut rows = vec![];
+        self.table_rows(n, &mut rows, 0);
+        let mut out = vec![];
+        let mut busy: HashMap<(usize, usize), ()> = HashMap::new();
+        for (r, row) in rows.iter().enumerate() {
+            let mut c = 0;
+            for &cell in self.dom.nodes[*row].children.iter().filter(|&&c| self.dom.is_element(c) && self.st.display(c) != "none") {
+                while busy.contains_key(&(r, c)) {
+                    c += 1;
+                }
+                let span = |a: &str, max: usize| self.dom.attr(cell, a).and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1, max);
+                let (cs, rs) = (span("colspan", 100), span("rowspan", 1000).min(rows.len() - r));
+                for y in r..r + rs {
+                    for x in c..c + cs {
+                        busy.insert((y, x), ());
+                    }
+                }
+                out.push((cell, r, c, cs, rs));
+                c += cs;
+            }
+        }
+        out
+    }
+
+    fn table_rows(&self, n: NodeId, rows: &mut Vec<NodeId>, depth: u8) {
+        for &c in &self.dom.nodes[n].children {
+            if !self.dom.is_element(c) {
+                continue;
+            }
+            match self.st.display(c) {
+                "table-row" => rows.push(c),
+                "none" | "table-cell" | "table" => {}
+                _ if depth < 4 && self.dom.tag(c) != Some("caption") => self.table_rows(c, rows, depth + 1),
+                _ => {}
+            }
+        }
+    }
+
+    /// (min, max, fixed) per column.
+    fn table_columns(&mut self, cells: &[(NodeId, usize, usize, usize, usize)]) -> Vec<(f32, f32, bool)> {
+        let count = cells.iter().map(|c| c.2 + c.3).max().unwrap_or(0);
+        let mut cols = vec![(0.0f32, 0.0f32, false); count];
+        for wide in [false, true] {
+            for &(k, _, c, cs, _) in cells.iter().filter(|c| (c.3 > 1) == wide) {
+                let (lo, hi) = self.intrinsic(k);
+                if !wide {
+                    cols[c] = (cols[c].0.max(lo), cols[c].1.max(hi), cols[c].2 || self.len(k, "width", None).is_some());
+                } else {
+                    let (a, b) = cols[c..c + cs].iter().fold((0.0, 0.0), |s, x| (s.0 + x.0, s.1 + x.1));
+                    for x in &mut cols[c..c + cs] {
+                        x.0 += ((lo - a) / cs as f32).max(0.0);
+                        x.1 += ((hi - b) / cs as f32).max(0.0);
+                    }
+                }
+            }
+        }
+        cols
+    }
+
+    fn table(&mut self, n: NodeId, w: f32, out: &mut Frag) -> f32 {
+        let cells = self.table_cells(n);
+        let cols = self.table_columns(&cells);
+        let sp = if self.get(n, "border-collapse") == "collapse" { 0.0 } else { self.len(n, "border-spacing", None).unwrap_or(0.0) };
+        let mut y = 0.0;
+        for c in self.children(n) {
+            if self.dom.tag(c) == Some("caption") {
+                let f = self.boxed(c, w, Want::default(), None);
+                y += f.h;
+                out.take(f, 0.0, y);
+                y = out.items.last().map_or(y, |i| (i.r.y + i.r.h).max(y)) + 4.0;
+            }
+        }
+        if cols.is_empty() {
+            return y;
+        }
+        let space = (w - sp * (cols.len() as f32 + 1.0)).max(0.0);
+        // Percentage widths first, then content decides.
+        let mut width: Vec<f32> = cols.iter().map(|c| c.0).collect();
+        let mut pct = vec![false; cols.len()];
+        for &(k, _, c, cs, _) in &cells {
+            if cs == 1 && self.get(k, "width").ends_with('%') {
+                if let Some(v) = self.len(k, "width", Some(space)) {
+                    width[c] = width[c].max(v);
+                    pct[c] = true;
+                }
+            }
+        }
+        let mut left = space - width.iter().sum::<f32>();
+        let want: Vec<f32> = cols.iter().zip(&width).zip(&pct).map(|((c, w), p)| if *p { 0.0 } else { (c.1 - w).max(0.0) }).collect();
+        let sum: f32 = want.iter().sum();
+        if left > 0.0 && sum > 0.0 {
+            let k = (left / sum).min(1.0);
+            for (w, x) in width.iter_mut().zip(&want) {
+                *w += x * k;
+            }
+            left -= sum * k;
+        }
+        if left > 0.5 {
+            let loose: Vec<usize> = (0..cols.len()).filter(|&i| !cols[i].2 && !pct[i]).collect();
+            let who = if loose.is_empty() { (0..cols.len()).collect() } else { loose };
+            let total: f32 = who.iter().map(|&i| cols[i].1.max(1.0)).sum();
+            for i in who {
+                width[i] += left * cols[i].1.max(1.0) / total;
+            }
+        }
+        let mut xs = vec![sp];
+        for cw in &width {
+            xs.push(xs.last().unwrap() + cw + sp);
+        }
+        let nr = cells.iter().map(|c| c.1 + c.4).max().unwrap_or(0);
+        let mut heights = vec![0.0f32; nr];
+        let mut frags = vec![];
+        let mut rows = vec![];
+        self.table_rows(n, &mut rows, 0);
+        for (r, &row) in rows.iter().enumerate() {
+            if r < nr {
+                heights[r] = self.len(row, "height", None).unwrap_or(0.0);
+            }
+        }
+        for (k, r, c, cs, rs) in cells {
+            let f = self.boxed(k, w, Want { w: Some((xs[c + cs] - sp - xs[c]).max(0.0)), ..Want::default() }, None);
+            if rs == 1 {
+                heights[r] = heights[r].max(f.h);
+            }
+            frags.push((k, r, c, rs, f));
+        }
+        for (_, r, _, rs, f) in &frags {
+            let have = heights[*r..r + rs].iter().sum::<f32>() + sp * (*rs as f32 - 1.0);
+            if *rs > 1 && f.h > have {
+                heights[r + rs - 1] += f.h - have;
+            }
+        }
+        let mut ys = vec![y + sp];
+        for h in &heights {
+            ys.push(ys.last().unwrap() + h + sp);
+        }
+        for (r, &row) in rows.iter().enumerate().take(nr) {
+            if let Some(color) = self.color(row, "background-color").filter(|c| c.3 > 0) {
+                out.items.push(Item { r: Rect::new(sp, ys[r], w - 2.0 * sp, heights[r]), clip: None, paint: Paint::Rect { color, radius: 0.0 } });
+            }
+            if let Some(id) = self.dom.attr(row, "id") {
+                out.anchors.push((id.to_string(), ys[r]));
+            }
+        }
+        for (k, r, c, rs, mut f) in frags {
+            let h = ys[r + rs] - sp - ys[r];
+            let room = h - f.h;
+            if room > 0.0 {
+                f.grow(h);
+                let dy = match self.get(k, "vertical-align") {
+                    "top" | "baseline" => 0.0,
+                    "bottom" => room,
+                    _ => room / 2.0,
+                };
+                let own = f.own;
+                for i in &mut f.items[own..] {
+                    i.r.y += dy;
+                    if let Some(c) = &mut i.clip {
+                        c.y += dy;
+                    }
+                }
+                for l in &mut f.links {
+                    l.r.y += dy;
+                }
+            }
+            out.take(f, xs[c], ys[r]);
+        }
+        *ys.last().unwrap()
+    }
+}
+
+/// `src`, or the first address of `srcset` or a lazy-loading attribute when `src` is missing or a placeholder.
+pub fn image_source(dom: &Dom, n: NodeId) -> Option<String> {
+    let src = dom.attr(n, "src").map(str::trim).filter(|s| !s.is_empty() && !s.starts_with("data:image/svg"));
+    let lazy = ["data-src", "data-lazy-src", "data-original"].iter().find_map(|a| dom.attr(n, a)).filter(|s| !s.trim().is_empty());
+    let set = || dom.attr(n, "srcset").and_then(|s| s.split(',').next()).and_then(|s| s.split_whitespace().next());
+    match src {
+        Some(s) if !s.starts_with("data:") || lazy.is_none() => Some(s.to_string()),
+        _ => lazy.or_else(set).map(str::to_string),
+    }
+}
+
+/// `url("x")` -> `x`
+pub fn css_url(v: &str) -> Option<String> {
+    let inner = v.trim().strip_prefix("url(")?.strip_suffix(')')?;
+    Some(inner.trim().trim_matches(['"', '\'']).to_string()).filter(|s| !s.is_empty())
+}
+
+fn clipped_away(clip: &str) -> bool {
+    let Some(inner) = clip.trim().strip_prefix("rect(") else { return false };
+    inner.trim_end_matches(')').split([',', ' ']).filter(|p| !p.is_empty()).all(|p| matches!(p.trim_end_matches("px"), "0" | "1"))
+}
+
+/// First and last colour stop, and whether the gradient runs left to right.
+fn gradient(v: &str) -> Option<(Rgba, Rgba, bool)> {
+    let v = v.trim();
+    let inner = v.strip_suffix(')')?;
+    let (name, args) = inner.split_once('(')?;
+    if !name.ends_with("gradient") {
+        return None;
+    }
+    let parts = split_top(args, ',');
+    let stops: Vec<Rgba> = parts.iter().filter_map(|p| split_top(p, ' ').first().and_then(|c| color::parse(c))).collect();
+    let dir = parts.first().map(String::as_str).unwrap_or("");
+    let deg = dir.strip_suffix("deg").and_then(|d| d.trim().parse::<f32>().ok()).map(|d| d.rem_euclid(360.0));
+    let across = dir.contains("left") || dir.contains("right") || deg.map_or(false, |d| (46.0..135.0).contains(&d) || (226.0..315.0).contains(&d));
+    let back = dir == "to top" || dir.starts_with("to left") || deg.map_or(false, |d| (226.0..315.0).contains(&d) || !(46.0..315.0).contains(&d));
+    let (a, b) = (*stops.first()?, *stops.last()?);
+    Some(if back { (b, a, across) } else { (a, b, across) })
+}
+
+/// Two margins that touch become one.
+fn collapse(a: f32, b: f32) -> f32 {
+    if a >= 0.0 && b >= 0.0 {
+        a.max(b)
+    } else if a < 0.0 && b < 0.0 {
+        a.min(b)
+    } else {
+        a + b
+    }
+}
+
+/// `justify-content`: (space before the first item, extra space between items)
+fn spread(how: &str, free: f32, count: usize) -> (f32, f32) {
+    let n = count as f32;
+    let f = free.max(0.0);
+    match how.trim_start_matches("safe ") {
+        "center" => (free.max(-1e5) / 2.0 * (free > 0.0) as u32 as f32, 0.0),
+        "flex-end" | "end" | "right" => (f, 0.0),
+        "space-between" if count > 1 => (0.0, f / (n - 1.0)),
+        "space-around" => (f / n / 2.0, f / n),
+        "space-evenly" => (f / (n + 1.0), f / (n + 1.0)),
+        _ => (0.0, 0.0),
+    }
+}
+
+fn roman(n: i32) -> String {
+    let mut n = n.clamp(0, 3999);
+    let mut s = String::new();
+    for (v, r) in [(1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")] {
+        while n >= v {
+            s.push_str(r);
+            n -= v;
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{html, style};
+
+    /// Every character is half its font size wide; a line of text is exactly as tall as its font size.
+    struct Fake;
+    impl Metrics for Fake {
+        fn width(&mut self, t: &str, f: &Font) -> f32 {
+            t.chars().count() as f32 * f.size10 as f32 / 20.0
+        }
+        fn vertical(&mut self, f: &Font) -> (f32, f32) {
+            (f.size10 as f32 * 0.08, f.size10 as f32 * 0.02)
+        }
+        fn image(&self, src: &str) -> Option<(f32, f32)> {
+            (src == "a.png").then_some((200.0, 100.0))
+        }
+    }
+
+    fn page(body: &str, w: f32) -> Page {
+        let dom = html::parse(&format!("<style>body{{margin:0;line-height:1;font-size:10px}}p{{margin:10px 0}}</style><body>{body}</body>"));
+        let vp = Viewport { width: w, height: 600.0 };
+        let st = style::compute(&dom, &style::inline_sheets(&dom), vp);
+        layout(&dom, &st, vp, &mut Fake)
+    }
+    fn text<'a>(p: &'a Page, t: &str) -> &'a Item {
+        p.items.iter().find(|i| matches!(&i.paint, Paint::Text { text, .. } if text == t)).unwrap_or_else(|| panic!("no text {t:?} in {:#?}", p.items))
+    }
+    fn boxes(p: &Page) -> Vec<Rect> {
+        p.items.iter().filter(|i| matches!(i.paint, Paint::Rect { .. })).map(|i| i.r).collect()
+    }
+
+    #[test]
+    fn text_wraps_and_margins_collapse() {
+        let p = page("<p>aaaa bbbb cccc</p><p>dd</p>", 50.0);
+        assert_eq!(text(&p, "aaaa bbbb").r, Rect::new(0.0, 10.0, 45.0, 10.0));
+        assert_eq!(text(&p, "cccc").r.y, 20.0);
+        assert_eq!(text(&p, "dd").r.y, 40.0);
+        assert_eq!(p.height, 60.0);
+    }
+
+    #[test]
+    fn padding_border_box_and_auto_margins() {
+        let p = page("<div style='width:100px;padding:10px;background:red;margin:0 auto'>x</div><div style='width:100px;padding:10px;box-sizing:border-box;background:blue'>y</div>", 300.0);
+        assert_eq!(boxes(&p), vec![Rect::new(90.0, 0.0, 120.0, 30.0), Rect::new(0.0, 30.0, 100.0, 30.0)]);
+    }
+
+    #[test]
+    fn flex_grows_shrinks_and_centres() {
+        let p = page("<div style='display:flex;gap:10px'><i style='flex:1;background:red'>a</i><i style='flex:3;background:red'>b</i></div>", 410.0);
+        assert_eq!(boxes(&p), vec![Rect::new(0.0, 0.0, 100.0, 10.0), Rect::new(110.0, 0.0, 300.0, 10.0)]);
+        let p = page("<div style='display:flex;justify-content:center;align-items:center;height:50px'><b style='width:20px;height:10px;background:red'></b></div>", 100.0);
+        assert_eq!(boxes(&p), vec![Rect::new(40.0, 20.0, 20.0, 10.0)]);
+        let p = page("<div style='display:flex;flex-wrap:wrap'><b style='width:60px;height:10px;background:red'></b><b style='width:60px;height:10px;background:red'></b></div>", 100.0);
+        assert_eq!(boxes(&p)[1], Rect::new(0.0, 10.0, 60.0, 10.0));
+    }
+
+    #[test]
+    fn grid_tracks_and_spans() {
+        let p = page("<div style='display:grid;grid-template-columns:100px repeat(2,1fr);gap:10px'><b style='background:red'>a</b><b style='background:red'>b</b><b style='background:red'>c</b><b style='background:red;grid-column:1/-1'>d</b></div>", 320.0);
+        assert_eq!(boxes(&p), vec![Rect::new(0.0, 0.0, 100.0, 10.0), Rect::new(110.0, 0.0, 100.0, 10.0), Rect::new(220.0, 0.0, 100.0, 10.0), Rect::new(0.0, 20.0, 320.0, 10.0)]);
+        let p = page("<div style='display:grid;grid-template-columns:repeat(auto-fill,minmax(90px,1fr))'><b style='background:red'>a</b><b style='background:red'>b</b></div>", 200.0);
+        assert_eq!(boxes(&p)[1].x, 100.0);
+    }
+
+    #[test]
+    fn floats_push_lines_and_are_cleared() {
+        let p = page("<div style='float:left;width:30px;height:15px;background:red'></div>aaaa bbbb<div style='clear:both'>cc</div>", 60.0);
+        assert_eq!(text(&p, "aaaa").r.x, 30.0);
+        assert_eq!(text(&p, "bbbb").r, Rect::new(30.0, 10.0, 20.0, 10.0));
+        assert_eq!(text(&p, "cc").r.y, 20.0);
+    }
+
+    #[test]
+    fn positioned_boxes_and_clipping() {
+        let p = page("<div style='position:relative;width:100px;height:50px;overflow:hidden'><b style='position:absolute;right:0;bottom:0;width:10px;height:10px;background:red'></b><b style='position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:20px;height:20px;background:blue'></b></div>", 200.0);
+        assert_eq!(boxes(&p), vec![Rect::new(90.0, 40.0, 10.0, 10.0), Rect::new(40.0, 15.0, 20.0, 20.0)]);
+        assert_eq!(p.items[0].clip, Some(Rect::new(0.0, 0.0, 100.0, 50.0)));
+    }
+
+    #[test]
+    fn tables_share_columns() {
+        let p = page("<table cellspacing=0 cellpadding=0><tr><td>aaaaaaaaaa<td>b<tr><td>c<td>dd</table>", 200.0);
+        let (b, d) = (text(&p, "b").r.x, text(&p, "dd").r.x);
+        assert!(b == d && (b - 50.0).abs() < 0.1, "{b} {d}");
+        assert_eq!(text(&p, "dd").r.y, 10.0);
+    }
+
+    #[test]
+    fn images_links_and_anchors() {
+        let p = page("<a href='/x'><img src='a.png' style='max-width:100%'></a><h2 id=here style='margin:0'>t</h2>", 100.0);
+        let img = p.items.iter().find(|i| matches!(i.paint, Paint::Image { .. })).unwrap();
+        assert_eq!(img.r, Rect::new(0.0, 0.0, 100.0, 50.0));
+        assert!(p.links.iter().any(|l| l.href == "/x" && l.r.contains(50.0, 25.0)));
+        assert_eq!(p.anchors.iter().find(|a| a.0 == "here").unwrap().1, 50.0);
+    }
+
+    #[test]
+    fn broken_markup_does_not_panic() {
+        for s in ["<div style='display:grid;grid-column:0/0;grid-template-columns:repeat(0,1fr)'><b style='grid-column:-9/span 40;grid-row:9999'>x", "<table><tr><td colspan=0 rowspan=99999>x", "<div style='display:flex;flex:NaN 1e99 inf'><p style='width:calc(1px/0);flex:1e30'>x", "<ul><li><li style='float:right;width:-5px'>", "<img src='' width=-1 height=0>"] {
+            page(s, 50.0);
+            page(s, 0.0);
+        }
+        page(&"<div>".repeat(3000), 50.0);
+    }
+}

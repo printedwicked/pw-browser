@@ -7,18 +7,38 @@
 use crate::css::{self, Combinator, Compound, Pseudo, Selector, Stylesheet, Viewport};
 use crate::dom::{Dom, NodeData, NodeId};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 pub type Style = HashMap<String, String>;
 
 /// The browser's own stylesheet: what bare HTML looks like.
 pub const UA_CSS: &str = "
-head, script, style, title, meta, link, template, noscript, base, datalist, [hidden] { display: none }
-html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, li, dl, dt, dd, header, footer, main, section, nav, article, aside, figure,
-figcaption, form, fieldset, blockquote, pre, address, hr, table, details, summary, dialog { display: block }
+head, script, style, title, meta, link, template, base, datalist, [hidden] { display: none }
+html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, dl, dt, dd, center, header, footer, main, section, nav, article, aside, figure,
+figcaption, form, fieldset, blockquote, pre, address, hr, details, summary, legend, menu { display: block }
+dialog, area, param, source, track, audio { display: none }
+dialog[open] { display: block }
+li { display: list-item }
+table { display: table; border-spacing: 2px }
+tr { display: table-row }
+thead, tbody, tfoot { display: table-row-group }
+td, th { display: table-cell; padding: 1px }
+th, center { text-align: center }
+caption { display: block; text-align: center }
+col, colgroup { display: none }
+button, input, select, textarea { display: inline-block; font-size: 13.33px; font-weight: normal; line-height: normal; text-align: left; letter-spacing: normal; text-transform: none; color: #000 }
+button { padding: 2px 8px; background-color: #efefef; border: 1px solid #767676; border-radius: 3px; text-align: center }
+mark { background-color: #ff0 }
+sup { vertical-align: super; font-size: .75em }
+sub { vertical-align: sub; font-size: .75em }
+s, del, strike { text-decoration: line-through }
+u, ins { text-decoration: underline }
 body { margin: 8px }
 p, dl, blockquote, figure, pre { margin-top: 1em; margin-bottom: 1em }
-ul, ol { margin-top: 1em; margin-bottom: 1em; padding-left: 40px }
+ol { list-style-type: decimal }
+ul, ol, menu { margin-top: 1em; margin-bottom: 1em; padding-left: 40px }
 blockquote, figure { margin-left: 40px; margin-right: 40px }
+li ul, li ol { margin-top: 0; margin-bottom: 0 }
 dd { margin-left: 40px }
 h1 { font-size: 2em; margin-top: .67em; margin-bottom: .67em; font-weight: bold }
 h2 { font-size: 1.5em; margin-top: .83em; margin-bottom: .83em; font-weight: bold }
@@ -28,7 +48,7 @@ h5 { font-size: .83em; margin-top: 1.67em; margin-bottom: 1.67em; font-weight: b
 h6 { font-size: .67em; margin-top: 2.33em; margin-bottom: 2.33em; font-weight: bold }
 b, strong, th { font-weight: bold }
 i, em, cite, var, address { font-style: italic }
-a { color: #0000ee; text-decoration: underline }
+a[href] { color: #0000ee; text-decoration: underline; cursor: pointer }
 small { font-size: .83em }
 pre, code, kbd, samp { font-family: monospace }
 pre { white-space: pre }
@@ -63,75 +83,197 @@ pub fn inline_sheets(dom: &Dom) -> String {
     dom.find_tag("style").into_iter().map(|n| dom.text_content(n)).collect::<Vec<_>>().join("\n")
 }
 
+thread_local!(static VIEWPORT: std::cell::Cell<Viewport> = const { std::cell::Cell::new(Viewport { width: 1280.0, height: 800.0 }) });
+
 pub fn compute(dom: &Dom, author_css: &str, viewport: Viewport) -> Styles {
+    VIEWPORT.with(|c| c.set(viewport));
     let ua = css::parse(UA_CSS, viewport);
     let author = css::parse(author_css, viewport);
+    let index = [Index::new(&ua), Index::new(&author)];
     let mut by_node: Vec<Style> = vec![Style::new(); dom.nodes.len()];
+    let mut vars: Vec<Rc<Style>> = vec![Rc::new(Style::new()); dom.nodes.len()];
     // Parents always have a smaller index than their children, so one forward pass is enough.
     for id in 0..dom.nodes.len() {
         if !dom.is_element(id) {
             continue;
         }
         let parent = dom.nodes[id].parent.filter(|&p| dom.is_element(p));
-        by_node[id] = compute_one(dom, id, parent.map(|p| &by_node[p]), &ua, &author);
+        let inherited = parent.map_or_else(|| Rc::new(Style::new()), |p| vars[p].clone());
+        let (style, own) = compute_one(dom, id, parent.map(|p| &by_node[p]), inherited, &index);
+        by_node[id] = style;
+        vars[id] = own;
     }
     Styles { by_node }
 }
 
-fn compute_one(dom: &Dom, id: NodeId, parent: Option<&Style>, ua: &Stylesheet, author: &Stylesheet) -> Style {
-    // (important, origin, specificity, source order, name, value)
-    let mut found: Vec<(bool, u8, (u32, u32, u32), usize, &str, &str)> = vec![];
-    let mut order = 0;
-    for (origin, sheet) in [(0u8, ua), (1u8, author)] {
-        for rule in &sheet.rules {
-            order += 1;
-            let best = rule.selectors.iter().filter(|s| matches(dom, id, s)).map(Selector::specificity).max();
-            if let Some(spec) = best {
-                for d in &rule.declarations {
-                    found.push((d.important, origin, spec, order, &d.name, &d.value));
+/// A sheet's selectors filed under the most telling part of their subject, so an element is only tested against
+/// rules that could match it.
+struct Index<'a> {
+    sheet: &'a Stylesheet,
+    ids: HashMap<&'a str, Vec<(usize, usize)>>,
+    classes: HashMap<&'a str, Vec<(usize, usize)>>,
+    tags: HashMap<&'a str, Vec<(usize, usize)>>,
+    any: Vec<(usize, usize)>,
+}
+
+impl<'a> Index<'a> {
+    fn new(sheet: &'a Stylesheet) -> Self {
+        let mut ix = Index { sheet, ids: HashMap::new(), classes: HashMap::new(), tags: HashMap::new(), any: vec![] };
+        for (r, rule) in sheet.rules.iter().enumerate() {
+            for (k, sel) in rule.selectors.iter().enumerate() {
+                let c = &sel.subject;
+                match (&c.id, c.classes.first(), &c.tag) {
+                    (Some(id), _, _) => ix.ids.entry(id).or_default().push((r, k)),
+                    (_, Some(cl), _) => ix.classes.entry(cl).or_default().push((r, k)),
+                    (_, _, Some(t)) => ix.tags.entry(t).or_default().push((r, k)),
+                    _ => ix.any.push((r, k)),
                 }
             }
         }
+        ix
+    }
+
+    /// Matching rules with the specificity of their best selector.
+    fn matching(&self, dom: &Dom, id: NodeId) -> Vec<(usize, (u32, u32, u32))> {
+        let mut best: HashMap<usize, (u32, u32, u32)> = HashMap::new();
+        let mut test = |list: &[(usize, usize)]| {
+            for &(r, k) in list {
+                let sel = &self.sheet.rules[r].selectors[k];
+                if matches(dom, id, sel) {
+                    let sp = sel.specificity();
+                    let e = best.entry(r).or_insert(sp);
+                    *e = (*e).max(sp);
+                }
+            }
+        };
+        test(&self.any);
+        if let Some(l) = dom.tag(id).and_then(|t| self.tags.get(t)) {
+            test(l);
+        }
+        if let Some(l) = dom.attr(id, "id").and_then(|t| self.ids.get(t)) {
+            test(l);
+        }
+        for c in dom.attr(id, "class").unwrap_or("").split_ascii_whitespace() {
+            if let Some(l) = self.classes.get(c) {
+                test(l);
+            }
+        }
+        best.into_iter().collect()
+    }
+}
+
+/// Old HTML attributes that style an element (`bgcolor`, `width`, `align` ...), as declarations.
+fn attribute_hints(dom: &Dom, id: NodeId) -> Vec<(&'static str, String)> {
+    let mut out = vec![];
+    let tag = dom.tag(id).unwrap_or("");
+    let size = |v: &str| if v.trim().ends_with('%') { v.trim().to_string() } else { format!("{}px", v.trim().trim_end_matches("px")) };
+    let get = |n: &str| dom.attr(id, n).filter(|v| !v.trim().is_empty());
+    if let Some(v) = get("bgcolor") {
+        out.push(("background-color", v.to_string()));
+    }
+    if matches!(tag, "table" | "td" | "th" | "img" | "iframe" | "video" | "canvas" | "hr" | "svg") {
+        if let Some(v) = get("width") {
+            out.push(("width", size(v)));
+        }
+        if let Some(v) = get("height") {
+            if tag != "table" {
+                out.push(("height", size(v)));
+            }
+        }
+    }
+    if let Some(v) = get("align") {
+        match (tag, v.to_ascii_lowercase().as_str()) {
+            ("img" | "table", s @ ("left" | "right")) => out.push(("float", s.to_string())),
+            ("table", "center") => out.extend([("margin-left", "auto".into()), ("margin-right", "auto".into())]),
+            ("img", _) => {}
+            (_, s) => out.push(("text-align", s.to_string())),
+        }
+    }
+    if tag == "font" {
+        if let Some(v) = get("color") {
+            out.push(("color", v.to_string()));
+        }
+    }
+    if tag == "table" {
+        if let Some(v) = get("cellspacing") {
+            out.push(("border-spacing", size(v)));
+        }
+    }
+    if matches!(tag, "td" | "th") {
+        let mut cur = dom.nodes[id].parent;
+        while let Some(p) = cur {
+            if dom.tag(p) == Some("table") {
+                if let Some(v) = dom.attr(p, "cellpadding") {
+                    out.push(("padding", size(v)));
+                }
+                break;
+            }
+            cur = dom.nodes[p].parent;
+        }
+    }
+    if let Some(v) = get("valign") {
+        out.push(("vertical-align", v.to_ascii_lowercase()));
+    }
+    if tag == "ol" {
+        if let Some(t) = get("type") {
+            out.push(("list-style-type", match t { "a" => "lower-alpha", "A" => "upper-alpha", "i" => "lower-roman", "I" => "upper-roman", _ => "decimal" }.into()));
+        }
+    }
+    out
+}
+
+fn compute_one(dom: &Dom, id: NodeId, parent: Option<&Style>, mut vars: Rc<Style>, index: &[Index; 2]) -> (Style, Rc<Style>) {
+    // (important, origin, specificity, source order, name, value)
+    let mut found: Vec<(bool, u8, (u32, u32, u32), usize, &str, &str)> = vec![];
+    for (origin, ix) in index.iter().enumerate() {
+        for (r, spec) in ix.matching(dom, id) {
+            for (k, d) in ix.sheet.rules[r].declarations.iter().enumerate() {
+                found.push((d.important, origin as u8 * 2, spec, (r + 1) * 4096 + k.min(4095), &d.name, &d.value));
+            }
+        }
+    }
+    let hints = attribute_hints(dom, id);
+    for (k, (name, value)) in hints.iter().enumerate() {
+        found.push((false, 1, (0, 0, 0), k, name, value));
     }
     let inline = dom.attr(id, "style").map(css::parse_declarations).unwrap_or_default();
-    for d in &inline {
-        order += 1;
-        found.push((d.important, 2, (0, 0, 0), order, &d.name, &d.value));
+    for (k, d) in inline.iter().enumerate() {
+        found.push((d.important, 3, (0, 0, 0), k, &d.name, &d.value));
     }
     found.sort_by_key(|f| (f.0, f.1, f.2, f.3));
 
     let mut style = Style::new();
     if let Some(p) = parent {
-        for (k, v) in p {
-            if k.starts_with("--") || INHERITED.contains(&k.as_str()) {
-                style.insert(k.clone(), v.clone());
+        for k in INHERITED {
+            if let Some(v) = p.get(*k) {
+                style.insert(k.to_string(), v.clone());
             }
         }
     }
     let parent_font = parent.and_then(|p| p.get("font-size")).and_then(|v| v.strip_suffix("px")).and_then(|v| v.parse::<f32>().ok()).unwrap_or(16.0);
-    let mut declared: Vec<(String, String)> = vec![];
+    let mut declared: Vec<(&str, &str)> = vec![];
     for (_, _, _, _, name, value) in found {
         if name.starts_with("--") {
-            style.insert(name.to_string(), value.to_string());
+            Rc::make_mut(&mut vars).insert(name.to_string(), value.to_string());
         } else {
-            declared.push((name.to_string(), value.to_string()));
+            declared.push((name, value));
         }
     }
     for (name, value) in declared {
-        let value = substitute_vars(&value, &style, 0);
+        let value = substitute_vars(value, &vars, 0);
         match value.as_str() {
             "inherit" => {
-                match parent.and_then(|p| p.get(&name)) {
-                    Some(v) => style.insert(name, v.clone()),
-                    None => style.remove(&name),
+                match parent.and_then(|p| p.get(name)) {
+                    Some(v) => style.insert(name.to_string(), v.clone()),
+                    None => style.remove(name),
                 };
             }
             "initial" | "unset" | "revert" => {
-                if !(value == "unset" && INHERITED.contains(&name.as_str())) {
-                    style.remove(&name);
+                if !(value == "unset" && INHERITED.contains(&name)) {
+                    style.remove(name);
                 }
             }
-            _ => expand_shorthand(&name, &value, &mut style),
+            _ => expand_shorthand(name, &value, &mut style),
         }
     }
     // Font size is resolved to pixels here, because every `em` below depends on it.
@@ -140,7 +282,7 @@ fn compute_one(dom: &Dom, id: NodeId, parent: Option<&Style>, ua: &Stylesheet, a
         Some(v) => font_size_px(v, parent_font),
     };
     style.insert("font-size".into(), format!("{font}px"));
-    style
+    (style, vars)
 }
 
 fn font_size_px(v: &str, parent: f32) -> f32 {
@@ -158,7 +300,7 @@ fn font_size_px(v: &str, parent: f32) -> f32 {
         "xx-large" => 32.0,
         "smaller" => parent / 1.2,
         "larger" => parent * 1.2,
-        _ => css::length_px(v, parent).unwrap_or(parent),
+        _ => crate::length::resolve(v, parent, Some(parent), VIEWPORT.with(|c| c.get())).filter(|p| *p >= 0.0).unwrap_or(parent),
     }
 }
 
@@ -209,9 +351,114 @@ fn expand_shorthand(name: &str, value: &str, style: &mut Style) {
                 style.insert(format!("{name}-{side}"), val.clone());
             }
         }
+        "inset" => {
+            let mut four = Style::new();
+            expand_shorthand("margin", value, &mut four);
+            for side in ["top", "right", "bottom", "left"] {
+                if let Some(v) = four.remove(&format!("margin-{side}")) {
+                    style.insert(side.into(), v);
+                }
+            }
+        }
+        "margin-inline" | "padding-inline" | "margin-block" | "padding-block" => {
+            let (base, axis) = name.split_once('-').unwrap();
+            let v = css::split_top(value, ' ');
+            let (Some(a), Some(b)) = (v.first(), v.last()) else { return };
+            let (s1, s2) = if axis == "inline" { ("left", "right") } else { ("top", "bottom") };
+            style.insert(format!("{base}-{s1}"), a.clone());
+            style.insert(format!("{base}-{s2}"), b.clone());
+        }
+        "margin-inline-start" | "padding-inline-start" => {
+            style.insert(format!("{}-left", &name[..name.find('-').unwrap()]), value.into());
+        }
+        "margin-inline-end" | "padding-inline-end" => {
+            style.insert(format!("{}-right", &name[..name.find('-').unwrap()]), value.into());
+        }
+        "border" | "border-top" | "border-right" | "border-bottom" | "border-left" => {
+            let (mut width, mut line, mut color) = ("3px".to_string(), "none".to_string(), String::new());
+            for part in css::split_top(value, ' ') {
+                match part.as_str() {
+                    "none" | "hidden" => line = "none".into(),
+                    "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset" => line = part,
+                    "thin" => width = "1px".into(),
+                    "medium" => width = "3px".into(),
+                    "thick" => width = "5px".into(),
+                    _ if part.starts_with(|c: char| c.is_ascii_digit() || c == '.') || part.starts_with("calc(") => width = part,
+                    _ => color = part,
+                }
+            }
+            let sides: &[&str] = if name == "border" { &["top", "right", "bottom", "left"] } else { &[&name[7..]] };
+            for side in sides {
+                style.insert(format!("border-{side}-width"), width.clone());
+                style.insert(format!("border-{side}-style"), line.clone());
+                style.insert(format!("border-{side}-color"), color.clone());
+            }
+            if name == "border" {
+                style.insert(name.into(), value.into());
+            }
+        }
+        "border-width" | "border-style" | "border-color" => {
+            let mut four = Style::new();
+            expand_shorthand("margin", value, &mut four);
+            for side in ["top", "right", "bottom", "left"] {
+                if let Some(v) = four.remove(&format!("margin-{side}")) {
+                    style.insert(format!("border-{side}-{}", &name[7..]), v);
+                }
+            }
+            style.insert(name.into(), value.into());
+        }
+        "list-style" => {
+            for part in css::split_top(value, ' ') {
+                if !matches!(part.as_str(), "inside" | "outside") && !part.starts_with("url(") {
+                    style.insert("list-style-type".into(), part);
+                }
+            }
+        }
+        "text-decoration-line" => {
+            style.insert("text-decoration".into(), value.into());
+        }
+        "gap" | "grid-gap" => {
+            let v = css::split_top(value, ' ');
+            if let (Some(a), Some(b)) = (v.first(), v.last()) {
+                style.insert("row-gap".into(), a.clone());
+                style.insert("column-gap".into(), b.clone());
+            }
+        }
+        "flex-flow" => {
+            for part in css::split_top(value, ' ') {
+                style.insert(if part.contains("wrap") { "flex-wrap" } else { "flex-direction" }.into(), part);
+            }
+        }
+        "place-items" => {
+            let v = css::split_top(value, ' ');
+            if let (Some(a), Some(b)) = (v.first(), v.last()) {
+                style.insert("align-items".into(), a.clone());
+                style.insert("justify-items".into(), b.clone());
+            }
+        }
+        "font" => {
+            let parts = css::split_top(value, ' ');
+            if let Some(i) = parts.iter().position(|p| p.starts_with(|c: char| c.is_ascii_digit() || c == '.')) {
+                for p in &parts[..i] {
+                    match p.as_str() {
+                        "italic" | "oblique" => style.insert("font-style".into(), p.clone()),
+                        _ => style.insert("font-weight".into(), p.clone()),
+                    };
+                }
+                let (size, line) = parts[i].split_once('/').unwrap_or((&parts[i], "normal"));
+                style.insert("font-size".into(), size.into());
+                style.insert("line-height".into(), line.into());
+                style.insert("font-family".into(), parts[i + 1..].join(" "));
+            }
+        }
         "background" => {
             // Keep the whole value, and pull out a plain colour when there is one.
+            style.remove("background-color");
+            style.remove("background-image");
             for part in css::split_top(value, ' ') {
+                if part.contains("gradient(") || part.starts_with("url(") {
+                    style.insert("background-image".into(), part.clone());
+                }
                 if crate::color::parse(&part).is_some() {
                     style.insert("background-color".into(), part);
                 }
@@ -248,6 +495,16 @@ fn matches_chain(dom: &Dom, node: NodeId, chain: &[(Combinator, Compound)]) -> b
     }
 }
 
+/// Element siblings after `id`.
+fn after(dom: &Dom, id: NodeId) -> Vec<NodeId> {
+    let Some(p) = dom.nodes[id].parent else { return vec![] };
+    dom.nodes[p].children.iter().rev().copied().take_while(|&c| c != id).filter(|&c| dom.is_element(c)).collect()
+}
+
+fn nth_ok(pos: i32, a: i32, b: i32) -> bool {
+    if a == 0 { pos == b } else { (pos - b) % a == 0 && (pos - b) / a >= 0 }
+}
+
 fn matches_compound(dom: &Dom, node: NodeId, c: &Compound) -> bool {
     let NodeData::Element { tag, .. } = &dom.nodes[node].data else { return false };
     if c.tag.as_ref().map_or(false, |t| t != tag) {
@@ -269,6 +526,26 @@ fn matches_compound(dom: &Dom, node: NodeId, c: &Compound) -> bool {
     c.pseudo.iter().all(|p| match p {
         Pseudo::Never => false,
         Pseudo::Root => dom.nodes[node].parent == Some(Dom::ROOT),
+        Pseudo::Not(list) => !list.iter().any(|s| matches(dom, node, s)),
+        Pseudo::Is(list) => list.iter().any(|s| matches(dom, node, s)),
+        Pseudo::Link => dom.tag(node) == Some("a") && dom.attr(node, "href").is_some(),
+        Pseudo::Empty => dom.nodes[node].children.is_empty(),
+        Pseudo::Attr(op, k, want) => dom.attr(node, k).map_or(false, |have| {
+            !want.is_empty()
+                && match op {
+                    b'~' => have.split_ascii_whitespace().any(|w| w == want),
+                    b'|' => have == want || have.starts_with(&format!("{want}-")),
+                    b'^' => have.starts_with(want.as_str()),
+                    b'$' => have.ends_with(want.as_str()),
+                    _ => have.contains(want.as_str()),
+                }
+        }),
+        Pseudo::NthChild(a, b) => nth_ok(dom.prev_elements(node).len() as i32 + 1, *a, *b),
+        Pseudo::NthLastChild(a, b) => nth_ok(after(dom, node).len() as i32 + 1, *a, *b),
+        Pseudo::NthOfType(a, b) => nth_ok(dom.prev_elements(node).iter().filter(|&&s| dom.tag(s) == Some(tag)).count() as i32 + 1, *a, *b),
+        Pseudo::FirstOfType => !dom.prev_elements(node).iter().any(|&s| dom.tag(s) == Some(tag)),
+        Pseudo::LastOfType => !after(dom, node).iter().any(|&s| dom.tag(s) == Some(tag)),
+        Pseudo::OnlyChild => dom.prev_elements(node).is_empty() && after(dom, node).is_empty(),
         Pseudo::FirstChild => dom.prev_elements(node).is_empty(),
         Pseudo::LastChild => {
             let sibs = &dom.nodes[dom.nodes[node].parent.unwrap_or(Dom::ROOT)].children;
@@ -338,6 +615,7 @@ mod tests {
         assert_eq!(st.get(card, "padding-left"), Some("calc(12px * 2)"));
         assert_eq!(st.get(b, "background-color"), Some("gold"));
         assert_eq!(st.get(b, "border-color"), Some(""));
+        assert_eq!(st.get(card, "--gap"), None);
     }
 
     #[test]

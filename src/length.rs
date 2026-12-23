@@ -1,0 +1,164 @@
+//! CSS lengths -> pixels: every unit, `%`, `calc()`, `min()`, `max()` and `clamp()`.
+
+use crate::css::Viewport;
+
+/// None for `auto`, keywords, and a percentage with nothing to be a percentage of.
+pub fn resolve(value: &str, font: f32, base: Option<f32>, vp: Viewport) -> Option<f32> {
+    let v = value.trim();
+    if v.is_empty() || v == "auto" || v == "none" || v == "normal" {
+        return None;
+    }
+    let mut p = Parser { b: v.as_bytes(), i: 0, font, base, vp, depth: 0 };
+    let n = p.sum()?;
+    p.space();
+    (p.i == p.b.len() && n.is_finite()).then_some(n)
+}
+
+struct Parser<'a> {
+    b: &'a [u8],
+    i: usize,
+    font: f32,
+    base: Option<f32>,
+    vp: Viewport,
+    depth: u32,
+}
+
+impl Parser<'_> {
+    fn space(&mut self) {
+        while self.b.get(self.i).map_or(false, u8::is_ascii_whitespace) {
+            self.i += 1;
+        }
+    }
+
+    fn sum(&mut self) -> Option<f32> {
+        self.depth += 1;
+        if self.depth > 40 {
+            return None;
+        }
+        let mut n = self.product()?;
+        loop {
+            self.space();
+            match self.b.get(self.i) {
+                Some(b'+') => {
+                    self.i += 1;
+                    n += self.product()?;
+                }
+                Some(b'-') => {
+                    self.i += 1;
+                    n -= self.product()?;
+                }
+                _ => break,
+            }
+        }
+        self.depth -= 1;
+        Some(n)
+    }
+
+    fn product(&mut self) -> Option<f32> {
+        let mut n = self.value()?;
+        loop {
+            self.space();
+            match self.b.get(self.i) {
+                Some(b'*') => {
+                    self.i += 1;
+                    n *= self.value()?;
+                }
+                Some(b'/') => {
+                    self.i += 1;
+                    n /= self.value()?;
+                }
+                _ => return Some(n),
+            }
+        }
+    }
+
+    fn value(&mut self) -> Option<f32> {
+        self.space();
+        let start = self.i;
+        if self.b.get(self.i) == Some(&b'(') {
+            self.i += 1;
+            let n = self.sum()?;
+            return self.close(n);
+        }
+        while self.b.get(self.i).map_or(false, |c| c.is_ascii_digit() || *c == b'.' || (self.i == start && (*c == b'-' || *c == b'+'))) {
+            self.i += 1;
+        }
+        let num = std::str::from_utf8(&self.b[start..self.i]).ok()?;
+        let word = self.i;
+        while self.b.get(self.i).map_or(false, |c| c.is_ascii_alphabetic() || *c == b'%' || (num.is_empty() && *c == b'-')) {
+            self.i += 1;
+        }
+        let unit = std::str::from_utf8(&self.b[word..self.i]).ok()?.to_ascii_lowercase();
+        if num.is_empty() || num == "-" {
+            if self.b.get(self.i) != Some(&b'(') {
+                return None;
+            }
+            self.i += 1;
+            let mut args = vec![self.sum()?];
+            loop {
+                self.space();
+                if self.b.get(self.i) != Some(&b',') {
+                    break;
+                }
+                self.i += 1;
+                args.push(self.sum()?);
+            }
+            let n = match unit.as_str() {
+                "calc" => args[0],
+                "min" => args.iter().copied().fold(f32::MAX, f32::min),
+                "max" => args.iter().copied().fold(f32::MIN, f32::max),
+                "clamp" if args.len() == 3 => args[1].min(args[2]).max(args[0]),
+                _ => return None,
+            };
+            return self.close(if num == "-" { -n } else { n });
+        }
+        let n: f32 = num.parse().ok()?;
+        let (w, h) = (self.vp.width / 100.0, self.vp.height / 100.0);
+        Some(match unit.as_str() {
+            "" | "px" => n,
+            "em" => n * self.font,
+            "rem" => n * 16.0,
+            "ex" | "ch" => n * self.font * 0.5,
+            "%" => n * self.base? / 100.0,
+            "vw" | "svw" | "dvw" | "lvw" | "vi" => n * w,
+            "vh" | "svh" | "dvh" | "lvh" | "vb" => n * h,
+            "vmin" => n * w.min(h),
+            "vmax" => n * w.max(h),
+            "pt" => n * 96.0 / 72.0,
+            "pc" => n * 16.0,
+            "in" => n * 96.0,
+            "cm" => n * 96.0 / 2.54,
+            "mm" => n * 96.0 / 25.4,
+            _ => return None,
+        })
+    }
+
+    fn close(&mut self, n: f32) -> Option<f32> {
+        self.space();
+        if self.b.get(self.i) != Some(&b')') {
+            return None;
+        }
+        self.i += 1;
+        Some(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn units_and_functions() {
+        let vp = Viewport { width: 1000.0, height: 500.0 };
+        let r = |v: &str| resolve(v, 20.0, Some(200.0), vp);
+        assert_eq!(r("1.5em"), Some(30.0));
+        assert_eq!(r("50%"), Some(100.0));
+        assert_eq!(resolve("50%", 16.0, None, vp), None);
+        assert_eq!(r("calc(100% - 2 * 10px)"), Some(180.0));
+        assert_eq!(r("clamp(1rem, 5vw, 3rem)"), Some(48.0));
+        assert_eq!(r("min(100%, 40rem)"), Some(200.0));
+        assert_eq!(r("calc((1px + 2px) * 3)"), Some(9.0));
+        assert_eq!(r("-5px"), Some(-5.0));
+        assert_eq!((r("auto"), r("red"), r("calc(1px")), (None, None, None));
+    }
+}

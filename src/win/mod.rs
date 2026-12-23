@@ -1,0 +1,988 @@
+//! The browser window: toolbar, address bar, page, scrolling, links and history.
+
+mod ffi;
+mod load;
+mod net;
+mod text;
+
+use crate::color::Rgba;
+use crate::css::Viewport;
+use crate::layout::{self, Font, Item, Page, Paint, Rect};
+use crate::raster::{self, Bitmap, Canvas, Px};
+use crate::style::{self, Styles};
+use crate::url;
+use ffi::*;
+use load::Loaded;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ptr::{null, null_mut};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use text::Gdi;
+
+const BAR: f32 = 48.0;
+const MSG_READY: u32 = 0x8001;
+const TIMER_RELAYOUT: usize = 1;
+const TIMER_SNAP: usize = 2;
+/// Room for layout to walk very deep pages.
+const STACK: usize = 256 << 20;
+
+enum News {
+    Page(u64, Box<Loaded>),
+    Picture(u64, String, Option<Bitmap>),
+}
+
+struct Entry {
+    url: String,
+    scroll: f32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Hot {
+    None,
+    Back,
+    Forward,
+    Reload,
+    Home,
+    Thumb,
+}
+
+struct Browser {
+    hwnd: H,
+    edit: H,
+    old_edit: isize,
+    edit_font: H,
+    edit_brush: H,
+    dpi: f32,
+    zoom: f32,
+    size: (i32, i32),
+    /// Off-screen picture of the window: (dc, bitmap, pixels).
+    back: Option<(H, H, *mut u32, i32, i32)>,
+    tx: Sender<News>,
+    rx: Receiver<News>,
+    ticket: u64,
+    loading: bool,
+    left: usize,
+    page: Option<Box<Loaded>>,
+    styles: Option<(u32, Styles)>,
+    view: Option<Page>,
+    pictures: HashMap<String, Arc<Bitmap>>,
+    scaled: HashMap<(String, usize, usize), Arc<Bitmap>>,
+    gdi: Option<Gdi>,
+    history: Vec<Entry>,
+    at: usize,
+    scroll: (f32, f32),
+    goto: Option<String>,
+    hot: Hot,
+    link: Option<String>,
+    press: Option<String>,
+    drag: Option<(i32, f32)>,
+    snap: Option<String>,
+}
+
+thread_local!(static B: RefCell<Option<Browser>> = const { RefCell::new(None) });
+
+/// Run `f` on the browser, unless it is already busy (a message sent from inside a handler).
+fn with<R>(f: impl FnOnce(&mut Browser) -> R) -> Option<R> {
+    B.with(|b| b.try_borrow_mut().ok().and_then(|mut b| b.as_mut().map(f)))
+}
+
+/// Open the browser and stay until its window closes. With `snap`, save a picture of the loaded page there and close.
+pub fn run(address: Option<&str>, snap: Option<&str>) {
+    unsafe {
+        SetProcessDpiAwarenessContext(-4);
+        CoInitializeEx(null(), 2);
+        let inst = GetModuleHandleW(null());
+        let class = wide("pwb-window");
+        let icon = icon();
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 3,
+            lpfnWndProc: window,
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: inst,
+            hIcon: icon,
+            hCursor: null_mut(),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: class.as_ptr(),
+            hIconSm: icon,
+        });
+        let k = GetDpiForSystem() as f32 / 96.0;
+        let hwnd = CreateWindowExW(0, class.as_ptr(), wide("pwb").as_ptr(), 0x02CF_0000, i32::MIN, i32::MIN, (1200.0 * k) as i32, (820.0 * k) as i32, null_mut(), null_mut(), inst, null());
+        if hwnd.is_null() {
+            return;
+        }
+        // Child, tab stop, keep the end of long text in view.
+        let edit = CreateWindowExW(0, wide("EDIT").as_ptr(), null(), 0x5001_0080, 0, 0, 10, 10, hwnd, null_mut(), inst, null());
+        let old_edit = SetWindowLongPtrW(edit, -4, edit_box as *const () as isize);
+        let (tx, rx) = channel();
+        B.with(|b| {
+            *b.borrow_mut() = Some(Browser {
+                hwnd,
+                edit,
+                old_edit,
+                edit_font: null_mut(),
+                edit_brush: CreateSolidBrush(0x0026_2A2E_u32.swap_bytes() >> 8),
+                dpi: GetDpiForWindow(hwnd) as f32 / 96.0,
+                zoom: 1.0,
+                size: (0, 0),
+                back: None,
+                tx,
+                rx,
+                ticket: 0,
+                loading: false,
+                left: 0,
+                page: None,
+                styles: None,
+                view: None,
+                pictures: HashMap::new(),
+                scaled: HashMap::new(),
+                gdi: None,
+                history: vec![],
+                at: 0,
+                scroll: (0.0, 0.0),
+                goto: None,
+                hot: Hot::None,
+                link: None,
+                press: None,
+                drag: None,
+                snap: snap.map(str::to_string),
+            })
+        });
+        with(|b| {
+            b.resized();
+            b.open(&url::from_typed(address.unwrap_or("about:home")));
+        });
+        // A snapshot run shows its window without taking the keyboard from whatever is in use.
+        ShowWindow(hwnd, if snap.is_some() { 4 } else { 1 });
+        let mut m: MSG = std::mem::zeroed();
+        while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    }
+}
+
+const BG: Rgba = Rgba(28, 25, 21, 255);
+const FIELD: Rgba = Rgba(46, 42, 38, 255);
+const BRASS: Rgba = Rgba(217, 179, 106, 255);
+
+impl Browser {
+    fn px(&self, v: f32) -> i32 {
+        (v * self.dpi).round() as i32
+    }
+    fn top(&self) -> i32 {
+        self.px(BAR)
+    }
+    /// Screen pixels per CSS pixel on the page.
+    fn scale(&self) -> f32 {
+        self.dpi * self.zoom
+    }
+    fn viewport(&self) -> Viewport {
+        let s = self.scale();
+        Viewport { width: ((self.size.0 - self.px(12.0)) as f32 / s).max(50.0), height: ((self.size.1 - self.top()) as f32 / s).max(50.0) }
+    }
+    fn redraw(&self) {
+        unsafe { InvalidateRect(self.hwnd, null(), 0) };
+    }
+
+    // ---- going places
+
+    /// Visit an address as a new step in the history.
+    fn open(&mut self, address: &str) {
+        let mut address = address.to_string();
+        // Search results point at a redirect that names its target.
+        if address.contains("duckduckgo.com/l/?") {
+            if let Some(t) = address.split(['?', '&']).find_map(|p| p.strip_prefix("uddg=")) {
+                address = url::decode(t);
+            }
+        }
+        let low = address.to_ascii_lowercase();
+        if !["http://", "https://", "file:///", "about:"].iter().any(|s| low.starts_with(s)) {
+            return;
+        }
+        // A web page may not send the browser to a file on this computer.
+        let here = self.history.get(self.at).map(|e| e.url.clone()).unwrap_or_default();
+        if let Some((_, name)) = address.split_once('#') {
+            if self.view.is_some() && url::without_fragment(&here) == url::without_fragment(&address) {
+                let name = url::decode(name);
+                self.remember();
+                self.push(&address);
+                self.jump(&name);
+                self.show_address();
+                return self.redraw();
+            }
+        }
+        self.remember();
+        self.push(&address);
+        self.start();
+    }
+
+    fn push(&mut self, address: &str) {
+        if !self.history.is_empty() {
+            self.history.truncate(self.at + 1);
+            self.at += 1;
+        }
+        self.history.push(Entry { url: address.to_string(), scroll: 0.0 });
+        self.at = self.history.len() - 1;
+    }
+
+    fn remember(&mut self) {
+        let y = self.scroll.1;
+        if let Some(e) = self.history.get_mut(self.at) {
+            e.scroll = y;
+        }
+    }
+
+    fn step(&mut self, by: i32) {
+        let to = self.at as i32 + by;
+        if to < 0 || to as usize >= self.history.len() {
+            return;
+        }
+        self.remember();
+        self.at = to as usize;
+        self.start();
+    }
+
+    fn start(&mut self) {
+        let Some(e) = self.history.get(self.at) else { return };
+        let address = e.url.clone();
+        self.ticket += 1;
+        self.loading = true;
+        self.left = 0;
+        self.link = None;
+        self.goto = address.split_once('#').map(|(_, f)| url::decode(f)).filter(|f| !f.is_empty());
+        let (tx, id, hwnd) = (self.tx.clone(), self.ticket, self.hwnd as usize);
+        let spawned = std::thread::Builder::new().stack_size(STACK).spawn(move || {
+            let shown = address.clone();
+            let page = std::panic::catch_unwind(move || load::load(&address)).unwrap_or_else(|_| load::problem(&shown, "This page didn't load", "The browser tripped over something in this page. That's a bug in the browser, not the site."));
+            let _ = tx.send(News::Page(id, Box::new(page)));
+            unsafe { PostMessageW(hwnd as H, MSG_READY, 0, 0) };
+        });
+        if spawned.is_err() {
+            self.loading = false;
+        }
+        self.show_address();
+        self.redraw();
+    }
+
+    fn news(&mut self) {
+        while let Ok(n) = self.rx.try_recv() {
+            match n {
+                News::Page(id, p) if id == self.ticket => {
+                    let frag = self.history[self.at].url.split_once('#').map(|x| x.1.to_string());
+                    // Follow redirects in the address bar and the history.
+                    self.history[self.at].url = match frag {
+                        Some(f) if !p.url.contains('#') => format!("{}#{f}", p.url),
+                        _ => p.url.clone(),
+                    };
+                    self.loading = false;
+                    self.pictures.clear();
+                    self.scaled.clear();
+                    self.styles = None;
+                    let title = if p.url == "about:home" { "pwb".to_string() } else { format!("{} - pwb", p.title) };
+                    unsafe { SetWindowTextW(self.hwnd, wide(&title).as_ptr()) };
+                    self.page = Some(p);
+                    self.scroll = (0.0, self.history[self.at].scroll);
+                    self.relayout();
+                    if let Some(g) = self.goto.take() {
+                        if self.scroll.1 == 0.0 {
+                            self.jump(&g);
+                            self.goto = Some(g);
+                        }
+                    }
+                    self.fetch_pictures();
+                    self.show_address();
+                }
+                News::Picture(id, src, pic) if id == self.ticket => {
+                    self.left = self.left.saturating_sub(1);
+                    if let Some(p) = pic {
+                        self.pictures.insert(src, Arc::new(p));
+                        // Pictures arrive in bursts: settle the page a few times a second, not once per picture.
+                        unsafe { SetTimer(self.hwnd, TIMER_RELAYOUT, 150, null()) };
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !self.loading && self.left == 0 && self.snap.is_some() {
+            unsafe { SetTimer(self.hwnd, TIMER_SNAP, 900, null()) };
+        }
+        self.redraw();
+    }
+
+    fn fetch_pictures(&mut self) {
+        let (Some(p), Some(v)) = (&self.page, &self.view) else { return };
+        let mut want: Vec<String> = vec![];
+        let mut seen = std::collections::HashSet::new();
+        let shown = v.items.iter().filter_map(|i| match &i.paint {
+            Paint::Image { src, .. } => Some(src.clone()),
+            _ => None,
+        });
+        let tags = p.dom.find_tag("img").into_iter().filter_map(|n| layout::image_source(&p.dom, n));
+        for s in shown.chain(tags) {
+            if want.len() < 600 && seen.insert(s.clone()) {
+                want.push(s);
+            }
+        }
+        want.reverse();
+        self.left = want.len();
+        let list = Arc::new(Mutex::new(want));
+        for _ in 0..self.left.min(8) {
+            let (list, tx, id, hwnd) = (list.clone(), self.tx.clone(), self.ticket, self.hwnd as usize);
+            let (base, from) = (p.base.clone(), p.url.clone());
+            std::thread::spawn(move || loop {
+                let Some(src) = list.lock().ok().and_then(|mut l| l.pop()) else { return };
+                let full = url::join(&base, &src);
+                let pic = net::fetch(&full, Some(&from)).ok().filter(|r| r.status < 400).and_then(|r| net::decode_image(&r.body));
+                if tx.send(News::Picture(id, src, pic)).is_err() {
+                    return;
+                }
+                unsafe { PostMessageW(hwnd as H, MSG_READY, 0, 0) };
+            });
+        }
+    }
+
+    /// Work out styles (when the width changed) and positions for the page.
+    fn relayout(&mut self) {
+        let Some(p) = &self.page else { return };
+        let (vp, scale) = (self.viewport(), self.scale());
+        let key = vp.width.round() as u32;
+        let ready = self.styles.take().filter(|s| s.0 == key);
+        let sizes: Arc<HashMap<String, (f32, f32)>> = Arc::new(self.pictures.iter().map(|(k, b)| (k.clone(), (b.w as f32, b.h as f32))).collect());
+        let done = std::thread::scope(|s| {
+            std::thread::Builder::new()
+                .stack_size(STACK)
+                .spawn_scoped(s, || {
+                    let st = ready.map(|r| r.1).unwrap_or_else(|| style::compute(&p.dom, &p.css, vp));
+                    let v = layout::layout(&p.dom, &st, vp, &mut Gdi::new(scale, sizes));
+                    (st, v)
+                })
+                .ok()
+                .and_then(|h| h.join().ok())
+        });
+        match done {
+            Some((st, v)) => {
+                self.styles = Some((key, st));
+                self.view = Some(v);
+            }
+            None => {
+                // A bug in the engine: say so instead of closing.
+                if p.base != "about:problem" {
+                    let bad = load::problem(&p.url, "This page didn't draw", "The browser tripped over something in this page. That's a bug in the browser, not the site.");
+                    self.page = Some(Box::new(bad));
+                    return self.relayout();
+                }
+                self.view = None;
+            }
+        }
+        self.gdi = Some(Gdi::new(scale, Arc::default()));
+        self.clamp();
+    }
+
+    fn jump(&mut self, name: &str) {
+        if let Some(v) = &self.view {
+            let y = v.anchors.iter().find(|a| a.0 == name).map(|a| a.1).or(matches!(name, "" | "top").then_some(0.0));
+            if let Some(y) = y {
+                self.scroll.1 = y;
+            }
+        }
+        self.clamp();
+    }
+
+    fn clamp(&mut self) {
+        let vp = self.viewport();
+        let (w, h) = self.view.as_ref().map_or((0.0, 0.0), |v| (v.width, v.height));
+        self.scroll.0 = self.scroll.0.min(w - vp.width).max(0.0);
+        self.scroll.1 = self.scroll.1.min(h - vp.height).max(0.0);
+    }
+
+    fn scroll_by(&mut self, dx: f32, dy: f32) {
+        self.scroll.0 += dx;
+        self.scroll.1 += dy;
+        // The user took over: later pictures no longer pull the page back to the link's target.
+        self.goto = None;
+        self.clamp();
+        self.redraw();
+    }
+
+    fn set_zoom(&mut self, z: f32) {
+        let y = self.scroll.1 / self.view.as_ref().map_or(1.0, |v| v.height.max(1.0));
+        self.zoom = z.clamp(0.3, 4.0);
+        self.scaled.clear();
+        self.relayout();
+        self.scroll.1 = y * self.view.as_ref().map_or(0.0, |v| v.height);
+        self.clamp();
+        self.redraw();
+    }
+
+    // ---- the toolbar
+
+    fn button(&self, h: Hot) -> Px {
+        let i = match h {
+            Hot::Back => 0,
+            Hot::Forward => 1,
+            Hot::Reload => 2,
+            _ => 3,
+        };
+        let (s, x) = (self.px(34.0), self.px(8.0) + i * self.px(38.0));
+        let y = (self.top() - s) / 2;
+        Px(x, y, x + s, y + s)
+    }
+
+    fn field(&self) -> Px {
+        let y = self.px(7.0);
+        Px(self.px(168.0), y, (self.size.0 - self.px(12.0)).max(self.px(220.0)), self.top() - y)
+    }
+
+    fn thumb(&self) -> Option<Px> {
+        let v = self.view.as_ref()?;
+        let vp = self.viewport();
+        if v.height <= vp.height + 1.0 {
+            return None;
+        }
+        let (track, w) = ((self.size.1 - self.top()) as f32, self.px(12.0));
+        let h = (track * vp.height / v.height).max(self.px(32.0) as f32);
+        let y = self.top() as f32 + (track - h) * self.scroll.1 / (v.height - vp.height).max(1.0);
+        Some(Px(self.size.0 - w, y as i32, self.size.0, (y + h) as i32))
+    }
+
+    fn resized(&mut self) {
+        let mut r = RECT::default();
+        unsafe { GetClientRect(self.hwnd, &mut r) };
+        if r.right <= 0 || r.bottom <= 0 {
+            return;
+        }
+        let changed = self.size.0 != r.right;
+        self.size = (r.right, r.bottom);
+        let f = self.field();
+        unsafe {
+            if !self.edit_font.is_null() {
+                DeleteObject(self.edit_font);
+            }
+            let mut l: LOGFONTW = std::mem::zeroed();
+            l.lfHeight = -self.px(15.0);
+            l.lfWeight = 400;
+            l.lfQuality = 5;
+            l.lfCharSet = 1;
+            for (d, s) in l.lfFaceName.iter_mut().zip("Segoe UI".encode_utf16()) {
+                *d = s;
+            }
+            self.edit_font = CreateFontIndirectW(&l);
+            SendMessageW(self.edit, 0x30, self.edit_font as usize, 1);
+            let h = self.px(21.0);
+            SetWindowPos(self.edit, null_mut(), f.0 + self.px(14.0), (f.1 + f.3 - h) / 2, (f.2 - f.0 - self.px(28.0)).max(10), h, 0x14);
+        }
+        if changed {
+            self.relayout();
+        }
+        self.clamp();
+        self.redraw();
+    }
+
+    fn show_address(&self) {
+        let u = self.history.get(self.at).map_or("", |e| e.url.as_str());
+        unsafe { SetWindowTextW(self.edit, wide(if u == "about:home" { "" } else { u }).as_ptr()) };
+    }
+
+    // ---- drawing
+
+    fn paint(&mut self, target: H) {
+        let (w, h) = self.size;
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        unsafe {
+            if self.back.map_or(true, |b| (b.3, b.4) != (w, h)) {
+                if let Some(b) = self.back.take() {
+                    DeleteDC(b.0);
+                    DeleteObject(b.1);
+                }
+                let info = BITMAPINFO { biSize: 40, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() };
+                let dc = CreateCompatibleDC(null_mut());
+                let mut bits = null_mut();
+                let bmp = CreateDIBSection(dc, &info, 0, &mut bits, null_mut(), 0);
+                if bmp.is_null() || bits.is_null() {
+                    DeleteDC(dc);
+                    return;
+                }
+                SelectObject(dc, bmp);
+                self.back = Some((dc, bmp, bits as *mut u32, w, h));
+            }
+            let (dc, _, bits, ..) = self.back.unwrap();
+            GdiFlush();
+            let px = std::slice::from_raw_parts_mut(bits, w as usize * h as usize);
+            let mut c = Canvas { w, h, px };
+            self.paint_page(&mut c, dc);
+            GdiFlush();
+            self.paint_bar(&mut c, dc);
+            GdiFlush();
+            BitBlt(target, 0, 0, w, h, dc, 0, 0, 0x00CC_0020);
+        }
+    }
+
+    fn paint_page(&mut self, c: &mut Canvas, dc: H) {
+        let (w, h) = self.size;
+        let area = Px(0, self.top(), w, h);
+        let Some(v) = &self.view else {
+            return c.fill(area, area, Rgba(22, 19, 15, 255), 0.0);
+        };
+        c.fill(area, area, Rgba(255, 255, 255, 255), 0.0);
+        c.fill(area, area, v.background, 0.0);
+        let s = self.dpi * self.zoom;
+        let (ox, oy) = (-self.scroll.0 * s, area.1 as f32 - self.scroll.1 * s);
+        let at = |r: Rect| Px::from(Rect::new(r.x * s + ox, r.y * s + oy, r.w * s, r.h * s));
+        let Some(gdi) = &mut self.gdi else { return };
+        for Item { r, clip, paint } in &v.items {
+            let b = at(*r);
+            let clip = clip.map_or(area, |k| at(k).and(area));
+            if b.and(clip).empty() && !matches!(paint, Paint::Text { .. }) || clip.empty() || b.3 < area.1 || b.1 > h {
+                continue;
+            }
+            match paint {
+                Paint::Rect { color, radius } => c.fill(b, clip, *color, radius * s),
+                Paint::Gradient { from, to, across, radius } => c.gradient(b, clip, *from, *to, *across, radius * s),
+                Paint::Border { width, color, radius } => c.border(b, clip, width.map(|v| v * s), *color, radius * s),
+                Paint::Image { src, fit, radius } => {
+                    let Some(pic) = self.pictures.get(src) else { continue };
+                    let f = raster::fitted(b, pic.w, pic.h, *fit);
+                    let (fw, fh) = ((f.2 - f.0) as usize, (f.3 - f.1) as usize);
+                    if fw == 0 || fh == 0 || fw * fh > 40_000_000 {
+                        continue;
+                    }
+                    let img = self.scaled.entry((src.clone(), fw, fh)).or_insert_with(|| Arc::new(raster::scale(pic, fw, fh)));
+                    c.picture(img, f.0, f.1, if *fit == layout::Fit::Contain { f } else { b }, clip, radius * s);
+                }
+                Paint::Text { text, font, color, underline, strike } => {
+                    if color.3 < 20 {
+                        continue;
+                    }
+                    let k = RECT { left: clip.0, top: clip.1, right: clip.2, bottom: clip.3 };
+                    gdi.draw(dc, text, font, *color, b.0, b.1, k);
+                    let line = (font.size10 as f32 / 160.0 * s).round().max(1.0) as i32;
+                    let mut rule = |y: f32| {
+                        let y = b.1 + ((b.3 - b.1) as f32 * y) as i32;
+                        unsafe { GdiFlush() };
+                        c.fill(Px(b.0, y, b.2, y + line), clip, *color, 0.0);
+                    };
+                    if *underline {
+                        rule(0.87);
+                    }
+                    if *strike {
+                        rule(0.55);
+                    }
+                }
+            }
+            // GDI queues text: make sure it has landed before shapes are drawn over it.
+            if matches!(paint, Paint::Text { .. }) {
+                unsafe { GdiFlush() };
+            }
+        }
+    }
+
+    fn paint_bar(&mut self, c: &mut Canvas, dc: H) {
+        let (w, h) = self.size;
+        let all = Px(0, 0, w, h);
+        let top = self.top();
+        if let Some(t) = self.thumb() {
+            let on = self.hot == Hot::Thumb || self.drag.is_some();
+            c.fill(Px(t.0, top, w, h), all, Rgba(128, 128, 128, 28), 0.0);
+            let m = self.px(3.0);
+            c.fill(Px(t.0 + m, t.1 + m, t.2 - m, t.3 - m), all, Rgba(120, 112, 100, if on { 230 } else { 150 }), m as f32);
+        }
+        c.fill(Px(0, 0, w, top), all, BG, 0.0);
+        c.fill(Px(0, top - 1, w, top), all, Rgba(58, 49, 39, 255), 0.0);
+        if self.loading {
+            c.fill(Px(0, top - self.px(2.0), w, top), all, BRASS, 0.0);
+        }
+        let f = self.field();
+        c.fill(f, all, FIELD, (f.3 - f.1) as f32 / 2.0);
+        let mut gdi = Gdi::new(self.dpi, Arc::default());
+        let glyphs = Font { family: "Segoe Fluent Icons, Segoe MDL2 Assets".into(), size10: 150, weight: 400, italic: false };
+        for (b, g, live) in [
+            (Hot::Back, "\u{E72B}", self.at > 0),
+            (Hot::Forward, "\u{E72A}", self.at + 1 < self.history.len()),
+            (Hot::Reload, if self.loading { "\u{E711}" } else { "\u{E72C}" }, true),
+            (Hot::Home, "\u{E80F}", true),
+        ] {
+            let r = self.button(b);
+            if self.hot == b && live {
+                c.fill(r, all, Rgba(255, 255, 255, 26), self.dpi * 6.0);
+                unsafe { GdiFlush() };
+            }
+            let s = self.px(15.0);
+            let k = RECT { left: r.0, top: r.1, right: r.2, bottom: r.3 };
+            let color = if live { Rgba(233, 223, 207, 255) } else { Rgba(96, 88, 78, 255) };
+            gdi.draw(dc, g, &glyphs, color, (r.0 + r.2 - s) / 2, (r.1 + r.3 - s) / 2, k);
+        }
+        let note = match (&self.link, self.loading) {
+            (Some(l), _) => l.clone(),
+            (None, true) => "Loading...".into(),
+            _ if self.left > 0 => format!("Loading {} pictures...", self.left),
+            _ => String::new(),
+        };
+        if !note.is_empty() {
+            let small = Font { family: "Segoe UI".into(), size10: 120, weight: 400, italic: false };
+            let note: String = note.chars().take(160).collect();
+            let tw = (crate::layout::Metrics::width(&mut gdi, &note, &small) * self.dpi) as i32;
+            let (pad, bh) = (self.px(8.0), self.px(24.0));
+            let r = Px(0, h - bh, (tw + 2 * pad).min(w), h);
+            unsafe { GdiFlush() };
+            c.fill(r, all, Rgba(28, 25, 21, 255), 0.0);
+            gdi.draw(dc, &note, &small, Rgba(220, 210, 194, 255), pad, h - bh + self.px(4.0), RECT { left: 0, top: r.1, right: r.2, bottom: h });
+        }
+        unsafe { GdiFlush() };
+    }
+
+    // ---- the mouse
+
+    fn link_at(&self, x: i32, y: i32) -> Option<String> {
+        if y < self.top() || x >= self.size.0 - self.px(12.0) {
+            return None;
+        }
+        let s = self.scale();
+        let (px, py) = (x as f32 / s + self.scroll.0, (y - self.top()) as f32 / s + self.scroll.1);
+        let l = self.view.as_ref()?.links.iter().rev().find(|l| l.r.contains(px, py))?;
+        Some(url::join(&self.page.as_ref()?.base, &l.href))
+    }
+
+    fn moved(&mut self, x: i32, y: i32) {
+        if let Some((from, start)) = self.drag {
+            let (v, vp) = (self.view.as_ref().map_or(0.0, |v| v.height), self.viewport());
+            let thumb = self.thumb().map_or(1, |t| t.3 - t.1);
+            let track = ((self.size.1 - self.top() - thumb) as f32).max(1.0);
+            self.scroll.1 = start + (y - from) as f32 / track * (v - vp.height);
+            self.goto = None;
+            self.clamp();
+            return self.redraw();
+        }
+        let hit = |b: Px| x >= b.0 && x < b.2 && y >= b.1 && y < b.3;
+        let hot = [Hot::Back, Hot::Forward, Hot::Reload, Hot::Home].into_iter().find(|b| hit(self.button(*b)));
+        let hot = hot.or(self.thumb().filter(|t| hit(*t)).map(|_| Hot::Thumb)).unwrap_or(Hot::None);
+        let link = self.link_at(x, y);
+        unsafe { SetCursor(LoadCursorW(null_mut(), if link.is_some() { 32649 } else { 32512 } as *const u16)) };
+        if hot != self.hot || link != self.link {
+            self.hot = hot;
+            self.link = link;
+            self.redraw();
+        }
+        unsafe { TrackMouseEvent(&mut TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: 2, hwndTrack: self.hwnd, dwHoverTime: 0 }) };
+    }
+
+    fn down(&mut self, x: i32, y: i32) {
+        self.moved(x, y);
+        match self.hot {
+            Hot::Back => self.step(-1),
+            Hot::Forward => self.step(1),
+            Hot::Reload if self.loading => {
+                // Stop: whatever still arrives belongs to an old ticket.
+                self.ticket += 1;
+                self.loading = false;
+                self.redraw();
+            }
+            Hot::Reload => {
+                self.remember();
+                self.start();
+            }
+            Hot::Home => self.open("about:home"),
+            Hot::Thumb => {
+                self.drag = Some((y, self.scroll.1));
+                unsafe { SetCapture(self.hwnd) };
+            }
+            Hot::None => {
+                if x >= self.size.0 - self.px(12.0) && y > self.top() {
+                    let page = self.viewport().height * 0.9;
+                    let up = self.thumb().map_or(false, |t| y < t.1);
+                    self.scroll_by(0.0, if up { -page } else { page });
+                }
+                self.press = self.link_at(x, y);
+            }
+        }
+    }
+
+    fn up(&mut self, x: i32, y: i32) {
+        if self.drag.take().is_some() {
+            unsafe { ReleaseCapture() };
+            return self.redraw();
+        }
+        let link = self.link_at(x, y);
+        if let Some(l) = self.press.take().filter(|p| link.as_ref() == Some(p)) {
+            let from_web = self.page.as_ref().map_or(false, |p| p.url.starts_with("http"));
+            if !(from_web && l.to_ascii_lowercase().starts_with("file:")) {
+                self.open(&l);
+            }
+        }
+    }
+
+    /// Returns true when the key was used.
+    fn key(&mut self, k: usize, alt: bool) -> bool {
+        let ctrl = unsafe { GetKeyState(0x11) } < 0;
+        let shift = unsafe { GetKeyState(0x10) } < 0;
+        let page = self.viewport().height * 0.9;
+        match (k, ctrl, alt) {
+            (0x25, _, true) => self.step(-1),
+            (0x27, _, true) => self.step(1),
+            (0x4C, true, _) | (0x75, ..) => unsafe {
+                PostMessageW(self.hwnd, MSG_READY + 1, 0, 0);
+            },
+            (0x74, ..) | (0x52, true, _) => {
+                self.remember();
+                self.start();
+            }
+            (0xBB | 0x6B, true, _) => self.set_zoom(self.zoom * 1.1),
+            (0xBD | 0x6D, true, _) => self.set_zoom(self.zoom / 1.1),
+            (0x30 | 0x60, true, _) => self.set_zoom(1.0),
+            (0x26, false, false) => self.scroll_by(0.0, -60.0),
+            (0x28, false, false) => self.scroll_by(0.0, 60.0),
+            (0x25, false, false) => self.scroll_by(-60.0, 0.0),
+            (0x27, false, false) => self.scroll_by(60.0, 0.0),
+            (0x20, ..) => self.scroll_by(0.0, if shift { -page } else { page }),
+            (0x21, ..) => self.scroll_by(0.0, -page),
+            (0x22, ..) => self.scroll_by(0.0, page),
+            (0x24, ..) => self.scroll_by(0.0, -1e9),
+            (0x23, ..) => self.scroll_by(0.0, 1e9),
+            (0x08, ..) => self.step(-1),
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// A brass ring on dark, drawn here so there is no icon file to ship.
+fn icon() -> H {
+    const N: usize = 64;
+    let mut px = vec![0u32; N * N];
+    let mut c = Canvas { w: N as i32, h: N as i32, px: &mut px };
+    let all = Px(0, 0, N as i32, N as i32);
+    c.fill(all, all, BG, 14.0);
+    c.border(Px(13, 13, 51, 51), all, [6.0; 4], [BRASS; 4], 19.0);
+    c.fill(Px(27, 27, 37, 37), all, BRASS, 5.0);
+    // An icon image: header, rows from the bottom up, then an unused mask.
+    let mut b: Vec<u8> = vec![];
+    for v in [40u32, N as u32, 2 * N as u32, 1 | 32 << 16, 0, 0, 0, 0, 0, 0] {
+        b.extend(v.to_le_bytes());
+    }
+    for y in (0..N).rev() {
+        for x in 0..N {
+            b.extend(px[y * N + x].to_le_bytes());
+        }
+    }
+    b.resize(b.len() + N * N / 8, 0);
+    unsafe { CreateIconFromResourceEx(b.as_ptr(), b.len() as u32, 1, 0x0003_0000, 0, 0, 0) }
+}
+
+fn point(l: isize) -> (i32, i32) {
+    (l as i16 as i32, (l >> 16) as i16 as i32)
+}
+
+/// Save the window, address bar included, as a BMP file.
+unsafe fn save(hwnd: H, path: &str) {
+    let mut r = RECT::default();
+    GetClientRect(hwnd, &mut r);
+    let (w, h) = (r.right, r.bottom);
+    let info = BITMAPINFO { biSize: 40, biWidth: w, biHeight: h, biPlanes: 1, biBitCount: 32, ..Default::default() };
+    let dc = CreateCompatibleDC(null_mut());
+    let mut bits = null_mut();
+    let bmp = CreateDIBSection(dc, &info, 0, &mut bits, null_mut(), 0);
+    if bits.is_null() {
+        return;
+    }
+    SelectObject(dc, bmp);
+    // Client area only, drawn in full.
+    PrintWindow(hwnd, dc, 3);
+    GdiFlush();
+    let data = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
+    let mut f: Vec<u8> = b"BM".to_vec();
+    for v in [54 + data.len() as u32, 0, 54, 40, w as u32, h as u32, 1 | 32 << 16, 0, data.len() as u32, 0, 0, 0, 0] {
+        f.extend(v.to_le_bytes());
+    }
+    f.extend_from_slice(data);
+    if let Err(e) = std::fs::write(path, f) {
+        eprintln!("cannot write {path}: {e}");
+    }
+    DeleteDC(dc);
+    DeleteObject(bmp);
+}
+
+unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
+    match m {
+        // Paint
+        0x0F => {
+            let mut p: PAINTSTRUCT = std::mem::zeroed();
+            let dc = BeginPaint(h, &mut p);
+            with(|b| b.paint(dc));
+            EndPaint(h, &p);
+            return 0;
+        }
+        // Print, for snapshots
+        0x0317 | 0x0318 => {
+            with(|b| b.paint(w as H));
+            if m == 0x0318 {
+                return 0;
+            }
+        }
+        0x14 => return 1,
+        // Size
+        0x05 => {
+            if w != 1 {
+                with(|b| b.resized());
+            }
+            return 0;
+        }
+        // Moved to a screen with another scale
+        0x02E0 => {
+            with(|b| {
+                b.dpi = (w & 0xFFFF) as f32 / 96.0;
+                b.scaled.clear();
+                b.size = (0, 0);
+            });
+            let r = &*(l as *const RECT);
+            SetWindowPos(h, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, 0x14);
+            with(|b| {
+                b.size.0 = 0;
+                b.resized()
+            });
+            return 0;
+        }
+        // Smallest window
+        0x24 => {
+            let p = l as *mut POINT;
+            *p.add(3) = POINT { x: 420, y: 320 };
+            return 0;
+        }
+        0x0200 => {
+            let (x, y) = point(l);
+            with(|b| b.moved(x, y));
+            return 0;
+        }
+        0x02A3 => {
+            with(|b| {
+                b.hot = Hot::None;
+                b.link = None;
+                b.redraw()
+            });
+            return 0;
+        }
+        0x0201 => {
+            SetFocus(h);
+            let (x, y) = point(l);
+            with(|b| b.down(x, y));
+            return 0;
+        }
+        0x0202 => {
+            let (x, y) = point(l);
+            with(|b| b.up(x, y));
+            return 0;
+        }
+        // Side buttons
+        0x020C => {
+            with(|b| b.step(if w >> 16 & 1 == 1 { -1 } else { 1 }));
+            return 1;
+        }
+        // Wheel, and tilt
+        0x020A | 0x020E => {
+            let d = (w >> 16) as i16 as f32 / 120.0;
+            with(|b| {
+                if m == 0x020E {
+                    b.scroll_by(d * 80.0, 0.0)
+                } else if w & 8 != 0 {
+                    b.set_zoom(b.zoom * 1.1f32.powf(d))
+                } else if w & 4 != 0 {
+                    b.scroll_by(-d * 100.0, 0.0)
+                } else {
+                    b.scroll_by(0.0, -d * 100.0)
+                }
+            });
+            return 0;
+        }
+        0x0100 | 0x0104 => {
+            if with(|b| b.key(w, m == 0x0104)).unwrap_or(false) {
+                return 0;
+            }
+        }
+        // Colours of the address bar
+        0x0133 => {
+            if let Some(brush) = B.with(|b| b.try_borrow().ok().and_then(|b| b.as_ref().map(|b| b.edit_brush))) {
+                SetTextColor(w as H, 0x00CF_DFE9);
+                SetBkColor(w as H, FIELD.0 as u32 | (FIELD.1 as u32) << 8 | (FIELD.2 as u32) << 16);
+                return brush as isize;
+            }
+        }
+        MSG_READY => {
+            with(|b| b.news());
+            return 0;
+        }
+        // Put the cursor in the address bar
+        0x8002 => {
+            if let Some(e) = with(|b| b.edit) {
+                SetFocus(e);
+                SendMessageW(e, 0xB1, 0, -1);
+            }
+            return 0;
+        }
+        0x0113 => {
+            KillTimer(h, w);
+            if w == TIMER_RELAYOUT {
+                with(|b| {
+                    b.relayout();
+                    if let Some(g) = b.goto.clone() {
+                        b.jump(&g);
+                    }
+                    b.redraw();
+                });
+            } else if w == TIMER_SNAP {
+                if let Some(path) = with(|b| b.snap.take()).flatten() {
+                    save(h, &path);
+                    DestroyWindow(h);
+                }
+            }
+            return 0;
+        }
+        0x02 => {
+            PostQuitMessage(0);
+            return 0;
+        }
+        _ => {}
+    }
+    DefWindowProcW(h, m, w, l)
+}
+
+unsafe extern "system" fn edit_box(h: H, m: u32, w: usize, l: isize) -> isize {
+    let old = B.with(|b| b.try_borrow().ok().and_then(|b| b.as_ref().map(|b| b.old_edit)));
+    let Some(old) = old else {
+        // Busy: the browser itself is talking to the box, and the stock behaviour is what it wants.
+        return OLD.with(|o| CallWindowProcW(o.get(), h, m, w, l));
+    };
+    OLD.with(|o| o.set(old));
+    let main = with(|b| b.hwnd).unwrap_or(null_mut());
+    match (m, w) {
+        (0x0100, 0x0D) => {
+            let mut t = vec![0u16; GetWindowTextLengthW(h) as usize + 1];
+            let n = GetWindowTextW(h, t.as_mut_ptr(), t.len() as i32);
+            let typed = String::from_utf16_lossy(&t[..n as usize]);
+            SetFocus(main);
+            with(|b| b.open(&url::from_typed(&typed)));
+            return 0;
+        }
+        (0x0100, 0x1B) => {
+            with(|b| b.show_address());
+            SetFocus(main);
+            return 0;
+        }
+        (0x0100, 0x41) if GetKeyState(0x11) < 0 => {
+            SendMessageW(h, 0xB1, 0, -1);
+            return 0;
+        }
+        // No beep for keys handled above.
+        (0x0102, 0x0D | 0x1B | 0x01) => return 0,
+        (0x0100, 0x74 | 0x21 | 0x22) => return SendMessageW(main, m, w, l),
+        (0x0104, 0x25 | 0x27) => return SendMessageW(main, m, w, l),
+        (0x020A, _) => return SendMessageW(main, m, w, l),
+        _ => {}
+    }
+    CallWindowProcW(old, h, m, w, l)
+}
+
+thread_local!(static OLD: std::cell::Cell<isize> = const { std::cell::Cell::new(0) });

@@ -1,0 +1,223 @@
+//! Fetching pages and pictures. HTTP and TLS are Windows' own (WinHTTP), and so are the picture decoders (WIC).
+
+use super::ffi::*;
+use crate::raster::Bitmap;
+use crate::url;
+use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
+
+const MAX_BODY: usize = 40 << 20;
+
+pub struct Reply {
+    pub url: String,
+    pub status: u32,
+    pub kind: String,
+    pub body: Vec<u8>,
+}
+
+fn session() -> H {
+    static S: OnceLock<usize> = OnceLock::new();
+    *S.get_or_init(|| unsafe {
+        let agent = wide("Mozilla/5.0 (Windows NT 10.0; Win64; x64) pwb/0.2 (+https://github.com/printedwicked/pw-browser)");
+        let s = WinHttpOpen(agent.as_ptr(), 4, null(), null(), 0);
+        WinHttpSetTimeouts(s, 8000, 8000, 15000, 20000);
+        // Unpack gzip and deflate; allow HTTP/2.
+        for (o, v) in [(118u32, 3u32), (133, 1)] {
+            WinHttpSetOption(s, o, &v as *const u32 as _, 4);
+        }
+        s as usize
+    }) as H
+}
+
+struct Handle(H);
+impl Drop for Handle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { WinHttpCloseHandle(self.0) };
+        }
+    }
+}
+
+pub fn fetch(address: &str, referrer: Option<&str>) -> Result<Reply, String> {
+    let address = url::without_fragment(address);
+    if address.starts_with("data:") {
+        return data_url(address).ok_or_else(|| "This data address is damaged.".into());
+    }
+    if let Some(path) = address.strip_prefix("file:///") {
+        // A page from the web may not read files on this computer.
+        if referrer.map_or(false, |r| !r.starts_with("file:")) {
+            return Err("Web pages can't open files on this computer.".into());
+        }
+        let path = url::decode(path.split('?').next().unwrap_or(path));
+        let body = std::fs::read(&path).map_err(|e| format!("Couldn't read {path}: {e}"))?;
+        let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+        let kind = match ext.as_str() {
+            "htm" | "html" | "shtml" | "xhtml" => "text/html",
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" => "image/any",
+            "css" => "text/css",
+            _ => "text/plain",
+        };
+        return Ok(Reply { url: address.into(), status: 200, kind: kind.into(), body });
+    }
+    let (scheme, host, path) = url::split(address).ok_or("That isn't a web address.")?;
+    let secure = match scheme {
+        "https" => true,
+        "http" => false,
+        _ => return Err(format!("This browser can't open {scheme} addresses.")),
+    };
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let (name, port) = match host.rsplit_once(':') {
+        Some((n, p)) if !n.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => (n, p.parse().map_err(|_| "Bad port number.")?),
+        _ => (host, if secure { 443 } else { 80 }),
+    };
+    // Spaces and non-ASCII letters in the path travel as %XX.
+    let mut clean = String::new();
+    for b in if path.starts_with('/') { path.to_string() } else { format!("/{path}") }.bytes() {
+        if b <= b' ' || b >= 0x7f || b == b'"' || b == b'<' || b == b'>' {
+            clean.push_str(&format!("%{b:02X}"));
+        } else {
+            clean.push(b as char);
+        }
+    }
+    unsafe {
+        let conn = Handle(WinHttpConnect(session(), wide(name).as_ptr(), port, 0));
+        if conn.0.is_null() {
+            return Err(why(GetLastError(), name));
+        }
+        let from = referrer.filter(|r| r.starts_with("http")).map(wide);
+        let req = Handle(WinHttpOpenRequest(
+            conn.0,
+            wide("GET").as_ptr(),
+            wide(&clean).as_ptr(),
+            null(),
+            from.as_ref().map_or(null(), |v| v.as_ptr()),
+            null(),
+            // Escape nothing further, and use TLS for https.
+            0x40 | if secure { 0x0080_0000 } else { 0 },
+        ));
+        if req.0.is_null() {
+            return Err(why(GetLastError(), name));
+        }
+        let head = wide("Accept: text/html,application/xhtml+xml,text/css,image/webp,image/*,*/*;q=0.8\r\nAccept-Language: en-US,en;q=0.9");
+        if WinHttpSendRequest(req.0, head.as_ptr(), u32::MAX, null(), 0, 0, 0) == 0 || WinHttpReceiveResponse(req.0, null_mut()) == 0 {
+            return Err(why(GetLastError(), name));
+        }
+        let (mut status, mut n) = (0u32, 4u32);
+        WinHttpQueryHeaders(req.0, 19 | 0x2000_0000, null(), &mut status as *mut u32 as _, &mut n, null_mut());
+        let mut buf = vec![0u16; 1024];
+        let mut n = (buf.len() * 2) as u32;
+        let kind = if WinHttpQueryHeaders(req.0, 1, null(), buf.as_mut_ptr() as _, &mut n, null_mut()) != 0 {
+            String::from_utf16_lossy(&buf[..n as usize / 2]).to_ascii_lowercase()
+        } else {
+            String::new()
+        };
+        let mut buf = vec![0u16; 8192];
+        let mut n = (buf.len() * 2) as u32;
+        let last = if WinHttpQueryOption(req.0, 34, buf.as_mut_ptr() as _, &mut n) != 0 {
+            String::from_utf16_lossy(&buf[..n as usize / 2]).trim_end_matches('\0').to_string()
+        } else {
+            address.to_string()
+        };
+        let mut body = vec![];
+        let mut chunk = vec![0u8; 65536];
+        loop {
+            let mut got = 0u32;
+            if WinHttpReadData(req.0, chunk.as_mut_ptr() as _, chunk.len() as u32, &mut got) == 0 {
+                if body.is_empty() {
+                    return Err(why(GetLastError(), name));
+                }
+                break;
+            }
+            if got == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..got as usize]);
+            if body.len() > MAX_BODY {
+                return Err("That file is too large to show.".into());
+            }
+        }
+        Ok(Reply { url: last, status, kind, body })
+    }
+}
+
+fn why(code: u32, host: &str) -> String {
+    match code {
+        12002 => format!("{host} took too long to answer."),
+        12007 => format!("Couldn't find {host}. Check the spelling, or your connection."),
+        12029 | 12030 => format!("Couldn't connect to {host}."),
+        12175 | 12037 | 12038 | 12045 | 12157 => format!("The connection to {host} isn't secure, so it was stopped."),
+        c => format!("Couldn't load {host} (Windows error {c})."),
+    }
+}
+
+fn data_url(u: &str) -> Option<Reply> {
+    let (meta, data) = u.strip_prefix("data:")?.split_once(',')?;
+    let body = if meta.ends_with(";base64") { base64(&url::decode(data))? } else { url::decode(data).into_bytes() };
+    Some(Reply { url: u.into(), status: 200, kind: meta.trim_end_matches(";base64").to_ascii_lowercase(), body })
+}
+
+fn base64(s: &str) -> Option<Vec<u8>> {
+    let (mut acc, mut bits, mut out) = (0u32, 0, vec![]);
+    for b in s.bytes().filter(|b| !b.is_ascii_whitespace() && *b != b'=') {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        acc = acc << 6 | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// PNG, JPEG, GIF (first frame), BMP, ICO, and WebP where Windows has the codec.
+pub fn decode_image(data: &[u8]) -> Option<Bitmap> {
+    const FACTORY: GUID = GUID(0xcacaf262, 0x9370, 0x4615, [0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a]);
+    const IFACTORY: GUID = GUID(0xec5ec8a9, 0xc395, 0x4314, [0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70]);
+    const PBGRA: GUID = GUID(0x6fddc324, 0x4e03, 0x4bfe, [0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x10]);
+    if data.is_empty() || data.len() > u32::MAX as usize {
+        return None;
+    }
+    unsafe {
+        CoInitializeEx(null(), 0);
+        let (mut fac, mut dec, mut frame, mut conv) = (null_mut(), null_mut(), null_mut(), null_mut());
+        let mut out = None;
+        let stream = SHCreateMemStream(data.as_ptr(), data.len() as u32);
+        if !stream.is_null() && CoCreateInstance(&FACTORY, null_mut(), 1, &IFACTORY, &mut fac) >= 0 {
+            type FromStream = unsafe extern "system" fn(H, H, *const GUID, u32, *mut H) -> i32;
+            type GetFrame = unsafe extern "system" fn(H, u32, *mut H) -> i32;
+            type NewConv = unsafe extern "system" fn(H, *mut H) -> i32;
+            type Init = unsafe extern "system" fn(H, H, *const GUID, u32, H, f64, u32) -> i32;
+            type Size = unsafe extern "system" fn(H, *mut u32, *mut u32) -> i32;
+            type Copy = unsafe extern "system" fn(H, *const RECT, u32, u32, *mut u8) -> i32;
+            let ok = method::<FromStream>(fac, 4)(fac, stream, null(), 0, &mut dec) >= 0
+                && method::<GetFrame>(dec, 13)(dec, 0, &mut frame) >= 0
+                && method::<NewConv>(fac, 10)(fac, &mut conv) >= 0
+                && method::<Init>(conv, 8)(conv, frame, &PBGRA, 0, null_mut(), 0.0, 0) >= 0;
+            let (mut w, mut h) = (0u32, 0u32);
+            if ok && method::<Size>(conv, 3)(conv, &mut w, &mut h) >= 0 && w > 0 && h > 0 && (w as u64 * h as u64) < 60_000_000 {
+                let mut px = vec![0u32; w as usize * h as usize];
+                if method::<Copy>(conv, 7)(conv, null(), w * 4, w * h * 4, px.as_mut_ptr() as *mut u8) >= 0 {
+                    let mut b = Bitmap { w: w as usize, h: h as usize, px };
+                    // Nothing on a screen needs more than this; it keeps photo pages light.
+                    let big = b.w.max(b.h);
+                    if big > 2600 {
+                        b = crate::raster::scale(&b, b.w * 2600 / big, b.h * 2600 / big);
+                    }
+                    out = Some(b);
+                }
+            }
+        }
+        for o in [conv, frame, dec, fac, stream] {
+            release(o);
+        }
+        out
+    }
+}
