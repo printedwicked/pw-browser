@@ -533,10 +533,9 @@ fn expand_shorthand(name: &str, value: &str, style: &mut Style) {
                 at.push(or(p, "0% 0%"));
                 repeat.push(or(r, "repeat"));
             }
-            if image.iter().any(|i| i != "none") {
-                for (k, v) in [("background-image", image), ("background-size", size), ("background-position", at), ("background-repeat", repeat)] {
-                    style.insert(k.into(), v.join(", "));
-                }
+            // What it says about size and place counts for a picture set later on, too.
+            for (k, v) in [("background-image", image), ("background-size", size), ("background-position", at), ("background-repeat", repeat)] {
+                style.insert(k.into(), v.join(", "));
             }
             style.insert(name.into(), value.into());
         }

@@ -85,9 +85,11 @@ pub struct Lay {
     pub solid: f32,
     /// `filter`, worked into one sum: for each of red, green and blue, how much of each goes in and what is added.
     pub filter: Option<[[f32; 4]; 3]>,
+    /// How far the blur spreads, in CSS pixels.
+    pub blur: f32,
 }
 
-pub const PLAIN: Lay = Lay { at: (0.5, 0.5), off: (0.0, 0.0), mix: Mix::Plain, fade: None, solid: 1.0, filter: None };
+pub const PLAIN: Lay = Lay { at: (0.5, 0.5), off: (0.0, 0.0), mix: Mix::Plain, fade: None, solid: 1.0, filter: None, blur: 0.0 };
 
 #[derive(Debug, Clone)]
 pub enum Paint {
@@ -195,6 +197,38 @@ impl Frag {
 
     fn margin(&self, side: usize) -> f32 {
         self.m[side].unwrap_or(0.0)
+    }
+
+    /// Everything drawn grows or shrinks around a point.
+    fn scale(&mut self, ox: f32, oy: f32, sx: f32, sy: f32) {
+        if (sx - 1.0).abs() < 1e-4 && (sy - 1.0).abs() < 1e-4 {
+            return;
+        }
+        let k = sx.min(sy);
+        let fit = |r: &mut Rect| *r = Rect::new(ox + (r.x - ox) * sx, oy + (r.y - oy) * sy, r.w * sx, r.h * sy);
+        for i in self.items.iter_mut().chain(self.top.iter_mut().map(|t| &mut t.1)) {
+            fit(&mut i.r);
+            if let Some(c) = &mut i.clip {
+                fit(c);
+            }
+            match &mut i.paint {
+                Paint::Rect { radius, .. } | Paint::Gradient { radius, .. } | Paint::Image { radius, .. } => *radius *= k,
+                Paint::Border { width, radius, .. } => {
+                    *radius *= k;
+                    *width = width.map(|w| w * k);
+                }
+                Paint::Text { font, .. } => {
+                    let mut f = Font::clone(font);
+                    f.size10 = ((f.size10 as f32 * k).round() as u32).max(1);
+                    *font = std::sync::Arc::new(f);
+                }
+            }
+        }
+        self.links.iter_mut().for_each(|l| fit(&mut l.r));
+        self.anchors.iter_mut().for_each(|a| a.1 = oy + (a.1 - oy) * sy);
+        for a in &mut self.abs {
+            (a.x, a.y) = (ox + (a.x - ox) * sx, oy + (a.y - oy) * sy);
+        }
     }
 
     /// Stretch the box itself to a new height; its content stays where it is.
@@ -1428,7 +1462,9 @@ impl Engine<'_> {
             let dy = self.len(n, "top", want.cbh).or_else(|| self.len(n, "bottom", want.cbh).map(|r| -r)).unwrap_or(0.0);
             f.shift(dx, dy);
         }
-        if let Some((tx, ty)) = self.translate(&transform, n, bw, h) {
+        if let Some([sx, sy, tx, ty]) = self.moves(n, bw, h) {
+            let (at, off) = self.spot(n, self.get(n, "transform-origin"), 0.5);
+            f.scale(bw * at.0 + off.0, h * at.1 + off.1, sx, sy);
             f.shift(tx, ty);
         }
         // A positioned box paints after its normal siblings, as one layer.
@@ -1467,24 +1503,74 @@ impl Engine<'_> {
         out
     }
 
-    fn translate(&self, t: &str, n: NodeId, w: f32, h: f32) -> Option<(f32, f32)> {
-        let (mut x, mut y, mut any) = (0.0, 0.0, false);
-        for part in split_top(t, ' ') {
+    /// `transform` as growth and movement, each across and down, around the box's origin. Turning a box away in 3D narrows
+    /// it, and moving it away behind a `perspective` shrinks it; turning it on the flat, and slanting, are left out.
+    fn moves(&self, n: NodeId, w: f32, h: f32) -> Option<[f32; 4]> {
+        let (mut sx, mut sy, mut x, mut y, mut z, mut any) = (1.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, false);
+        let len = |v: &str, base| length::resolve(v.trim(), self.st.font_px(n), Some(base), self.vp).unwrap_or(0.0);
+        let num = |v: Option<&&str>| v.and_then(|v| { let v = v.trim(); v.strip_suffix('%').map_or_else(|| v.parse().ok(), |p| p.parse::<f32>().ok().map(|p| p / 100.0)) });
+        let turn = |v: &str| [("grad", 0.9), ("deg", 1.0), ("turn", 360.0), ("rad", 57.295_78)].iter().find_map(|(u, k)| v.trim().strip_suffix(u)?.parse::<f32>().ok().map(|v| v * k)).unwrap_or(0.0).to_radians().cos().abs();
+        let alone = |k: &str| self.get(n, k).to_string();
+        let (first, second) = (alone("translate"), alone("scale"));
+        if !matches!(first.as_str(), "" | "none") {
+            let v = split_top(&first, ' ');
+            (x, y, any) = (len(&v[0], w), v.get(1).map_or(0.0, |v| len(v, h)), true);
+        }
+        if !matches!(second.as_str(), "" | "none") {
+            let v: Vec<&str> = second.split_whitespace().collect();
+            sx = num(v.first()).unwrap_or(1.0);
+            (sy, any) = (num(v.get(1)).unwrap_or(sx), true);
+        }
+        let mut eye = 0.0;
+        for part in split_top(self.get(n, "transform"), ' ') {
             let Some((name, args)) = part.split_once('(') else { continue };
-            let args: Vec<&str> = args.trim_end_matches(')').split(',').collect();
-            let len = |v: &str, base| length::resolve(v, self.st.font_px(n), Some(base), self.vp).unwrap_or(0.0);
+            let args = split_top(args.strip_suffix(')').unwrap_or(args), ',');
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
             match name {
                 "translate" | "translate3d" => {
-                    x += len(args[0], w);
-                    y += args.get(1).map_or(0.0, |v| len(v, h));
+                    x += sx * len(args[0], w);
+                    y += sy * args.get(1).map_or(0.0, |v| len(v, h));
+                    z += args.get(2).map_or(0.0, |v| len(v, 0.0));
                 }
-                "translateX" => x += len(args[0], w),
-                "translateY" => y += len(args[0], h),
+                "translateX" => x += sx * len(args[0], w),
+                "translateY" => y += sy * len(args[0], h),
+                "translateZ" => z += len(args[0], 0.0),
+                "scale" | "scale3d" => {
+                    let k = num(args.first()).unwrap_or(1.0);
+                    sx *= k;
+                    sy *= num(args.get(1)).unwrap_or(k);
+                }
+                "scaleX" => sx *= num(args.first()).unwrap_or(1.0),
+                "scaleY" => sy *= num(args.first()).unwrap_or(1.0),
+                "rotateY" => sx *= turn(args[0]),
+                "rotateX" => sy *= turn(args[0]),
+                "matrix" if args.len() == 6 => {
+                    let v = |i: usize| num(args.get(i)).unwrap_or(0.0);
+                    // A turned one keeps its size.
+                    (x, y) = (x + sx * v(4), y + sy * v(5));
+                    (sx, sy) = (sx * v(0).hypot(v(1)), sy * v(2).hypot(v(3)));
+                }
+                "perspective" => eye = len(args[0], 0.0),
                 _ => continue,
             }
             any = true;
         }
-        any.then_some((x, y))
+        if !any {
+            return None;
+        }
+        if z != 0.0 {
+            let mut up = self.dom.nodes[n].parent;
+            while let Some(p) = up.filter(|&p| eye == 0.0 && self.dom.is_element(p)) {
+                eye = self.len(p, "perspective", None).unwrap_or(0.0);
+                up = self.dom.nodes[p].parent.filter(|_| self.get(p, "transform-style") == "preserve-3d");
+            }
+            if eye > 0.0 {
+                // Behind the eye there's nothing to see.
+                let k = if z < eye { eye / (eye - z) } else { 0.0 };
+                (sx, sy, x, y) = (sx * k, sy * k, x * k, y * k);
+            }
+        }
+        Some([sx.abs(), sy.abs(), x, y])
     }
 
     /// Lay out the positioned boxes collected in `f`, whose padding box is `w` by `h` at the origin.
@@ -1551,11 +1637,13 @@ impl Engine<'_> {
     fn background(&mut self, n: NodeId, w: f32, h: f32, e: &Edges, f: &mut Frag) {
         let r = Rect::new(0.0, 0.0, w, h);
         let radius = split_top(self.get(n, "border-radius"), ' ').first().and_then(|v| length::resolve(v, self.st.font_px(n), Some(w.min(h)), self.vp)).unwrap_or(0.0).clamp(0.0, w.min(h) / 2.0);
-        let mut add = |paint| f.items.push(Item { r, fixed: false, clip: None, paint });
+        let mut own: Vec<Item> = vec![];
+        let mut add = |paint| own.push(Item { r, fixed: false, clip: None, paint });
         if let Some(color) = self.color(n, "background-color").filter(|c| c.3 > 0) {
             add(Paint::Rect { color, radius });
         }
         // Layers are listed front to back.
+        let lay = self.lay(n);
         let layers = split_top(self.get(n, "background-image"), ',');
         let nth = |k: &str, i: usize| {
             let v = split_top(self.get(n, k), ',');
@@ -1583,7 +1671,7 @@ impl Engine<'_> {
                     }
                 };
                 let (at, off) = self.spot(n, &nth("background-position", i), 0.0);
-                add(Paint::Image { src, fit, radius, lay: Lay { at, off, ..PLAIN } });
+                add(Paint::Image { src, fit, radius, lay: Lay { at, off, ..lay } });
             }
         }
         if e.b.iter().any(|b| *b > 0.0) {
@@ -1594,6 +1682,7 @@ impl Engine<'_> {
             }
             add(Paint::Border { width: e.b, color, radius });
         }
+        f.items.append(&mut own);
     }
 
     /// `right 10px center` and the like: how far along each way (0 to 1), and pixels on top of that.
@@ -1636,6 +1725,11 @@ impl Engine<'_> {
         ((x.0, y.0), (x.1, y.1))
     }
 
+    fn blur(&self, n: NodeId) -> f32 {
+        let v = self.get(n, "filter");
+        v.split("blur(").nth(1).and_then(|v| v.split(')').next()).and_then(|v| length::resolve(v, self.st.font_px(n), None, self.vp)).unwrap_or(0.0).clamp(0.0, 400.0)
+    }
+
     fn lay(&self, n: NodeId) -> Lay {
         let (at, off) = self.spot(n, self.get(n, "object-position"), 0.5);
         let mix = match self.get(n, "mix-blend-mode") {
@@ -1650,7 +1744,7 @@ impl Engine<'_> {
             solid *= self.get(k, "opacity").trim().parse::<f32>().map_or(1.0, |o| o.clamp(0.0, 1.0));
             up = self.dom.nodes[k].parent;
         }
-        Lay { at, off, mix, fade, solid, filter: filter(self.get(n, "filter")) }
+        Lay { at, off, mix, fade, solid, filter: filter(self.get(n, "filter")), blur: self.blur(n) }
     }
 
     fn draw_replaced(&mut self, n: NodeId, w: f32, h: f32, out: &mut Frag) {
@@ -2765,6 +2859,46 @@ mod tests {
         p.items.iter().filter(|i| matches!(i.paint, Paint::Rect { .. })).map(|i| i.r).collect()
     }
 
+    /// fixtures/media.html, with every size as Chrome has it in fixtures/media.txt.
+    #[test]
+    fn pictures_are_sized_as_in_chrome() {
+        struct M;
+        impl Metrics for M {
+            fn width(&mut self, t: &str, f: &Font) -> f32 { t.chars().count() as f32 * f.size10 as f32 / 20.0 }
+            fn vertical(&mut self, f: &Font) -> (f32, f32) { let s = f.size10 as f32 / 10.0; (s * 0.9, s * 0.25) }
+            fn image(&self, s: &str) -> Option<(f32, f32)> { let (w, h) = s.split('.').next()?.split_once('x')?; Some((w.parse().ok()?, h.parse().ok()?)) }
+        }
+        let dom = html::parse_document(include_str!("../fixtures/media.html"));
+        let vp = Viewport { width: 1000.0, height: 800.0 };
+        let st = style::compute(&dom, &style::inline_sheets(&dom), vp);
+        let p = layout(&dom, &st, vp, &mut M);
+        for l in include_str!("../fixtures/media.txt").lines() {
+            let v: Vec<&str> = l.split(' ').collect();
+            let (w, h): (f32, f32) = (v[1].parse().unwrap(), v[2].parse().unwrap());
+            let got: Vec<_> = p.boxes.iter().filter(|b| dom.attr(b.0, "id") == Some(v[0])).map(|b| (b.1.w, b.1.h)).collect();
+            assert!(got.iter().any(|g| (g.0 - w).abs() <= 1.5 && (g.1 - h).abs() <= 1.5), "{l}: {got:?}");
+        }
+    }
+    #[test]
+    fn transforms_grow_and_move() {
+        let at = |css: &str| { let p = page(&format!("<div style='perspective:1000px'><div style='width:100px;height:40px;background:red;{css}'></div></div>"), 400.0); let r = boxes(&p)[0]; [r.x, r.y, r.w, r.h].map(|v| v.round()) };
+        assert_eq!(at("transform:scale(.5)"), [25.0, 10.0, 50.0, 20.0]);
+        assert_eq!(at("transform:translateX(10px) scale(2);transform-origin:0 0"), [10.0, 0.0, 200.0, 80.0]);
+        assert_eq!(at("transform:scale(2) translateX(10px);transform-origin:left top"), [20.0, 0.0, 200.0, 80.0]);
+        // Twice as far from the eye: half the size, and half the way across.
+        assert_eq!(at("transform:translate3d(60px,0,-1000px)"), [55.0, 10.0, 50.0, 20.0]);
+        assert_eq!(at("transform:rotateY(60deg)"), [25.0, 0.0, 50.0, 40.0]);
+        assert_eq!(at("scale:50%;translate:4px 6px"), [29.0, 16.0, 50.0, 20.0]);
+        assert_eq!(at("transform:none"), [0.0, 0.0, 100.0, 40.0]);
+    }
+    #[test]
+    fn backgrounds_keep_their_size() {
+        let fit = |css: &str| page(&format!("<div style='width:100px;height:40px;{css}'></div>"), 400.0).items.iter().find_map(|i| if let Paint::Image { fit, lay, .. } = &i.paint { Some((*fit, lay.at, lay.off, lay.blur)) } else { None }).unwrap();
+        // A picture set after the shorthand that said how it should sit.
+        assert_eq!(fit("background:#000 center/cover no-repeat;background-image:url(a.png)").0, Fit::Cover);
+        assert_eq!(fit("background:url(a.png) right 10px top/50% auto no-repeat"), (Fit::Size(Some(50.0), None, false, false), (1.0, 0.0), (-10.0, 0.0), 0.0));
+        assert_eq!(fit("background:url(a.png);filter:blur(6px)"), (Fit::Size(None, None, true, true), (0.0, 0.0), (0.0, 0.0), 6.0));
+    }
     #[test]
     fn filters_add_up() {
         let m = super::filter("invert(1) hue-rotate(180deg) saturate(1)").unwrap();

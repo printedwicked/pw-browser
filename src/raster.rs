@@ -157,6 +157,42 @@ impl Canvas<'_> {
     }
 }
 
+/// Smear a picture over `r` pixels. A wide blur is worked out on a smaller copy: nobody can tell.
+pub fn blurred(img: &Bitmap, r: f32) -> Bitmap {
+    let f = ((r / 4.0) as usize).clamp(1, 16);
+    let mut b = if f > 1 { scale(img, (img.w / f).max(1), (img.h / f).max(1)) } else { img.clone() };
+    // Three plain averages in a row come very close to the real curve.
+    let n = ((r / f as f32) * 0.94).round().max(1.0) as usize;
+    for _ in 0..3 {
+        b.px = smear(&b.px, b.w, b.h, n);
+        b.px = smear(&b.px, b.h, b.w, n);
+    }
+    if f > 1 { stretch(&b, img.w, img.h) } else { b }
+}
+
+/// Average each pixel with `n` neighbours on either side along its row, and hand the picture back on its side.
+fn smear(px: &[u32], w: usize, h: usize, n: usize) -> Vec<u32> {
+    let mut out = vec![0; px.len()];
+    let all = (2 * n + 1) as u32;
+    let part = |p: u32| [p >> 24, p >> 16 & 255, p >> 8 & 255, p & 255];
+    for y in 0..h {
+        let row = &px[y * w..][..w];
+        let at = |i: isize| part(row[i.clamp(0, w as isize - 1) as usize]);
+        let mut sum = [0u32; 4];
+        for i in -(n as isize)..=n as isize {
+            let p = at(i);
+            (0..4).for_each(|k| sum[k] += p[k]);
+        }
+        for x in 0..w {
+            let v = sum.map(|s| (s + all / 2) / all);
+            out[x * h + y] = v[0] << 24 | v[1] << 16 | v[2] << 8 | v[3];
+            let (new, old) = (at((x + n + 1) as isize), at(x as isize - n as isize));
+            (0..4).for_each(|k| sum[k] = sum[k] + new[k] - old[k]);
+        }
+    }
+    out
+}
+
 /// Run a picture's colours through a filter.
 pub fn filtered(img: &Bitmap, m: &[[f32; 4]; 3]) -> Bitmap {
     let px = img.px.iter().map(|&p| {
@@ -342,6 +378,12 @@ mod tests {
         assert_eq!(size(Fit::Size(None, None, false, false), (1.0, 0.0), (-10.0, 5.0), 1.0), Px(50, 5, 90, 25));
         assert_eq!(size(Fit::Size(Some(20.0), None, true, true), (0.0, 0.0), (0.0, 0.0), 2.0), Px(0, 0, 40, 20));
         assert_eq!(size(Fit::Down, (0.5, 0.5), (0.0, 0.0), 1.0), Px(30, 40, 70, 60));
+        // A blur spreads one bright pixel and loses nothing on the way.
+        let mut one = Bitmap { w: 41, h: 41, px: vec![0xFF00_0000; 41 * 41] };
+        one.px[20 * 41 + 20] = 0xFFFF_FFFF;
+        let b = blurred(&one, 1.0);
+        assert!((b.w, b.h) == (41, 41) && b.px[20 * 41 + 20] & 255 > b.px[20 * 41 + 22] & 255 && b.px[20 * 41 + 22] & 255 > 0 && b.px[0] == 0xFF00_0000);
+        assert!(blurred(&Bitmap { w: 90, h: 60, px: vec![0xFF80_4020; 5400] }, 40.0).px.iter().all(|p| *p == 0xFF80_4020));
         let t = tiled(&Bitmap { w: 2, h: 1, px: vec![1, 2] }, 2, 2);
         assert_eq!((t.w, t.h, t.px), (4, 2, vec![1, 2, 1, 2, 1, 2, 1, 2]));
     }

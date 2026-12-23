@@ -13,7 +13,9 @@ First target: draw the printedwicked.com home page the way Chrome does. No JavaS
 | 3. Layout | block, inline, floats, flex, grid, tables, positioning (`src/layout.rs`) | working, tested |
 | 4. Paint | boxes, pictures and text into a window (`src/raster.rs`, `src/win/`) | working on Windows |
 
-Not there yet: JavaScript, attaching files to forms, SVG pictures, web fonts, playing video in the page.
+Not there yet: attaching files to forms, SVG pictures and masks, web fonts, `<picture>` choices, turning things on the flat (`rotate`), video that a page feeds in through scripts. Films play in a window of their own.
+
+`fixtures/media.html` holds 87 pictures, films and frames in every common arrangement; a test keeps their sizes the same as Chrome's (`fixtures/media.txt`).
 
 ## What the browser adds
 
@@ -22,9 +24,10 @@ Not there yet: JavaScript, attaching files to forms, SVG pictures, web fonts, pl
 | Inspect (F12) | every request, editable and re-sendable to sites on the My sites list only; hold mode; a lesson |
 | Claude (F2) | side panel through the Claude Code sign-in on this computer; restyles a site, keeps, finds and opens pages |
 | Save, `shelf`, `digest` | pages read for 30 seconds or kept, searchable; a daily digest, readable aloud; full copy to PW Archive |
-| Map | a site as a tree, layers up and down; drag branches into a ZIM (`src/zim.rs`, checked with libzim) |
+| Map | a site as a tree, layers up and down; drag branches into a ZIM (`src/zim.rs`, checked with libzim); videos over 90 seconds on top, with length and size, as rows or thumbnails |
 | Crawl (Ctrl+K) | a spider walks the page and marks what it finds; beside it, the pages you've read and kept drawn as a brain. *Follow the site* sends it on from page to page |
-| Video | copies plain video files and unlocked HLS; anything copy-protected is left alone |
+| Video | a player with buttons (`src/win/player.rs`) for plain files and HLS; copies plain video files and unlocked HLS; anything copy-protected is left alone |
+| Rate meter | bytes down and up a second, at the bottom of the window, in the map and in the player |
 | Relief dock, `bench`, `pins` | pictures to MeshSmith for depth maps, or mocked up on the shop's live list of blanks |
 | Private (Ctrl+Shift+H) | its own encrypted history, pins and watch-later queue |
 | `work` | workspaces, opened in the everyday browser |
