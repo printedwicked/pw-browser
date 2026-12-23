@@ -234,7 +234,7 @@ pub fn run(address: Option<&str>, snap: Option<&str>) {
         let lesson = address.and_then(|a| a.strip_prefix("lesson:")).and_then(|n| n.parse::<usize>().ok()).filter(|_| snap.is_some());
         wire::load_sites();
         // `drag:`, `mock:` or `map:` before an address does that to the page before the picture is taken.
-        let (act, address) = match address.and_then(|a| a.split_once(':')).filter(|a| snap.is_some() && ["drag", "mock", "map", "wait", "find", "thumbs", "form", "tabs", "press", "crawl", "follow", "pane"].contains(&a.0)) {
+        let (act, address) = match address.and_then(|a| a.split_once(':')).filter(|a| snap.is_some() && ["drag", "mock", "map", "wait", "find", "thumbs", "form", "tabs", "press", "crawl", "follow", "pane", "secret", "status"].contains(&a.0)) {
             Some((a, rest)) => (a.to_string(), Some(rest)),
             None => (String::new(), address),
         };
@@ -490,6 +490,7 @@ impl Browser {
     fn flip_private(&mut self) {
         let on = !private::on();
         private::ON.store(on, SeqCst);
+        private::LET_IN.store(0, SeqCst);
         self.driven_here = false;
         panel::label_drive(self.may_drive());
         // The spider stops at once; its pane goes with the next message.
@@ -741,7 +742,7 @@ impl Browser {
             for v in &list {
                 private::later(v, &page, &title);
             }
-            return self.say(format!("{} in line. It'll be ready on your private page.", list.len()));
+            return self.say(format!("{} in line. It'll be ready on your Status page.", list.len()));
         }
         self.say("Getting the video...".into());
         self.away(move |send| {
@@ -864,7 +865,7 @@ impl Browser {
             4 => {
                 if let Some(l) = link {
                     private::later(&l, &from, "");
-                    self.say("In line. It'll be ready on your private page.".into());
+                    self.say("In line. It'll be ready on your Status page.".into());
                 }
             }
             5 => {
@@ -885,7 +886,7 @@ impl Browser {
             7 => {
                 if private::on() {
                     private::later(&from, &from, &title);
-                    return self.say("In line. It'll be ready on your private page.".into());
+                    return self.say("In line. It'll be ready on your Status page.".into());
                 }
                 self.say("Asking PW Archive for the video...".into());
                 self.archive_as(from, title, None, "media");
@@ -1816,7 +1817,7 @@ impl Browser {
 
     fn show_address(&self) {
         let u = self.history.get(self.at).map_or("", |e| e.url.as_str());
-        unsafe { SetWindowTextW(self.edit, wide(if u == "about:home" { "" } else { u }).as_ptr()) };
+        unsafe { SetWindowTextW(self.edit, wide(if u == "about:home" || u == "about:private" { "" } else { u }).as_ptr()) };
     }
 
     // ---- drawing
@@ -2221,7 +2222,7 @@ impl Browser {
         if !from_web && private::on() && l.starts_with(&locker::address("")) {
             return self.watch(l.to_string());
         }
-        if !from_web && l == "about:private?sign=in" {
+        if !from_web && l == "about:status?sign=in" {
             unsafe { PostMessageW(self.hwnd, MSG_ASK, 0, 0) };
             return;
         }
@@ -2742,6 +2743,25 @@ unsafe fn rehearse(h: H) -> bool {
             }
             SendMessageW(h, 0x020A, (-240i32 as u32 as usize) << 16, 0);
             wait(2000, "")
+        }
+        // Private mode's new tab; and from there its Status page, signed in to a test archive.
+        "secret" => {
+            with(|b| b.flip_private());
+            wait(2500, "")
+        }
+        "status" => {
+            with(|b| b.flip_private());
+            if let (Ok(_), Ok(key)) = (std::env::var("PWB_HOME"), std::env::var("PWB_ARCHIVE_KEY")) {
+                std::thread::spawn(move || private::signed_in(archive::sign_in(&key)));
+            }
+            wait(12_000, "status2")
+        }
+        "status2" => {
+            let l = at((30.0 * with(|b| b.dpi).unwrap_or(1.0)) as i32, with(|b| b.top() + b.px(22.0)).unwrap_or(0));
+            for m in [0x0200, 0x0201, 0x0202] {
+                SendMessageW(h, m, 0, l);
+            }
+            wait(2500, "")
         }
         // Three tabs, one opened behind, and one closed.
         "tabs" => {

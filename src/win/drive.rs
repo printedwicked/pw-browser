@@ -130,8 +130,8 @@ unsafe fn obey(h: H, line: &str) -> Option<Result<String, String>> {
     let going = |ok: bool, why: &str| if ok { Ok("going".to_string()) } else { Err(why.to_string()) };
     Some(match word {
         "open" => {
-            let to = if rest == "about:private" { rest.into() } else { url::from_typed(rest) };
-            let web = to.starts_with("http://") || to.starts_with("https://") || to == if private { "about:private" } else { "about:home" };
+            let to = if rest == "about:private" || rest == "about:status" { rest.into() } else { url::from_typed(rest) };
+            let web = to.starts_with("http://") || to.starts_with("https://") || (private && (to == "about:private" || to == "about:status")) || (!private && to == "about:home");
             if web && !rest.is_empty() {
                 with(|b| b.open(&to))?;
             }

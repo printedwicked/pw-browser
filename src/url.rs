@@ -87,7 +87,7 @@ pub fn from_typed(text: &str) -> String {
     if t == "bench" || t == "pins" || t == "work" {
         return format!("about:{t}");
     }
-    for (word, page) in [("shelf ", "about:shelf?q="), ("pins ", "about:pins?u="), ("private ", "about:private?q=")] {
+    for (word, page) in [("shelf ", "about:shelf?q="), ("pins ", "about:pins?u="), ("private ", "about:status?q=")] {
         if let Some(q) = t.strip_prefix(word) {
             return format!("{page}{}", encode(q));
         }

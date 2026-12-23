@@ -36,7 +36,8 @@ pub fn page(address: &str) -> Option<String> {
         "about:bench" => Some(super::bench::page()),
         "about:pins" => Some(super::bench::pins(arg("u"))),
         "about:work" => Some(super::work::page(arg("open"))),
-        "about:private" => super::private::page(&arg),
+        "about:private" => super::private::blank(),
+        "about:status" => super::private::page(&arg),
         "about:signout" => {
             super::cookies::clear();
             Some(format!("<!doctype html><title>Signed out</title>{STYLE}<main><h1>Signed out</h1><p>Every saved sign-in for your own sites is gone from this browser.</p></main>"))

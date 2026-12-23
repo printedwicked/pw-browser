@@ -16,6 +16,8 @@ static NOW: Mutex<String> = Mutex::new(String::new());
 static ALL: Mutex<Option<Vec<Item>>> = Mutex::new(None);
 /// What stands between here and the locker, in words for the page.
 static TROUBLE: Mutex<String> = Mutex::new(String::new());
+/// When the archive last let this browser in; 0 if it hasn't since private mode was turned on.
+pub static LET_IN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// How far the server is with each film: its name there, what it's doing, bytes, and what went wrong.
 static THERE: Mutex<Vec<locker::Kept>> = Mutex::new(vec![]);
 
@@ -125,7 +127,7 @@ fn here() -> bool {
 fn trouble(n: No) -> String {
     match n {
         No::Away => "PW Archive is locked, or the VPN is off. Unlock it at <a href='http://100.64.0.5:8392'>100.64.0.5:8392</a>; the line goes on by itself after that.".into(),
-        No::Key => "PW Archive wants its passphrase. <a href='about:private?sign=in'>Sign in</a>".into(),
+        No::Key => "PW Archive wants its passphrase. <a href='about:status?sign=in'>Sign in</a>".into(),
         No::Old => "PW Archive on the server doesn't have its locker yet.".into(),
         No::Said(s) => s.replace('<', "&lt;"),
     }
@@ -143,7 +145,7 @@ pub fn signed_in(r: Result<bool, String>) {
             set_trouble(String::new());
             work();
         }
-        Ok(false) => set_trouble("That isn't the archive's passphrase. <a href='about:private?sign=in'>Try again</a>".into()),
+        Ok(false) => set_trouble("That isn't the archive's passphrase. <a href='about:status?sign=in'>Try again</a>".into()),
         Err(e) => set_trouble(e),
     }
 }
@@ -167,16 +169,19 @@ pub fn work() {
                 (v.iter().find(|i| i.kind == "w").cloned(), v.iter().any(|i| i.kind == "m" || i.kind == "c" && i.secs == 0))
             });
             let away = !here();
-            if next.is_none() && !(going && away) {
+            // With nothing to do it still asks once, so the page can say how the archive stands.
+            if next.is_none() && !(away && (going || LET_IN.load(SeqCst) == 0)) {
                 break;
             }
             let ok = !away || match locker::list() {
                 Ok(l) => {
                     set_trouble(String::new());
+                    LET_IN.store(shelf::now(), SeqCst);
                     arrived(l);
                     true
                 }
                 Err(n) => {
+                    LET_IN.store(0, SeqCst);
                     set_trouble(trouble(n));
                     false
                 }
@@ -334,6 +339,12 @@ pub fn strip(id: &str) -> Option<Vec<u8>> {
     archive::sealed(&std::fs::read(f).ok()?, true)
 }
 
+/// A new tab in this mode gives nothing away: no names, no sites, no word of the mode itself.
+pub fn blank() -> Option<String> {
+    on().then(|| "<!doctype html><title>New tab</title><style>body{margin:0;background:#101014}a{position:absolute;left:18px;top:14px;color:#3c3c46;font:13px 'Segoe UI',sans-serif;text-decoration:none}a:hover{color:#9a9aa6}</style><a href='about:status'>Status</a>".into())
+}
+
+/// Everything this mode keeps, and how it stands: `about:status`.
 pub fn page(arg: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     if !on() {
         return None;
@@ -392,62 +403,69 @@ pub fn page(arg: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     let safe = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
     let name = |i: &Item| safe(memory::cut(if i.title.trim().is_empty() { &i.url } else { &i.title }, 90));
     let time = |s: u64| if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) };
-    let mut h = String::from("<!doctype html><title>Private</title><style>body{margin:0;background:#101014;color:#c9c9d2;font-family:'Segoe UI',sans-serif}main{max-width:1000px;margin:34px auto;padding:0 28px}h2{font-weight:600;font-size:19px;margin:34px 0 10px;color:#e4e4ee}p{margin:0 0 10px;color:#85858f;line-height:1.6}a{color:#e4e4ee;text-decoration:none}.g{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px}.g div{background:#1a1a21;border-radius:8px;padding:12px 14px}.g a{font-weight:600}.v{background:#1a1a21;border-radius:8px;padding:12px 14px;margin:0 0 12px}.v img{display:block;width:100%;margin:0 0 9px;border-radius:4px}.r{padding:7px 0;border-top:1px solid #26262e}span{display:block;color:#74747e;font-size:13px;margin-top:3px}span a{color:#8f8fa0;font-weight:normal}</style><main>");
+    let mut h = String::from("<!doctype html><title>Status</title><style>body{margin:0;background:#101014;color:#c9c9d2;font-family:'Segoe UI',sans-serif}main{max-width:1000px;margin:34px auto;padding:0 28px}h2{font-weight:600;font-size:19px;margin:34px 0 10px;color:#e4e4ee}p{margin:0 0 10px;color:#85858f;line-height:1.6}a{color:#e4e4ee;text-decoration:none}.g{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px}.g div{background:#1a1a21;border-radius:8px;padding:12px 14px}.g a{font-weight:600}.v{background:#1a1a21;border-radius:8px;padding:12px 14px;margin:0 0 12px}.v img{display:block;width:100%;margin:0 0 9px;border-radius:4px}.r{padding:7px 0;border-top:1px solid #26262e}span{display:block;color:#74747e;font-size:13px;margin-top:3px}span a{color:#8f8fa0;font-weight:normal}</style><main>");
     let find = arg("q").unwrap_or_default().to_lowercase();
     if !find.is_empty() {
         h.push_str(&format!("<h2>Matches for {}</h2>", safe(&find)));
         for i in v.iter().filter(|i| format!("{} {}", i.url, i.title).to_lowercase().contains(&find)).take(200) {
             h.push_str(&format!("<div class=r><a href=\"{}\">{}</a><span>{} &middot; {}</span></div>", safe(&i.url), name(i), safe(url::split(&i.url).map_or("", |x| x.1)), memory::ago(i.when, shelf::now())));
         }
-        return Some(h + "<p><a href='about:private'>Back</a></p></main>");
+        return Some(h + "<p><a href='about:status'>Back</a></p></main>");
     }
     h.push_str("<h2>Pinned</h2><div class=g>");
     for i in v.iter().filter(|i| i.kind == "p") {
-        h.push_str(&format!("<div><a href=\"{}\">{}</a><span>{} &middot; <a href='about:private?unpin={}'>unpin</a></span></div>", safe(&i.url), name(i), safe(url::split(&i.url).map_or("", |x| x.1)), memory::id(&i.url)));
+        h.push_str(&format!("<div><a href=\"{}\">{}</a><span>{} &middot; <a href='about:status?unpin={}'>unpin</a></span></div>", safe(&i.url), name(i), safe(url::split(&i.url).map_or("", |x| x.1)), memory::id(&i.url)));
     }
     h.push_str("</div><p>Press Pin on a page to keep it here. Right-click a link or picture for Watch later.</p><h2>Ready to watch</h2>");
     let busy = NOW.lock().map(|n| n.clone()).unwrap_or_default();
     let (count, here) = (|k: &str| v.iter().filter(|i| i.kind == k).count(), here());
     h.push_str(&if here {
-        "<p>New videos are saved on this computer. <a href='about:private?keep=locker'>Keep them in the PW Archive locker instead</a></p>".to_string()
+        "<p>New videos are saved on this computer. <a href='about:status?keep=locker'>Keep them in the PW Archive locker instead</a></p>".to_string()
     } else {
-        format!("<p>New videos go to your PW Archive locker: encrypted storage, played from there. <a href='about:private?keep=here'>Save on this computer instead</a>{}</p>", if count("r") > 0 { format!(" &middot; <a href='about:private?move=all'>Move the {} saved here to the locker</a>", count("r")) } else { String::new() })
+        format!("<p>New videos go to your PW Archive locker: encrypted storage, played from there. <a href='about:status?keep=here'>Save on this computer instead</a>{}</p>", if count("r") > 0 { format!(" &middot; <a href='about:status?move=all'>Move the {} saved here to the locker</a>", count("r")) } else { String::new() })
     });
     let bad = TROUBLE.lock().map(|t| t.clone()).unwrap_or_default();
-    if !bad.is_empty() && !here {
-        h.push_str(&format!("<p style='color:#e6a45c'>{bad}</p>"));
+    let ok = LET_IN.load(SeqCst);
+    if !here {
+        h.push_str(&if !bad.is_empty() {
+            format!("<p style='color:#e6a45c'><b>Archive: not connected.</b> {bad}</p>")
+        } else if ok > 0 {
+            format!("<p style='color:#8fcf9a'><b>Archive: unlocked, and this browser is signed in.</b> Checked {}.</p>", memory::ago(ok, shelf::now()))
+        } else {
+            "<p style='color:#e6a45c'><b>Archive: not checked yet.</b> <a href='about:status'>Refresh</a> in a few seconds.</p>".into()
+        });
     }
     for i in v.iter().filter(|i| i.kind == "c" && i.secs > 0) {
         let id = memory::id(&i.url);
-        h.push_str(&format!("<div class=v><a href='{}'><img src='about:strip/{id}' alt=''>{}</a><span>{} &middot; in the locker &middot; <a href='about:private?drop={id}'>delete</a></span></div>", locker::address(&i.file), name(i), if i.secs > 1 { time(i.secs) } else { "ready".into() }));
+        h.push_str(&format!("<div class=v><a href='{}'><img src='about:strip/{id}' alt=''>{}</a><span>{} &middot; in the locker &middot; <a href='about:status?drop={id}'>delete</a></span></div>", locker::address(&i.file), name(i), if i.secs > 1 { time(i.secs) } else { "ready".into() }));
     }
     let there = THERE.lock().map(|t| t.clone()).unwrap_or_default();
     let coming: Vec<&Item> = v.iter().filter(|i| i.kind == "c" && i.secs == 0).collect();
     if !coming.is_empty() || count("m") > 0 {
-        h.push_str(&format!("<p>{} on the way to the locker. The server fetches them itself, so this can be closed. <a href='about:private'>Refresh</a></p>", coming.len() + count("m")));
+        h.push_str(&format!("<p>{} on the way to the locker. The server fetches them itself, so this can be closed. <a href='about:status'>Refresh</a></p>", coming.len() + count("m")));
     }
     for i in coming {
         let k = there.iter().find(|k| k.id == i.file);
         let state = match k { Some(k) if k.status == "running" => format!("arriving, {}", site::weight(k.bytes)), _ => "in line at the server".into() };
-        h.push_str(&format!("<div class=r><a href=\"{}\">{}</a><span>{state} &middot; <a href='about:private?drop={}'>remove</a></span></div>", safe(&i.url), name(i), memory::id(&i.url)));
+        h.push_str(&format!("<div class=r><a href=\"{}\">{}</a><span>{state} &middot; <a href='about:status?drop={}'>remove</a></span></div>", safe(&i.url), name(i), memory::id(&i.url)));
     }
     for i in v.iter().filter(|i| i.kind == "r" || i.kind == "m") {
         let id = memory::id(&i.url);
-        h.push_str(&format!("<div class=v><a href='about:private?play={id}'><img src='about:strip/{id}' alt=''>{}</a><span>{} &middot; watched {} time{} &middot; <a href='about:private?drop={id}'>delete</a></span></div>", name(i), time(i.secs), i.n, if i.n == 1 { "" } else { "s" }));
+        h.push_str(&format!("<div class=v><a href='about:status?play={id}'><img src='about:strip/{id}' alt=''>{}</a><span>{} &middot; watched {} time{} &middot; <a href='about:status?drop={id}'>delete</a></span></div>", name(i), time(i.secs), i.n, if i.n == 1 { "" } else { "s" }));
     }
     let wait = v.iter().filter(|i| i.kind == "w").count();
-    h.push_str(&if wait > 0 { format!("<p>{wait} in line. {} <a href='about:private'>Refresh</a></p>", safe(&busy)) } else { "<p>Nothing in line.</p>".into() });
+    h.push_str(&if wait > 0 { format!("<p>{wait} in line. {} <a href='about:status'>Refresh</a></p>", safe(&busy)) } else { "<p>Nothing in line.</p>".into() });
     for i in v.iter().filter(|i| i.kind == "w" || i.kind == "f") {
         let id = memory::id(&i.url);
-        let state = if i.kind == "f" { format!("{} <a href='about:private?again={id}'>Try again</a>", safe(&i.file)) } else { "waiting".into() };
-        h.push_str(&format!("<div class=r><a href=\"{}\">{}</a><span>{state} &middot; <a href='about:private?drop={id}'>remove</a></span></div>", safe(if i.from.is_empty() { &i.url } else { &i.from }), name(i)));
+        let state = if i.kind == "f" { format!("{} <a href='about:status?again={id}'>Try again</a>", safe(&i.file)) } else { "waiting".into() };
+        h.push_str(&format!("<div class=r><a href=\"{}\">{}</a><span>{state} &middot; <a href='about:status?drop={id}'>remove</a></span></div>", safe(if i.from.is_empty() { &i.url } else { &i.from }), name(i)));
     }
     let mut films: Vec<&Item> = v.iter().filter(|i| (i.kind == "r" || i.kind == "m") && i.n > 0).collect();
     films.sort_by_key(|i| std::cmp::Reverse(i.n));
     if !films.is_empty() {
         h.push_str("<h2>Most watched</h2>");
         for i in films.iter().take(10) {
-            h.push_str(&format!("<div class=r><a href='about:private?play={}'>{}</a><span>{} time{}</span></div>", memory::id(&i.url), name(i), i.n, if i.n == 1 { "" } else { "s" }));
+            h.push_str(&format!("<div class=r><a href='about:status?play={}'>{}</a><span>{} time{}</span></div>", memory::id(&i.url), name(i), i.n, if i.n == 1 { "" } else { "s" }));
         }
     }
     // Time by site, over every page of it.
@@ -468,7 +486,7 @@ pub fn page(arg: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     }
     h.push_str("<h2>History</h2><p>To search it, type <b>private</b> and a word in the address bar. Ctrl+Shift+H leaves this mode.</p>");
     for i in v.iter().filter(|i| i.kind == "h").take(100) {
-        h.push_str(&format!("<div class=r><a href=\"{}\">{}</a><span>{} &middot; {} &middot; <a href='about:private?forget={}'>forget</a></span></div>", safe(&i.url), name(i), safe(url::split(&i.url).map_or("", |x| x.1)), memory::ago(i.when, shelf::now()), memory::id(&i.url)));
+        h.push_str(&format!("<div class=r><a href=\"{}\">{}</a><span>{} &middot; {} &middot; <a href='about:status?forget={}'>forget</a></span></div>", safe(&i.url), name(i), safe(url::split(&i.url).map_or("", |x| x.1)), memory::ago(i.when, shelf::now()), memory::id(&i.url)));
     }
     Some(h + "</main>")
 }
