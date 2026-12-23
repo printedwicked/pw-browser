@@ -644,6 +644,11 @@ fn parse_compound(text: &str) -> Option<Compound> {
                     }
                     e = close;
                 }
+                if matches!(name.as_str(), "fullscreen" | "-webkit-full-screen") {
+                    c.attrs.push(("#full".into(), None));
+                    i = e;
+                    continue;
+                }
                 let list = || split_top(arg, ',').iter().filter_map(|x| parse_selector(x)).collect::<Vec<_>>();
                 c.pseudo.push(match (start - i, name.as_str()) {
                     (1, "root") => Pseudo::Root,

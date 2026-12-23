@@ -1110,6 +1110,10 @@ impl Engine<'_> {
 
     /// The image address this engine will ask for.
     fn source(&self, n: NodeId) -> Option<String> {
+        // Playing right here: its frames come under the element's number, as a canvas's do.
+        if self.dom.attr(n, "#film") == Some("live") {
+            return Some(format!("canvas:{n}"));
+        }
         image_source(self.dom, n)
     }
 
@@ -2702,7 +2706,9 @@ pub fn film(dom: &Dom, n: NodeId) -> Option<String> {
 
 /// Something to press play on, not a moving backdrop.
 pub fn plays(dom: &Dom, n: NodeId) -> bool {
-    dom.tag(n) == Some("video") && (dom.attr(n, "controls").is_some() || dom.attr(n, "autoplay").is_none())
+    // One that a script runs has the page's own buttons.
+    let run = dom.attr(n, "#film").is_some_and(|f| f == "live" || dom.attr(n, "controls").is_none());
+    dom.tag(n) == Some("video") && !run && (dom.attr(n, "controls").is_some() || dom.attr(n, "autoplay").is_none())
 }
 
 /// `src`, or the first address of `srcset` or a lazy-loading attribute when `src` is missing or a placeholder.

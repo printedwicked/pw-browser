@@ -46,10 +46,28 @@ pub trait Outside: Send + Sync {
     fn dialog(&self, _kind: &str, _text: &str, _value: &str) -> Option<String> { None }
     /// The graphics card, for one 3D canvas, on the calling thread.
     fn gpu(&self) -> Option<Box<dyn gpu::Device>> { None }
+    /// A film for this element: from an address, or fed by the page. Its news comes as `Ask::Media` with this serial.
+    fn player(&self, _node: NodeId, _serial: u32, _address: Option<&str>, _page: &str, _tx: Sender<Ask>) -> Option<Box<dyn Player>> { None }
+    fn playable(&self, _kind: &str) -> bool { false }
     /// Words as a mask: width, height, how far down the baseline is, and a byte a pixel.
     fn letters(&self, _text: &str, _font: &layout::Font) -> Option<(usize, usize, f32, Vec<u8>)> { None }
 }
+/// A film inside a page. `call` does or tells one thing by name; numbers that aren't known are NaN.
+pub trait Player {
+    fn call(&mut self, what: &str, x: f64, y: f64, z: f64) -> f64;
+    /// What's loaded (-1), can be gone to (-2), was played (-3), or is in one part of the feed.
+    fn ranges(&self, which: i32) -> Vec<(f64, f64)>;
+    /// A new part for the feed, by its kind; -1 if it can't be.
+    fn add(&mut self, kind: &str) -> i32;
+    /// Hand a part its next bytes. The number that news of it will carry, or 0.
+    fn append(&mut self, i: usize, data: &[u8]) -> f64;
+    fn frame(&self) -> Option<Arc<Bitmap>>;
+}
 pub enum Tell {
+    /// A film's next frame, and what to set once it's been taken in.
+    Frame(NodeId, Arc<Bitmap>, Arc<std::sync::atomic::AtomicBool>),
+    /// Fill the screen with the page, or stop.
+    Full(bool),
     /// The document, its style if that changed, and both worked out for a window this size.
     Page(Box<Shot>),
     Picture(String, Arc<Bitmap>), Canvas(NodeId, Arc<Bitmap>), Title(String), Go(String, bool), NewTab(String), Url(String, bool), Step(i32), Scroll(f32, f32),
@@ -69,7 +87,8 @@ pub struct Shot { pub dom: Dom, pub css: Option<String>, pub styles: Arc<Styles>
 #[derive(Debug, Clone, Default)]
 pub struct Ev { pub id: u64, pub kind: &'static str, pub node: NodeId, pub x: f32, pub y: f32, pub key: String, pub code: String, pub button: i32, /// 1 shift, 2 ctrl, 4 alt, 8 repeat
     pub mods: u8, pub value: Option<String> }
-pub enum Ask { Event(Ev), Reply(u32, Result<Resp, String>), /// Its address, itself, and whether it is another site's that this page may show but not read.
+pub enum Ask { Event(Ev), /// From a film: element, serial, what (the engine's own numbers), and a number with it.
+    Media(NodeId, u32, u32, f64), Reply(u32, Result<Resp, String>), /// Its address, itself, and whether it is another site's that this page may show but not read.
     Picture(String, Option<Bitmap>, bool), /// Shown, and how many milliseconds drawing it took.
     Painted(u32), Size(f32, f32), /// Fonts the page asked for have come.
     Fonts, Scrolled(f32, f32), Shown(bool), Hash(String), Stop }
@@ -109,7 +128,7 @@ pub struct Web {
     dirty: bool, css_dirty: bool, stale: bool, css: String, sheets: HashMap<String, String>, extra: HashMap<NodeId, String>, look: String,
     styles: Option<Arc<Styles>>, boxes: HashMap<NodeId, Rect>, pinned: std::collections::HashSet<NodeId>, page: Option<layout::Page>, size: (f32, f32), cost: u32, paint: u32, asked: std::collections::HashSet<String>, queue: Arc<std::sync::Mutex<(Vec<String>, u32)>>, sizes: Arc<HashMap<String, (f32, f32)>>, pub pictures: HashMap<String, Arc<Bitmap>>, metrics: Option<Box<dyn Metrics>>,
     timers: BinaryHeap<std::cmp::Reverse<(Instant, u32)>>, dead: std::collections::HashSet<u32>, frame: bool, next: u32, flying: u32, wanted: bool,
-    pads: HashMap<NodeId, Pad>, cards: HashMap<NodeId, Gl>, /// Pictures from other sites that didn't say this page may read them.
+    players: HashMap<NodeId, (u32, Box<dyn Player>)>, serial: u32, full: Option<NodeId>, pads: HashMap<NodeId, Pad>, cards: HashMap<NodeId, Gl>, /// Pictures from other sites that didn't say this page may read them.
     far: std::collections::HashSet<String>, hook: Val, saved: Option<(String, String)>, modules: HashMap<String, String>, wants: u8, dark: bool,
 }
 impl Host for Web {
@@ -188,7 +207,7 @@ impl Web {
             NodeData::Element { tag, attrs } => {
                 out.push('<');
                 out.push_str(tag);
-                for (k, v) in attrs { out.push(' '); out.push_str(k); out.push_str("=\""); out.push_str(&v.replace('&', "&amp;").replace('\u{a0}', "&nbsp;").replace('"', "&quot;")); out.push('"'); }
+                for (k, v) in attrs.iter().filter(|a| !a.0.starts_with('#')) { out.push(' '); out.push_str(k); out.push_str("=\""); out.push_str(&v.replace('&', "&amp;").replace('\u{a0}', "&nbsp;").replace('"', "&quot;")); out.push('"'); }
                 out.push('>');
                 if matches!(tag.as_str(), "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "source" | "track" | "wbr") { return; }
                 kids(out);
@@ -232,6 +251,11 @@ impl Web {
         self.pinned.clear();
         for (n, r, fixed) in &p.boxes { join(&mut self.boxes, *n, *r); if *fixed { self.pinned.insert(*n); } }
         self.size = (p.width, p.height);
+        for (n, (_, f)) in &mut self.players {
+            // Cut to fit, it's shown larger than its box; then it keeps its own size.
+            let r = self.boxes.get(n).filter(|_| !matches!(st.get(*n, "object-fit"), Some("cover" | "fill" | "none")));
+            f.call("room", r.map_or(0.0, |r| r.w as f64), r.map_or(0.0, |r| r.h as f64), 0.0);
+        }
         let shown: Vec<String> = p.items.iter().filter_map(|i| if let layout::Paint::Image { src, .. } = &i.paint { Some(src.clone()) } else { None }).collect();
         self.page = Some(p);
         self.styles = Some(Arc::new(st));
@@ -297,6 +321,31 @@ fn show(w: &mut Web, n: NodeId) { if let (Some(g), Some(p)) = (w.cards.get_mut(&
 
 type F = fn(&mut Vm, A) -> R<Val>;
 const NATIVES: &[(&str, u32, F, i32)] = &[
+    // ---- films
+    ("filmOpen", 2, |v, a| {
+        let n = node(v, a, 0);
+        let u = if v.arg(a, 1) == Null { None } else { Some(text(v, a, 1)?) };
+        let w = web(v);
+        w.players.remove(&n);
+        // An address in the house is no more for films than for anything else.
+        if u.as_ref().is_some_and(|u| !(u.starts_with("http:") || u.starts_with("https:")) || inside(u) && !inside(&w.url)) || w.players.len() >= 24 { return Ok(Num(0.0)); }
+        w.serial += 1;
+        let i = w.serial;
+        let Some(p) = w.out.player(n, i, u.as_deref(), &w.url, w.tx.clone()) else { return Ok(Num(0.0)) };
+        w.players.insert(n, (i, p));
+        w.stale = true;
+        Ok(Num(i as f64))
+    }, 0),
+    ("filmClose", 1, |v, a| { let n = node(v, a, 0); web(v).players.remove(&n); Ok(Undef) }, 0),
+    ("film", 5, |v, a| { let n = node(v, a, 0); let k = text(v, a, 1)?; let (x, y, z) = (real(v, a, 2), real(v, a, 3), real(v, a, 4)); Ok(match web(v).players.get_mut(&n) { Some(p) => Num(p.1.call(&k, x, y, z)), None => Undef }) }, 0),
+    ("filmRanges", 2, |v, a| { let n = node(v, a, 0); let i = real(v, a, 1) as i32; let l = web(v).players.get(&n).map_or(vec![], |p| p.1.ranges(i)); Ok(v.array(l.into_iter().flat_map(|r| [Num(r.0), Num(r.1)]).collect())) }, 0),
+    ("filmAdd", 2, |v, a| { let n = node(v, a, 0); let k = text(v, a, 1)?; Ok(Num(web(v).players.get_mut(&n).map_or(-1, |p| p.1.add(&k)) as f64)) }, 0),
+    ("filmAppend", 3, |v, a| { let n = node(v, a, 0); let i = real(v, a, 1) as usize; let b = v.bytes_of(v.arg(a, 2)).unwrap_or_default(); Ok(Num(web(v).players.get_mut(&n).map_or(0.0, |p| p.1.append(i, &b)))) }, 0),
+    ("filmPlayable", 1, |v, a| { let k = text(v, a, 0)?; Ok(Bool(web(v).out.playable(&k))) }, 0),
+    // Its frame as it is now, for a canvas to draw: the picture's name.
+    ("filmFrame", 1, |v, a| { let n = node(v, a, 0); let w = web(v); let k = format!("bitmap:film{n}"); Ok(match w.players.get(&n).and_then(|p| p.1.frame()) { Some(p) => { let (x, y) = (p.w as f64, p.h as f64); w.pictures.insert(k.clone(), p); let k = v.text(&k); v.array(vec![k, Num(x), Num(y)]) } None => Null }) }, 0),
+    ("filmSize", 3, |v, a| { let n = node(v, a, 0); let s = (num(v, a, 1), num(v, a, 2)); let w = web(v); Arc::make_mut(&mut w.sizes).insert(format!("canvas:{n}"), s); w.metrics = None; w.touch(n); Ok(Undef) }, 0),
+    ("full", 1, |v, a| { let n = if v.arg(a, 0) == Null { None } else { Some(node(v, a, 0)) }; let w = web(v); w.full = n; w.out.tell(Tell::Full(n.is_some())); Ok(Undef) }, 0),
     ("hook", 1, |v, a| { let f = v.arg(a, 0); v.kept.push(f); web(v).hook = f; Ok(Undef) }, 0),
     // ---- the tree
     ("type", 1, |v, a| { let n = node(v, a, 0); Ok(Num(match &web(v).dom.nodes[n].data { NodeData::Document => 9.0, NodeData::Element { tag, .. } if tag.starts_with('#') => 11.0, NodeData::Element { .. } => 1.0, NodeData::Text(_) => 3.0, NodeData::Comment(_) => 8.0 })) }, 0),
@@ -315,7 +364,7 @@ const NATIVES: &[(&str, u32, F, i32)] = &[
         }
         Ok(Undef)
     }, 0),
-    ("attrs", 1, |v, a| { let n = node(v, a, 0); let l = if let NodeData::Element { attrs, .. } = &web(v).dom.nodes[n].data { attrs.iter().map(|e| e.0.clone()).collect() } else { vec![] }; Ok(strs(v, l)) }, 0),
+    ("attrs", 1, |v, a| { let n = node(v, a, 0); let l = if let NodeData::Element { attrs, .. } = &web(v).dom.nodes[n].data { attrs.iter().map(|e| e.0.clone()).filter(|k| !k.starts_with('#')).collect() } else { vec![] }; Ok(strs(v, l)) }, 0),
     ("kids", 1, |v, a| { let n = node(v, a, 0); let l = web(v).dom.nodes[n].children.clone(); Ok(ids(v, l)) }, 0),
     ("near", 2, |v, a| { let n = node(v, a, 0); let k = num(v, a, 1) as i32; let d = &web(v).dom; let r = match k { 0 => d.nodes[n].parent, 1 => d.nodes[n].children.first().copied(), 2 => d.nodes[n].children.last().copied(), 3 => near(d, n, 1), _ => near(d, n, -1) }; Ok(id(r)) }, 0),
     ("data", 1, |v, a| { let n = node(v, a, 0); let t = match &web(v).dom.nodes[n].data { NodeData::Text(t) | NodeData::Comment(t) => t.clone(), _ => return Ok(Null) }; Ok(v.text(&t)) }, 0),
@@ -665,7 +714,7 @@ impl Page {
         for n in dom.find_tag("noscript") { dom.nodes[n].children.clear(); }
         vm.host = Some(Box::new(Web {
             dom, out, tx, url: s.url, base: s.base, view: s.view, scroll: (0.0, 0.0), dirty: false, css_dirty: true, stale: true, css: String::new(), sheets: s.sheets, extra: HashMap::new(), look: s.look, styles: None, boxes: HashMap::new(), pinned: Default::default(), page: None, size: (0.0, 0.0), cost: 0, paint: 0, asked: Default::default(), queue: Default::default(), sizes: Arc::default(), pictures: HashMap::new(), metrics: None,
-            timers: BinaryHeap::new(), dead: Default::default(), frame: false, next: 0, flying: 0, wanted: false, pads: HashMap::new(), cards: HashMap::new(), far: Default::default(), hook: Undef, saved: None, modules: HashMap::new(), wants: 0, dark: s.dark,
+            timers: BinaryHeap::new(), dead: Default::default(), frame: false, next: 0, flying: 0, wanted: false, players: HashMap::new(), serial: 0, full: None, pads: HashMap::new(), cards: HashMap::new(), far: Default::default(), hook: Undef, saved: None, modules: HashMap::new(), wants: 0, dark: s.dark,
         }));
         let api = vm.new_obj();
         vm.fns(api, NATIVES);
@@ -772,7 +821,8 @@ impl Page {
             Ask::Size(x, y) => { let w = web(&mut self.vm); w.view = Viewport { width: x, height: y }; w.stale = true; w.dirty = true; w.metrics = None; w.wanted = false; self.hook("resize", &[]); }
             Ask::Fonts => { let w = web(&mut self.vm); w.metrics = None; w.stale = true; w.dirty = true; self.hook("resize", &[]); }
             Ask::Scrolled(x, y) => { web(&mut self.vm).scroll = (x, y); self.hook("scroll", &[]); }
-            Ask::Shown(b) => { self.shown = b; self.hook("shown", &[Bool(b)]); }
+            Ask::Media(n, i, what, x) => { if web(&mut self.vm).players.get(&n).is_some_and(|p| p.0 == i) { self.hook("film", &[Num(n as f64), Num(what as f64), Num(x)]); } }
+            Ask::Shown(b) => { self.shown = b; for p in web(&mut self.vm).players.values_mut() { p.1.call("seen", b as i32 as f64, 0.0, 0.0); } self.hook("shown", &[Bool(b)]); }
             Ask::Hash(u) => { let w = web(&mut self.vm); w.url = u; self.hook("hash", &[]); }
         }
         true

@@ -18,6 +18,8 @@ html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, dl, dt, dd, center, header, 
 figcaption, form, fieldset, blockquote, pre, address, hr, details, summary, legend, menu { display: block }
 dialog, area, param, source, track, audio { display: none }
 dialog[open] { display: block }
+[#full] { position: fixed !important; left: 0 !important; top: 0 !important; width: 100% !important; height: 100% !important; max-width: none !important; max-height: none !important; margin: 0 !important; z-index: 2147483647 !important; background-color: black }
+video[#full] { object-fit: contain }
 li { display: list-item }
 table { display: table; border-spacing: 2px; text-align: left }
 tr { display: table-row }
@@ -253,7 +255,7 @@ fn compute_one(dom: &Dom, id: NodeId, parent: Option<&Style>, mut vars: Rc<Style
             let layer = ix.sheet.rules[r].layer as i64;
             for (k, d) in ix.sheet.rules[r].declarations.iter().enumerate() {
                 // Among important ones the first layer wins.
-                found.push((d.important, origin as u8 * 2, if d.important { -layer } else { layer }, spec, (r + 1) * 4096 + k.min(4095), &d.name, &d.value));
+                found.push((d.important, if d.important && origin == 0 { 4 } else { origin as u8 * 2 }, if d.important { -layer } else { layer }, spec, (r + 1) * 4096 + k.min(4095), &d.name, &d.value));
             }
         }
     }

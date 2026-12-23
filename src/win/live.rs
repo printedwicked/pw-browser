@@ -97,6 +97,14 @@ impl Outside for Desk {
         let ok = unsafe { MessageBoxW(self.hwnd as H, wide(&shown.chars().take(2000).collect::<String>()).as_ptr(), wide("This page says").as_ptr(), flags) } == 1;
         ok.then(|| value.to_string())
     }
+    fn player(&self, node: usize, serial: u32, address: Option<&str>, page: &str, tx: Sender<Ask>) -> Option<Box<dyn web::Player>> {
+        if self.private != private::on() { return None; }
+        let (news, hwnd, id) = (self.tx.lock().ok()?.clone(), self.hwnd, self.id);
+        let show = Box::new(move |b, free| { if news.send(News::Live(id, Tell::Frame(node, b, free))).is_ok() { unsafe { PostMessageW(hwnd as H, MSG_READY, 0, 0) }; } });
+        let f = super::media::film(node, serial, address, page, f32::from_bits(self.scale.load(SeqCst)), tx, show)?;
+        Some(Box::new(f))
+    }
+    fn playable(&self, kind: &str) -> bool { super::media::playable(kind) }
     fn gpu(&self) -> Option<Box<dyn crate::gpu::Device>> { super::card::card() }
     fn letters(&self, text: &str, font: &Font) -> Option<(usize, usize, f32, Vec<u8>)> { Gdi::on(&self.site, 1.0, Arc::default()).mask(text, font) }
 }
@@ -197,6 +205,8 @@ impl Browser {
             }
             Tell::Picture(k, p) => { self.scaled.retain(|x, _| x.0 != k); self.pictures.insert(k, p); }
             Tell::Canvas(n, p) => { l.owed = true; let k = format!("canvas:{n}"); self.scaled.retain(|x, _| x.0 != k); self.pictures.insert(k, p); if behind { self.after_paint(0); } }
+            Tell::Frame(n, p, free) => { free.store(true, SeqCst); let k = format!("canvas:{n}"); self.scaled.retain(|x, _| x.0 != k); self.pictures.insert(k, p); l.timed = true; }
+            Tell::Full(on) => { if !behind && (!on || l.recent()) { self.fill_screen(on); } else if on { l.page.ask(Ask::Event(Ev { kind: "unfull", ..Ev::default() })); } }
             Tell::Title(t) => { if let Some(p) = &mut self.page { p.title = t; } if !behind { self.show_title(); } }
             Tell::Go(u, replace) => {
                 if self.guarded(&u) { return; }
