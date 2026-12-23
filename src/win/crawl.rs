@@ -35,6 +35,8 @@ pub struct Crawl {
     /// robots.txt, being fetched: (site, the paths it closes).
     robots: Arc<Mutex<Option<(String, Vec<String>)>>>,
     asked: String,
+    /// Beats since the spider last had anything to do.
+    rest: u32,
     /// The window as it was before the spider was drawn on it.
     pub under: Vec<u32>,
     pub under_at: (f32, f32),
@@ -132,7 +134,7 @@ pub fn toggle(main: H) {
         let mut walk = Walk::default();
         walk.still = still();
         with(|b| {
-            b.crawl = Some(Crawl { walk, ticket: u64::MAX, shape: (0, 0, 0), looked: Instant::now(), last: Instant::now(), robots: Arc::default(), asked: String::new(), under: vec![], under_at: (0.0, 0.0) });
+            b.crawl = Some(Crawl { walk, ticket: u64::MAX, shape: (0, 0, 0), looked: Instant::now(), last: Instant::now(), robots: Arc::default(), asked: String::new(), rest: 0, under: vec![], under_at: (0.0, 0.0) });
             b.resized()
         });
         ShowWindow(h, 5);
@@ -175,9 +177,15 @@ impl Browser {
             self.clamp();
             self.redraw();
         } else {
-            // Only the spider moved: the picture of the page underneath still stands.
-            self.light.set(true);
-            unsafe { InvalidateRect(self.hwnd, null(), 0) };
+            // Only the spider moved: the picture of the page underneath still stands. At rest it settles, then costs nothing.
+            let still = self.crawl.as_mut().is_some_and(|c| {
+                c.rest = if (c.walk.left() == 0 || c.walk.paused) && did.marked.is_empty() { c.rest + 1 } else { 0 };
+                c.rest > 60
+            });
+            if !still {
+                self.light.set(true);
+                unsafe { InvalidateRect(self.hwnd, null(), 0) };
+            }
         }
         if let Some(s) = did.say {
             self.say(s);
@@ -257,7 +265,7 @@ impl Browser {
 
     pub(super) fn crawl_hold(&mut self) {
         if let Some(c) = &mut self.crawl {
-            c.walk.hold = 4.0;
+            (c.walk.hold, c.rest) = (4.0, 0);
         }
     }
 
