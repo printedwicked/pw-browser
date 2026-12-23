@@ -96,7 +96,8 @@ pub fn pin(url: &str, title: &str) {
 pub fn later(address: &str, page: &str, title: &str) {
     with(|v| {
         v.retain(|i| !(i.kind == "f" && i.url == address));
-        if !v.iter().any(|i| "wrcm".contains(i.kind.as_str()) && i.url == address) {
+        let same = url::plain(address);
+        if !v.iter().any(|i| "wrcm".contains(i.kind.as_str()) && url::plain(&i.url) == same) {
             v.push(Item { kind: "w".into(), when: shelf::now(), url: address.into(), title: title.into(), from: page.into(), ..Item::default() });
         }
     });
@@ -106,8 +107,8 @@ pub fn later(address: &str, page: &str, title: &str) {
 /// Put every video page listed on this one in line. How many of them are new.
 pub fn later_all(list: &[(String, String)]) -> usize {
     let new = with(|v| {
-        let had: std::collections::HashSet<String> = v.iter().filter(|i| "wrcm".contains(i.kind.as_str())).map(|i| i.url.clone()).collect();
-        let new: Vec<&(String, String)> = list.iter().filter(|l| !had.contains(&l.0)).collect();
+        let mut had: std::collections::HashSet<String> = v.iter().filter(|i| "wrcm".contains(i.kind.as_str())).map(|i| url::plain(&i.url)).collect();
+        let new: Vec<&(String, String)> = list.iter().filter(|l| had.insert(url::plain(&l.0))).collect();
         v.retain(|i| !(i.kind == "f" && new.iter().any(|l| l.0 == i.url)));
         v.extend(new.iter().map(|l| Item { kind: "w".into(), when: shelf::now(), url: l.0.clone(), title: l.1.clone(), ..Item::default() }));
         new.len()
@@ -159,7 +160,12 @@ pub fn work() {
     }
     std::thread::spawn(|| {
         while on() {
-            let (next, going) = with(|v| (v.iter().find(|i| i.kind == "w").cloned(), v.iter().any(|i| i.kind == "m" || i.kind == "c" && i.secs == 0)));
+            let (next, going) = with(|v| {
+                // The same video under a second address leaves the line.
+                let mut had: std::collections::HashSet<String> = v.iter().filter(|i| "rcm".contains(i.kind.as_str())).map(|i| url::plain(&i.url)).collect();
+                v.retain(|i| i.kind != "w" || had.insert(url::plain(&i.url)));
+                (v.iter().find(|i| i.kind == "w").cloned(), v.iter().any(|i| i.kind == "m" || i.kind == "c" && i.secs == 0))
+            });
             let away = !here();
             if next.is_none() && !(going && away) {
                 break;

@@ -7,6 +7,20 @@ pub fn split(url: &str) -> Option<(&str, &str, &str)> {
     Some((scheme, &rest[..end], &rest[end..]))
 }
 
+/// The address without what only says where someone came from, to tell whether two lead to the same page.
+pub fn plain(url: &str) -> String {
+    let u = without_fragment(url);
+    let Some((page, query)) = u.split_once('?') else { return u.to_string() };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|p| {
+            let k = p.split('=').next().unwrap_or("").to_ascii_lowercase();
+            !(k.is_empty() || k.starts_with("utm_") || ["from", "ref", "referrer", "si", "feature", "fbclid", "gclid"].contains(&k.as_str()))
+        })
+        .collect();
+    if kept.is_empty() { page.to_string() } else { format!("{page}?{}", kept.join("&")) }
+}
+
 pub fn without_fragment(url: &str) -> &str {
     url.split('#').next().unwrap_or(url)
 }
@@ -163,5 +177,12 @@ mod tests {
         assert_eq!(from_typed("C:\\a\\b.html"), "file:///C:/a/b.html");
         assert_eq!(decode("a%20b%"), "a b%");
         assert_eq!(absolutize_css("a{b:url('i/x.png')}", "https://a.com/c/s.css"), "a{b:url(\"https://a.com/c/i/x.png\")}");
+    }
+
+    #[test]
+    fn same_page_by_two_ways() {
+        assert_eq!(plain("https://a.b/video/x?from=watch-history"), plain("https://a.b/video/x?from=watch-continue#t"));
+        assert_eq!(plain("https://a.b/watch?v=1&feature=share"), "https://a.b/watch?v=1");
+        assert_ne!(plain("https://a.b/watch?v=1"), plain("https://a.b/watch?v=2"));
     }
 }
