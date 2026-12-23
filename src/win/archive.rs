@@ -202,7 +202,11 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
                         });
                     } else {
                         // Asked for by private mode, for its locker.
-                        std::thread::spawn(move || super::private::signed_in(sign_in(&key)));
+                        let main = with(|b| b.hwnd as usize).unwrap_or(0);
+                        std::thread::spawn(move || {
+                            super::private::signed_in(sign_in(&key));
+                            PostMessageW(main as H, super::MSG_STATUS, 0, 0)
+                        });
                     }
                 }
                 2 => {

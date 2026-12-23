@@ -16,6 +16,8 @@ static NOW: Mutex<String> = Mutex::new(String::new());
 static ALL: Mutex<Option<Vec<Item>>> = Mutex::new(None);
 /// What stands between here and the locker, in words for the page.
 static TROUBLE: Mutex<String> = Mutex::new(String::new());
+/// Something changed: don't sit out the wait.
+static NUDGE: AtomicBool = AtomicBool::new(false);
 /// When the archive last let this browser in; 0 if it hasn't since private mode was turned on.
 pub static LET_IN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// How far the server is with each film: its name there, what it's doing, bytes, and what went wrong.
@@ -143,6 +145,8 @@ pub fn signed_in(r: Result<bool, String>) {
     match r {
         Ok(true) => {
             set_trouble(String::new());
+            LET_IN.store(shelf::now(), SeqCst);
+            NUDGE.store(true, SeqCst);
             work();
         }
         Ok(false) => set_trouble("That isn't the archive's passphrase. <a href='about:status?sign=in'>Try again</a>".into()),
@@ -192,7 +196,7 @@ pub fn work() {
                 Some(i) => take(&i),
                 // The server is at it, or can't be reached: look again in a while.
                 None if ok && unopened().is_some() => {}
-                None => (0..20).take_while(|_| on()).for_each(|_| std::thread::sleep(std::time::Duration::from_millis(500))),
+                None => (0..20).take_while(|_| on() && !NUDGE.swap(false, SeqCst)).for_each(|_| std::thread::sleep(std::time::Duration::from_millis(500))),
             }
         }
         BUSY.store(false, SeqCst);

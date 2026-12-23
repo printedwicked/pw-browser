@@ -57,6 +57,8 @@ const MSG_TYPE: u32 = 0x800B;
 const MSG_CHOOSE: u32 = 0x800C;
 const MSG_CRAWL: u32 = 0x800E;
 const MSG_FORGET: u32 = 0x800F;
+/// The archive answered a sign-in: the Status page shows it.
+pub const MSG_STATUS: u32 = 0x8151;
 const TIMER_CRAWL: usize = 8;
 const MSG_PLAY: u32 = 0x800D;
 const TIMER_SAID: usize = 4;
@@ -2573,6 +2575,15 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
             return 0;
         }
         // Private mode was switched
+        MSG_STATUS => {
+            with(|b| {
+                if b.here().starts_with("about:status") {
+                    b.remember();
+                    b.start();
+                }
+            });
+            return 0;
+        }
         MSG_FORGET => {
             crawl::forget(h);
             return 0;
