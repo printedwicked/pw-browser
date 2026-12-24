@@ -13,7 +13,7 @@ First target: draw the printedwicked.com home page the way Chrome does. No JavaS
 | 3. Layout | block, inline, floats, flex, grid, tables, positioning (`src/layout.rs`) | working, tested |
 | 4. Paint | boxes, pictures and text into a window (`src/raster.rs`, `src/win/`) | working on Windows |
 
-Not there yet: attaching files to forms, `::before` and `::after`, words and masks inside SVG drawings, `<picture>` choices, turning things on the flat (`rotate`), video that a page feeds in through scripts. Films play in a window of their own.
+Not there yet: attaching files to forms, words and masks inside SVG drawings, `<picture>` choices, turning things on the flat (`rotate`), video that a page feeds in through scripts. Films play in a window of their own.
 
 `fixtures/media.html` holds 96 pictures, films and frames in every common arrangement; a test keeps their sizes the same as Chrome's (`fixtures/media.txt`).
 
