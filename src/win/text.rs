@@ -209,7 +209,8 @@ impl Gdi {
         let mut out: Vec<Cut> = vec![];
         let mut last = None;
         for name in f.family.split(',') {
-            let n = name.trim().trim_matches(['"', '\'']).trim();
+            let n = crate::css::plain(name.trim().trim_matches(['"', '\'']).trim());
+            let n = n.as_str();
             let own = (!self.site.is_empty()).then(|| BROUGHT.read().ok()?.as_ref()?.get(&(self.site.clone(), n.to_lowercase())).cloned()).flatten();
             if let Some(own) = own {
                 // An upright face can be slanted by Windows, but a slanted one is the last choice for upright words.
@@ -349,6 +350,9 @@ impl Drop for Gdi {
 }
 
 impl Metrics for Gdi {
+    fn draws(&mut self, c: char, f: &Font) -> bool {
+        self.cuts(f).iter().filter_map(|x| x.covers.as_ref()).any(|v| v.iter().any(|r| (r.0..=r.1).contains(&(c as u32))))
+    }
     fn width(&mut self, text: &str, f: &Font) -> f32 {
         let cuts = self.cuts(f);
         let (mut z, mut total) = (SIZE::default(), 0);

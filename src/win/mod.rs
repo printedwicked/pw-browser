@@ -1902,7 +1902,8 @@ impl Browser {
             }
             match paint {
                 Paint::Rect { color, radius } => c.fill(b, clip, *color, radius * s),
-                Paint::Gradient { from, to, across, radius } => c.gradient(b, clip, *from, *to, *across, radius * s),
+                Paint::Gradient { shade, solid, radius } => c.gradient(b, clip, shade, *solid, radius * s),
+                Paint::Shadow { shadow: h, radius } => c.shadow(b, clip, &crate::shade::Shadow { x: h.x * s, y: h.y * s, blur: h.blur * s, spread: h.spread * s, ..*h }, radius * s),
                 Paint::Border { width, color, radius } => c.border(b, clip, width.map(|v| v * s), *color, radius * s),
                 Paint::Image { src, fit, radius, lay } => {
                     let Some(pic) = self.pictures.get(src) else { continue };

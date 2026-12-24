@@ -110,18 +110,38 @@ pub struct Web {
     styles: Option<Arc<Styles>>, boxes: HashMap<NodeId, Rect>, pinned: std::collections::HashSet<NodeId>, page: Option<layout::Page>, size: (f32, f32), cost: u32, paint: u32, asked: std::collections::HashSet<String>, queue: Arc<std::sync::Mutex<(Vec<String>, u32)>>, sizes: Arc<HashMap<String, (f32, f32)>>, pub pictures: HashMap<String, Arc<Bitmap>>, metrics: Option<Box<dyn Metrics>>,
     timers: BinaryHeap<std::cmp::Reverse<(Instant, u32)>>, dead: std::collections::HashSet<u32>, frame: bool, next: u32, flying: u32, wanted: bool,
     pads: HashMap<NodeId, Pad>, cards: HashMap<NodeId, Gl>, /// Pictures from other sites that didn't say this page may read them.
-    far: std::collections::HashSet<String>, hook: Val, saved: Option<(String, String)>, modules: HashMap<String, String>, wants: u8, dark: bool,
+    far: std::collections::HashSet<String>, hook: Val, saved: Option<(String, String)>, modules: HashMap<String, String>, texts: HashMap<String, String>, kept: style::Kept, wants: u8, dark: bool,
 }
 impl Host for Web {
     fn module(&mut self, name: &str, from: &str) -> Result<(String, Option<String>), String> {
-        let bare = !(name.starts_with("./") || name.starts_with("../") || name.starts_with('/') || name.contains("://") || name.starts_with("data:") || name.starts_with("blob:"));
-        let target = match self.modules.get(name) { Some(m) => m.clone(), None if bare => return Err(format!("Failed to resolve module specifier \"{name}\"")), None => url::join(from, name) };
-        let r = self.out.fetch(&Req { method: "GET".into(), url: target.clone(), page: self.url.clone(), signed: same_origin(&target, &self.url), headers: origin_line(&target, &self.url), ..Req::default() })?;
-        if r.status >= 400 { return Err(format!("Failed to fetch dynamically imported module: {target}")); }
-        if !same_origin(&r.url, &self.url) && !cors(&r, &self.url, false) { return Err(format!("{target} doesn't allow other sites to use it")); }
-        Ok((target, Some(String::from_utf8_lossy(&r.body).into_owned())))
+        let to = self.found(name, from)?;
+        if !self.texts.contains_key(&to) {
+            let t = script_text(&*self.out, &to, &self.url)?;
+            self.texts.insert(to.clone(), t);
+        }
+        let t = self.texts.get(&to).cloned();
+        Ok((to, t))
+    }
+    /// Fetch what a whole layer of modules asks for at once. What fails is asked for again, and reported, when its turn comes.
+    fn ahead(&mut self, names: &[(String, String)]) {
+        let mut want: Vec<String> = names.iter().filter_map(|(n, from)| self.found(n, from).ok()).filter(|t| !self.texts.contains_key(t)).collect();
+        want.sort();
+        want.dedup();
+        if want.len() < 2 { return; }
+        let (out, page) = (&*self.out, &self.url);
+        for some in want.chunks(16) {
+            let got: Vec<_> = std::thread::scope(|s| some.iter().map(|t| s.spawn(move || script_text(out, t, page))).collect::<Vec<_>>().into_iter().map(|h| h.join()).collect());
+            for (t, g) in some.iter().zip(got) { if let Ok(Ok(g)) = g { self.texts.insert(t.clone(), g); } }
+        }
     }
     fn as_any(&mut self) -> &mut dyn std::any::Any { self }
+}
+/// A module's text, if the page may have it.
+fn script_text(out: &dyn Outside, to: &str, page: &str) -> Result<String, String> {
+    let r = out.fetch(&Req { method: "GET".into(), url: to.into(), page: page.into(), signed: same_origin(to, page), headers: origin_line(to, page), ..Req::default() })?;
+    if r.status >= 400 { return Err(format!("Failed to fetch dynamically imported module: {to}")); }
+    if !same_origin(&r.url, page) && !cors(&r, page, false) { return Err(format!("{to} doesn't allow other sites to use it")); }
+    Ok(String::from_utf8_lossy(&r.body).into_owned())
 }
 pub fn origin(u: &str) -> String { url::split(u).map_or("null".into(), |(s, h, _)| if s == "http" || s == "https" { format!("{s}://{}", h.to_ascii_lowercase()) } else { "null".into() }) }
 fn same_origin(a: &str, b: &str) -> bool { let o = origin(a); a.starts_with("data:") || a.starts_with("blob:") || (o != "null" && o == origin(b)) || (a.starts_with("file:") && b.starts_with("file:")) }
@@ -144,9 +164,14 @@ pub fn inside(u: &str) -> bool {
 }
 
 impl Web {
+    /// Where an import's name leads.
+    fn found(&self, name: &str, from: &str) -> Result<String, String> {
+        let bare = !(name.starts_with("./") || name.starts_with("../") || name.starts_with('/') || name.contains("://") || name.starts_with("data:") || name.starts_with("blob:"));
+        match self.modules.get(name) { Some(m) => Ok(m.clone()), None if bare => Err(format!("Failed to resolve module specifier \"{name}\"")), None => Ok(url::join(from, name)) }
+    }
     fn attached(&self, mut n: NodeId) -> bool { while let Some(p) = self.dom.nodes[n].parent { n = p; } n == Dom::ROOT }
     fn touch(&mut self, n: NodeId) { if !self.stale || !self.dirty { if self.attached(n) { self.stale = true; self.dirty = true; } } }
-    fn detach(&mut self, n: NodeId) { if let Some(p) = self.dom.nodes[n].parent.take() { self.touch(p); if self.styled(n) { self.css_dirty = true; } self.dom.nodes[p].children.retain(|&c| c != n); } }
+    fn detach(&mut self, n: NodeId) { if let Some(p) = self.dom.nodes[n].parent.take() { self.kept.moved(p); self.touch(p); if self.styled(n) { self.css_dirty = true; } self.dom.nodes[p].children.retain(|&c| c != n); } }
     /// Does this part of the tree carry style sheets?
     fn styled(&self, n: NodeId) -> bool { let is = |n: NodeId| matches!(self.dom.tag(n), Some("style" | "link")); is(n) || (!self.dom.nodes[n].children.is_empty() && self.dom.descendants(n).into_iter().any(is)) || self.dom.nodes[n].parent.is_some_and(|p| self.dom.tag(p) == Some("style")) }
     fn insert(&mut self, p: NodeId, n: NodeId, before: Option<NodeId>) -> bool {
@@ -156,6 +181,7 @@ impl Web {
         let at = match before { Some(b) => match self.dom.nodes[p].children.iter().position(|&c| c == b) { Some(i) => i, None => return false }, None => self.dom.nodes[p].children.len() };
         self.dom.nodes[p].children.insert(at, n);
         self.dom.nodes[n].parent = Some(p);
+        self.kept.moved(p);
         self.touch(p);
         if self.styled(n) || self.dom.tag(p) == Some("style") { self.css_dirty = true; }
         true
@@ -209,6 +235,7 @@ impl Web {
                 Some("link") if self.dom.attr(n, "rel").unwrap_or("").to_ascii_lowercase().split_whitespace().any(|r| r == "stylesheet") && self.dom.attr(n, "disabled").is_none() => match self.dom.attr(n, "href").and_then(|h| self.sheets.get(&url::join(&self.base, h))) { Some(t) => t.clone(), None => continue },
                 _ => continue,
             };
+            let text = css::closed(&text);
             // Sheets loaded lazily say media="print" and swap it when they arrive, which they have.
             match self.dom.attr(n, "media").filter(|m| !m.trim().is_empty() && !m.eq_ignore_ascii_case("all") && self.dom.attr(n, "onload").is_none()) { Some(m) => all.push_str(&format!("@media {m} {{ {text} }}\n")), None => { all.push_str(&text); all.push('\n') } }
         }
@@ -224,7 +251,7 @@ impl Web {
         if !self.stale && self.styles.is_some() { return; }
         self.stale = false;
         let clock = Instant::now();
-        let st = style::compute(&self.dom, &self.css, self.view);
+        let st = style::compute_again(&self.dom, &self.css, self.view, &mut self.kept);
         let mut m = self.metrics.take().unwrap_or_else(|| self.out.metrics(self.sizes.clone()));
         let p = layout::layout(&self.dom, &st, self.view, m.as_mut());
         self.metrics = Some(m);
@@ -307,6 +334,8 @@ const NATIVES: &[(&str, u32, F, i32)] = &[
         let k = text(v, a, 1)?;
         let x = if v.arg(a, 2) == Null { None } else { Some(text(v, a, 2)?) };
         let w = web(v);
+        let was = w.dom.attr(n, &k).map(str::to_string);
+        if was != x { w.kept.attribute(&w.dom, n, &k, was.as_deref(), x.as_deref()); }
         if let NodeData::Element { tag, attrs } = &mut w.dom.nodes[n].data {
             let sheet = tag == "link" || tag == "style";
             match (attrs.iter_mut().find(|e| e.0 == k), x) { (Some(e), Some(x)) => { if e.1 == x { return Ok(Undef); } e.1 = x } (None, Some(x)) => attrs.push((k.clone(), x)), (Some(_), None) => attrs.retain(|e| e.0 != k), _ => return Ok(Undef) }
@@ -354,6 +383,8 @@ const NATIVES: &[(&str, u32, F, i32)] = &[
     // ---- style and position
     ("rect", 1, |v, a| { let n = node(v, a, 0); Ok(match web(v).rect(n) { Some(r) => v.array(vec![Num(r.x as f64), Num(r.y as f64), Num(r.w as f64), Num(r.h as f64)]), None => Null }) }, 0),
     ("hitAt", 2, |v, a| { let (x, y) = (num(v, a, 0), num(v, a, 1)); let w = web(v); w.measure(); let best = match (&w.page, &w.styles) { (Some(p), Some(s)) => layout::hit(p, s, x, y, w.scroll), _ => None }; Ok(id(best)) }, 0),
+    // The same for a box the style sheet added at an element's start or end.
+    ("added", 3, |v, a| { let n = node(v, a, 0); let end = num(v, a, 1) as u8; let k = text(v, a, 2)?; let w = web(v); w.measure(); let t = w.styles.as_ref().and_then(|s| s.added.get(&(n, end))).and_then(|s| s.get(&k)).cloned(); Ok(match t { Some(t) => v.text(&t), None => Null }) }, 0),
     ("computed", 2, |v, a| {
         let n = node(v, a, 0);
         let p = text(v, a, 1)?;
@@ -429,6 +460,10 @@ const NATIVES: &[(&str, u32, F, i32)] = &[
     ("why", 1, |v, a| { let x = v.arg(a, 0); let s = v.describe(x); Ok(v.text(&s)) }, 0),
     // ---- running code
     ("run", 2, |v, a| { let (s, u) = (text(v, a, 0)?, text(v, a, 1)?); v.run_script(&s, &u) }, 0),
+    // Promises that came due while a script ran are seen to before it counts as finished.
+    ("defined", 1, |v, a| { let t = text(v, a, 0)?; let w = web(v); w.dom.defined.insert(t); w.kept.all(); w.stale = true; w.dirty = true; Ok(Undef) }, 0),
+    ("holds", 2, |v, a| { let (top, n) = (node(v, a, 0), node(v, a, 1)); let w = web(v); let mut x = Some(n); while let Some(y) = x { if y == top { return Ok(Bool(true)); } x = w.dom.nodes[y].parent; } Ok(Bool(false)) }, 0),
+    ("jobs", 0, |v, _| v.run_jobs().map(|_| Undef), 0),
     ("module", 2, |v, a| { let u = text(v, a, 0)?; let s = if v.arg(a, 1).nullish() { None } else { Some(text(v, a, 1)?) }; v.run_module(s.as_deref(), &u).map(Obj) }, 0),
     ("importMap", 2, |v, a| { let (k, u) = (text(v, a, 0)?, text(v, a, 1)?); web(v).modules.insert(k, u); Ok(Undef) }, 0),
     // ---- bytes
@@ -665,7 +700,7 @@ impl Page {
         for n in dom.find_tag("noscript") { dom.nodes[n].children.clear(); }
         vm.host = Some(Box::new(Web {
             dom, out, tx, url: s.url, base: s.base, view: s.view, scroll: (0.0, 0.0), dirty: false, css_dirty: true, stale: true, css: String::new(), sheets: s.sheets, extra: HashMap::new(), look: s.look, styles: None, boxes: HashMap::new(), pinned: Default::default(), page: None, size: (0.0, 0.0), cost: 0, paint: 0, asked: Default::default(), queue: Default::default(), sizes: Arc::default(), pictures: HashMap::new(), metrics: None,
-            timers: BinaryHeap::new(), dead: Default::default(), frame: false, next: 0, flying: 0, wanted: false, pads: HashMap::new(), cards: HashMap::new(), far: Default::default(), hook: Undef, saved: None, modules: HashMap::new(), wants: 0, dark: s.dark,
+            timers: BinaryHeap::new(), dead: Default::default(), frame: false, next: 0, flying: 0, wanted: false, pads: HashMap::new(), cards: HashMap::new(), far: Default::default(), hook: Undef, saved: None, modules: HashMap::new(), texts: HashMap::new(), kept: Default::default(), wants: 0, dark: s.dark,
         }));
         let api = vm.new_obj();
         vm.fns(api, NATIVES);
@@ -729,7 +764,7 @@ impl Page {
             let changed = w.dirty || w.css_dirty || w.saved.is_some() || w.pads.values().any(|p| p.changed) || w.cards.values().any(|c| c.drawn);
             if changed && !(w.wanted && self.sent.elapsed() < Duration::from_millis(2000)) && self.sent.elapsed() >= gap { self.sent = Instant::now(); flush(&mut self.vm); }
             let w = web(&mut self.vm);
-            if !quiet && w.flying == 0 && !w.dirty && held.is_empty() && w.timers.peek().is_none_or(|t| t.0 .0 > Instant::now() + Duration::from_millis(400)) { quiet = true; w.out.tell(Tell::Ready); }
+            if !quiet && w.flying == 0 && w.queue.lock().map_or(true, |q| q.1 == 0) && !w.dirty && held.is_empty() && w.timers.peek().is_none_or(|t| t.0 .0 > Instant::now() + Duration::from_millis(400)) { quiet = true; w.out.tell(Tell::Ready); }
             let mut wait = Duration::from_millis(500);
             if let Some(t) = w.timers.peek() { wait = wait.min(t.0 .0.saturating_duration_since(Instant::now())); }
             if w.frame && self.shown { wait = wait.min(Duration::from_millis(4)); }

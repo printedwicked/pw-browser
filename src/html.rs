@@ -238,19 +238,14 @@ impl<'a> Parser<'a> {
     }
 }
 
-const ENTITIES: &[(&str, &str)] = &[
-    ("amp", "&"), ("lt", "<"), ("gt", ">"), ("quot", "\""), ("apos", "'"), ("nbsp", "\u{a0}"), ("copy", "\u{a9}"), ("reg", "\u{ae}"),
-    ("trade", "\u{2122}"), ("mdash", "\u{2014}"), ("ndash", "\u{2013}"), ("hellip", "\u{2026}"), ("lsquo", "\u{2018}"), ("rsquo", "\u{2019}"),
-    ("ldquo", "\u{201c}"), ("rdquo", "\u{201d}"), ("bull", "\u{2022}"), ("middot", "\u{b7}"), ("times", "\u{d7}"), ("rarr", "\u{2192}"),
-    ("larr", "\u{2190}"), ("raquo", "\u{bb}"), ("laquo", "\u{ab}"), ("deg", "\u{b0}"), ("sect", "\u{a7}"), ("frac12", "\u{bd}"),
-    ("minus", "\u{2212}"), ("uarr", "\u{2191}"), ("darr", "\u{2193}"), ("harr", "\u{2194}"), ("lsaquo", "\u{2039}"), ("rsaquo", "\u{203a}"),
-    ("sbquo", "\u{201a}"), ("bdquo", "\u{201e}"), ("euro", "\u{20ac}"), ("pound", "\u{a3}"), ("yen", "\u{a5}"), ("cent", "\u{a2}"),
-    ("para", "\u{b6}"), ("plusmn", "\u{b1}"), ("divide", "\u{f7}"), ("frac14", "\u{bc}"), ("frac34", "\u{be}"), ("check", "\u{2713}"),
-    ("ensp", "\u{2002}"), ("emsp", "\u{2003}"), ("thinsp", "\u{2009}"), ("shy", "\u{ad}"), ("zwj", "\u{200d}"), ("zwnj", "\u{200c}"),
-    ("eacute", "\u{e9}"), ("egrave", "\u{e8}"), ("agrave", "\u{e0}"), ("aacute", "\u{e1}"), ("oacute", "\u{f3}"), ("iacute", "\u{ed}"),
-    ("uacute", "\u{fa}"), ("ntilde", "\u{f1}"), ("ccedil", "\u{e7}"), ("uuml", "\u{fc}"), ("ouml", "\u{f6}"), ("auml", "\u{e4}"),
-    ("szlig", "\u{df}"), ("le", "\u{2264}"), ("ge", "\u{2265}"), ("ne", "\u{2260}"), ("asymp", "\u{2248}"), ("infin", "\u{221e}"),
-];
+/// Every named character, one after another: `name=hex`, or `name;=hex` for those that only count with their semicolon.
+const ENTITIES: &str = include_str!("entities.txt");
+
+fn named(name: &str, semi: bool) -> Option<String> {
+    thread_local!(static ALL: std::collections::HashMap<&'static str, (bool, &'static str)> = ENTITIES.split(' ').filter_map(|e| e.split_once('=')).map(|(n, v)| (n.trim_end_matches(';'), (n.ends_with(';'), v))).collect());
+    let v = ALL.with(|a| a.get(name).filter(|x| semi || !x.0).map(|x| x.1))?;
+    v.split(',').map(|h| u32::from_str_radix(h, 16).ok().and_then(char::from_u32)).collect()
+}
 
 /// Replace `&amp;`, `&#169;`, `&#xA9;` and friends. Anything unrecognised is left as written.
 pub fn decode_entities(s: &str) -> String {
@@ -272,7 +267,7 @@ pub fn decode_entities(s: &str) -> String {
             };
             code.and_then(char::from_u32).map(|c| c.to_string())
         } else {
-            ENTITIES.iter().find(|(n, _)| *n == name).map(|(_, v)| v.to_string())
+            named(name, has_semi)
         };
         match decoded {
             Some(d) => {

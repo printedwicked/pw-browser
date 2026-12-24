@@ -67,7 +67,7 @@ class Node extends EventTarget {
   removeChild(n) { if (!(n instanceof Node) || n.parentNode !== this) throw new DOMException("Failed to execute 'removeChild' on 'Node': The node to be removed is not a child of this node.", 'NotFoundError'); take(n); return n; }
   replaceChild(n, o) { if (o.parentNode !== this) throw new DOMException("Failed to execute 'replaceChild' on 'Node': The node to be replaced is not a child of this node.", 'NotFoundError'); if (n !== o) { put(this, n, o); take(o); } return o; }
   cloneNode(deep = false) { const c = wrap($.clone(this[ID], !!deep)); if (deep) copyExtras(this, c); return c; }
-  contains(n) { for (; n; n = n.parentNode) if (n === this) return true; return false; }
+  contains(n) { return !!n && $.holds(this[ID], n[ID]); }
   compareDocumentPosition(n) { return $.order(this[ID], idOf(n)); }
   isSameNode(n) { return n === this; }
   isEqualNode(n) { return !!n && $.html(this[ID], true) === $.html(n[ID], true); }
@@ -618,16 +618,18 @@ const HTMLImageElement = make('HTMLImageElement', 'img', class extends HTMLEleme
 }, { src: 'u', alt: 's', srcset: 's', sizes: 's', loading: ['s', 'loading', 'eager'], decoding: ['s', 'decoding', 'auto'], crossOrigin: 's', useMap: 's', isMap: 'b', referrerPolicy: 's', fetchPriority: 's' });
 hide(HTMLImageElement.prototype, { _pic: undefined, _st: 0, _sz: null, _far: false });
 // The window plays nothing itself: a player sees one that never gets going.
+const newTrack = (e) => Object.assign(new EventTarget(), { cues: [], activeCues: [], mode: 'disabled', kind: e?.kind ?? 'subtitles', label: e?.label ?? '', language: e?.getAttribute('srclang') ?? '', addCue(c) { this.cues.push(c); }, removeCue() {} });
 const HTMLMediaElement = make('HTMLMediaElement', '', class extends HTMLElement {
-  get paused() { return true; } get ended() { return false; } get seeking() { return false; } get duration() { return NaN; } get readyState() { return 0; } get networkState() { return 0; } get error() { return null; } get textTracks() { return []; } get buffered() { return { length: 0, start() {}, end() {} }; }
+  get paused() { return true; } get ended() { return false; } get seeking() { return false; } get duration() { return NaN; } get readyState() { return 0; } get networkState() { return 0; } get error() { return null; } get textTracks() { return this._tt ??= Object.assign([...this.querySelectorAll('track')].map((t) => t.track), { addEventListener() {}, removeEventListener() {} }); } get buffered() { return { length: 0, start() {}, end() {} }; }
   play() { return Promise.reject(new DOMException('This browser downloads video instead of playing it.', 'NotSupportedError')); }
-  pause() {} load() {} canPlayType() { return ''; } addTextTrack() { return {}; }
+  pause() {} load() {} canPlayType() { return ''; } addTextTrack() { return newTrack(); }
 }, { src: 'u', autoplay: 'b', loop: 'b', controls: 'b', muted: 'b', preload: 's', crossOrigin: 's' });
 hide(HTMLMediaElement.prototype, { volume: 1, currentTime: 0, playbackRate: 1, defaultPlaybackRate: 1, srcObject: null });
 make('HTMLVideoElement', 'video', class extends HTMLMediaElement { get videoWidth() { return 0; } get videoHeight() { return 0; } requestVideoFrameCallback() { return 0; } cancelVideoFrameCallback() {} }, { width: 'n', height: 'n', poster: 'u', playsInline: 'b' });
 make('HTMLAudioElement', 'audio', class extends HTMLMediaElement {});
 plain('HTMLSourceElement', 'source', { src: 'u', srcset: 's', type: 's', media: 's', sizes: 's' });
-plain('HTMLTrackElement', 'track', { src: 'u', kind: 's', label: 's' });
+make('HTMLTrackElement', 'track', class extends HTMLElement { get track() { return this._t ??= newTrack(this); } get readyState() { return 0; } }, { src: 'u', kind: 's', label: 's', srclang: 's', default: 'b' });
+hide(classes.HTMLTrackElement.prototype, { _t: undefined }); hide(HTMLMediaElement.prototype, { _tt: undefined });
 make('HTMLIFrameElement', 'iframe', class extends HTMLElement { get contentWindow() { return null; } get contentDocument() { return null; } }, { src: 'u', srcdoc: 's', name: 's', allow: 's', width: 's', height: 's', allowFullscreen: 'b', loading: 's' });
 plain('HTMLEmbedElement', 'embed', { src: 'u', type: 's' });
 plain('HTMLObjectElement', 'object', { data: 'u', type: 's' });
@@ -774,10 +776,11 @@ hide(byTag.dialog.prototype, { returnValue: '' });
 make('HTMLSlotElement', 'slot', class extends HTMLElement { assignedNodes() { return [...this.childNodes]; } assignedElements() { return [...this.children]; } }, { name: 's' });
 
 // ---- SVG
+class SVGAnimatedString { constructor(e, a) { hide(this, { _e: e, _a: a }); } get baseVal() { return this._e.getAttribute(this._a) ?? ''; } set baseVal(v) { this._e.setAttribute(this._a, v); } get animVal() { return this.baseVal; } toString() { return this.baseVal; } }
 class SVGElement extends Element {
   get tagName() { return this.localName; }
   get namespaceURI() { return SVG; }
-  get className() { const v = this.getAttribute('class') ?? ''; return { baseVal: v, animVal: v, toString: () => v }; }
+  get className() { return new SVGAnimatedString(this, 'class'); }
   set className(v) { this.setAttribute('class', v); }
   get ownerSVGElement() { return this.parentElement?.closest('svg') ?? null; }
   get viewportElement() { return this.ownerSVGElement; }
@@ -785,6 +788,12 @@ class SVGElement extends Element {
 for (const k of ['style', 'dataset', 'focus', 'blur', 'tabIndex']) dp(SVGElement.prototype, k, Object.getOwnPropertyDescriptor(HTMLElement.prototype, k));
 class SVGGraphicsElement extends SVGElement { getBBox() { const r = $.rect(this[ID]) ?? [0, 0, 0, 0]; return new DOMRect(0, 0, r[2], r[3]); } getCTM() { return new DOMMatrix(); } getScreenCTM() { return new DOMMatrix(); } getTotalLength() { return 0; } getPointAtLength() { return new DOMPoint(); } }
 class SVGSVGElement extends SVGGraphicsElement { createSVGPoint() { return new DOMPoint(); } createSVGMatrix() { return new DOMMatrix(); } get viewBox() { const [x, y, width, height] = (this.getAttribute('viewbox') || '0 0 0 0').split(/[\s,]+/).map(Number); return { baseVal: { x, y, width, height } }; } }
+for (const t of 'a circle clipPath defs desc ellipse filter foreignObject g image line linearGradient marker mask metadata path pattern polygon polyline radialGradient rect script stop style switch symbol text textPath title tspan use view'.split(' ')) {
+  const n = `SVG${t[0].toUpperCase()}${t.slice(1).replace(/^span$/, 'Span')}Element`.replace('SVGTspan', 'SVGTSpan');
+  const C = ({ [n]: class extends SVGGraphicsElement {} })[n];
+  classes[n] = C;
+  if (!byTag[t.toLowerCase()]) byTag[t.toLowerCase()] = C;
+}
 const SVGTAGS = new Set('g path circle ellipse rect line polyline polygon text tspan textpath defs use symbol marker mask clippath lineargradient radialgradient stop filter foreignobject pattern image animate animatetransform animatemotion set desc view switch fegaussianblur fecolormatrix feblend feoffset fecomposite feflood femerge femergenode feturbulence fedisplacementmap femorphology fedropshadow fecomponenttransfer fefuncr fefuncg fefuncb fefunca'.split(' '));
 const PLAIN = new Set('abbr address article aside b bdi bdo center cite code dd dfn dt em figcaption figure footer header hgroup i kbd main mark nav noscript rp rt ruby s samp search section small strong sub summary sup u var wbr font tt big strike nobr'.split(' '));
 const classFor = (t) => byTag[t] ?? (t === 'svg' ? SVGSVGElement : SVGTAGS.has(t) ? SVGGraphicsElement : PLAIN.has(t) || t.includes('-') ? HTMLElement : classes.HTMLUnknownElement);
@@ -805,7 +814,7 @@ class CustomElementRegistry {
     if (custom.has(name)) throw new DOMException(`the name "${name}" has already been used with this registry`, 'NotSupportedError');
     const def = { name, C, seen: [...(C.observedAttributes ?? [])].map(lower), up: null };
     const old = $.find(0, name, 1).map((i) => { const had = nodes.get(i); return had ?? i; });
-    custom.set(name, def);
+    custom.set(name, def); $.defined(name);
     for (const x of old) { const e = typeof x === 'number' ? wrap(x) : x; upgrade(e, def); if (e.isConnected) call(e, 'connectedCallback'); }
     waiting.get(name)?.resolve(C);
   }

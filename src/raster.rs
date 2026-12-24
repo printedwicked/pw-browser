@@ -4,6 +4,7 @@
 
 use crate::color::Rgba;
 use crate::layout::{Fit, Lay, Mix, Rect};
+use crate::shade::{Shade, Shadow};
 
 #[derive(Debug, Clone)]
 pub struct Bitmap {
@@ -102,13 +103,32 @@ impl Canvas<'_> {
         self.each(b, clip, r, |_, _| p);
     }
 
-    pub fn gradient(&mut self, b: Px, clip: Px, from: Rgba, to: Rgba, across: bool, r: f32) {
-        let mix = |t: f32| {
-            let f = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
-            premul(Rgba(f(from.0, to.0), f(from.1, to.1), f(from.2, to.2), f(from.3, to.3)))
-        };
-        self.each(b, clip, r, |x, y| {
-            mix(if across { (x - b.0) as f32 / (b.2 - b.0).max(1) as f32 } else { (y - b.1) as f32 / (b.3 - b.1).max(1) as f32 })
+    pub fn gradient(&mut self, b: Px, clip: Px, g: &Shade, k: f32, r: f32) {
+        let (kx, ky) = (g.size.0 / (b.2 - b.0).max(1) as f32, g.size.1 / (b.3 - b.1).max(1) as f32);
+        let pen = g.pen(k);
+        self.each(b, clip, r, |x, y| pen((x - b.0) as f32 * kx + kx / 2.0, (y - b.1) as f32 * ky + ky / 2.0));
+    }
+
+    /// A soft copy of the box, moved and grown, seen only outside it; or the same turned inside out. Lengths in screen pixels.
+    pub fn shadow(&mut self, b: Px, clip: Px, s: &Shadow, r: f32) {
+        let p = premul(s.color);
+        let grow = if s.inside { -s.spread } else { s.spread };
+        let (x0, y0, x1, y1) = (b.0 as f32 + s.x - grow, b.1 as f32 + s.y - grow, b.2 as f32 + s.x + grow, b.3 as f32 + s.y + grow);
+        if x1 <= x0 || y1 <= y0 { return; }
+        let r2 = if r > 0.0 { (r + grow).max(0.0) } else { 0.0 }.max(if s.inside { 0.0 } else { s.blur * 0.5 }).min((x1 - x0).min(y1 - y0) / 2.0);
+        let soft = s.blur.max(0.5);
+        let area = if s.inside { b } else { Px((x0 - soft) as i32 - 1, (y0 - soft) as i32 - 1, (x1 + soft) as i32 + 2, (y1 + soft) as i32 + 2) };
+        // How far a pixel is outside the shadow's edge (or inside: less than nothing).
+        let (cx, cy, hx, hy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0, (x1 - x0) / 2.0 - r2, (y1 - y0) / 2.0 - r2);
+        self.each(area, clip, 0.0, |x, y| {
+            let own = if x >= b.0 && x < b.2 && y >= b.1 && y < b.3 { cover(x, y, b, r) } else { 0 };
+            let seen = if s.whole { 255 } else if s.inside { own } else { 255 - own };
+            if seen == 0 { return 0; }
+            let (dx, dy) = ((x as f32 + 0.5 - cx).abs() - hx, (y as f32 + 0.5 - cy).abs() - hy);
+            let d = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r2;
+            let t = (0.5 - d / (2.0 * soft)).clamp(0.0, 1.0);
+            let t = t * t * (3.0 - 2.0 * t);
+            fade(p, ((if s.inside { 1.0 - t } else { t }) * seen as f32) as u32)
         });
     }
 

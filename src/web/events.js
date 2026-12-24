@@ -137,7 +137,7 @@ const fire = (target, e) => {
   return !e._p;
 };
 const soon = (t, type) => setTimeout(() => fire(t, new Event(type)));
-const NAMES = 'abort animationcancel animationend animationiteration animationstart auxclick beforeinput beforeunload blur cancel canplay canplaythrough change click close contextmenu copy cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange emptied ended error focus focusin focusout formdata hashchange input invalid keydown keypress keyup languagechange load loadeddata loadedmetadata loadstart message messageerror mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup offline online pagehide pageshow paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup popstate progress ratechange readystatechange rejectionhandled reset resize scroll scrollend seeked seeking select selectionchange selectstart stalled storage submit suspend timeupdate toggle touchcancel touchend touchmove touchstart transitionend transitionstart unhandledrejection unload visibilitychange volumechange waiting wheel'.split(' ');
+const NAMES = 'abort animationcancel animationend animationiteration animationstart auxclick beforeinput beforeunload blur cancel canplay canplaythrough change click close contextmenu copy cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange emptied ended error focus focusin focusout formdata hashchange input invalid keydown keypress keyup languagechange load loadeddata loadedmetadata loadstart message messageerror mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup offline online pagehide pageshow paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup popstate progress ratechange readystatechange rejectionhandled reset resize scroll scrollend seeked seeking select selectionchange selectstart stalled storage submit suspend timeupdate toggle transitionend transitionstart unhandledrejection unload visibilitychange volumechange waiting wheel'.split(' ');
 // onclick and friends: set by a script, or written in the page.
 const handlerOf = (t, type) => {
   const h = handlers.get(t)?.[type];
@@ -157,18 +157,22 @@ const setHandler = (t, type, f) => {
 const handled = (proto, names) => { for (const n of names) dp(proto, 'on' + n, { get() { return handlerOf(this ?? g, n); }, set(f) { setHandler(this ?? g, n, f); }, enumerable: true, configurable: true }); };
 
 // ---- mutation observers
-const watchers = new Set();
+const watchers = new Set(), asking = { childList: new Set(), attributes: new Set(), characterData: new Set() };
 let queued = false;
 const record = (type, target, x) => {
-  for (const w of watchers) for (const [n, o] of w._on) {
-    if (n !== target && !(o.subtree && n.contains(target))) continue;
+  let told = false;
+  // What each asked for is checked before where it is: a busy page has hundreds of these.
+  for (const w of asking[type]) for (const [n, o] of w._on) {
     if (type === 'childList') { if (!o.childList) continue; }
     else if (type === 'attributes') { if (!(o.attributes ?? (o.attributeOldValue || o.attributeFilter)) || (o.attributeFilter && !o.attributeFilter.includes(x.attributeName))) continue; }
     else if (!(o.characterData ?? o.characterDataOldValue)) continue;
+    if (n !== target && !(o.subtree && $.holds(n[ID], target[ID]))) continue;
     const old = type === 'attributes' ? o.attributeOldValue : o.characterDataOldValue;
     w._q.push({ type, target, addedNodes: list([]), removedNodes: list([]), previousSibling: null, nextSibling: null, attributeName: null, attributeNamespace: null, ...x, oldValue: old ? x.oldValue ?? null : null });
+    told = true;
     break;
   }
+  if (!told) return;
   if (queued) return;
   queued = true;
   queueMicrotask(() => {
@@ -181,7 +185,10 @@ class MutationObserver {
   observe(n, o) {
     if (!o || !(o.childList || o.attributes || o.characterData || o.attributeFilter || o.attributeOldValue || o.characterDataOldValue)) throw new TypeError("The options object must set at least one of 'attributes', 'characterData', or 'childList' to true.");
     this._on.set(n, { ...o }); watchers.add(this);
+    if (o.childList) asking.childList.add(this);
+    if (o.attributes ?? (o.attributeOldValue || o.attributeFilter)) asking.attributes.add(this);
+    if (o.characterData ?? o.characterDataOldValue) asking.characterData.add(this);
   }
-  disconnect() { this._on.clear(); this._q = []; watchers.delete(this); }
+  disconnect() { this._on.clear(); this._q = []; watchers.delete(this); for (const k in asking) asking[k].delete(this); }
   takeRecords() { const q = this._q; this._q = []; return q; }
 }

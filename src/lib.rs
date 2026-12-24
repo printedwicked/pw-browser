@@ -6,6 +6,8 @@
 pub mod blank;
 pub mod brain;
 pub mod brotli;
+pub mod inflate;
+pub mod shade;
 pub mod canvas;
 pub mod gpu;
 pub mod color;

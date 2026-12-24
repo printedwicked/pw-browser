@@ -62,7 +62,9 @@ const MOST: usize = 20_000;
 pub fn file(text: &str) -> Option<Drawing> {
     let dom = crate::html::parse_document(text);
     let root = *dom.find_tag("svg").first()?;
+    let px = crate::length::root_px();
     let st = style::compute(&dom, &style::inline_sheets(&dom), Viewport { width: 1000.0, height: 1000.0 });
+    crate::length::set_root_px(px);
     Some(read(&dom, root, &st))
 }
 

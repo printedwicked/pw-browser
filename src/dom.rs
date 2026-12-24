@@ -22,11 +22,13 @@ pub struct Dom {
     pub nodes: Vec<Node>,
     /// It opened with a doctype, so lines are laid out by the book.
     pub strict: bool,
+    /// Names of custom elements that scripts have defined.
+    pub defined: std::collections::HashSet<String>,
 }
 
 impl Default for Dom {
     fn default() -> Self {
-        Dom { nodes: vec![Node { parent: None, children: vec![], data: NodeData::Document }], strict: false }
+        Dom { nodes: vec![Node { parent: None, children: vec![], data: NodeData::Document }], strict: false, defined: Default::default() }
     }
 }
 

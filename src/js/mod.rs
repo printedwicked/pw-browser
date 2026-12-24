@@ -48,6 +48,8 @@ pub enum Job { React { f: Val, arg: Val, cap: O, fail: bool }, Resume { g: O, va
 pub trait Host {
     /// Turn an import's name into an address and fetch its text.
     fn module(&mut self, name: &str, from: &str) -> Result<(String, Option<String>), String>;
+    /// Several (name, asked for by) that are about to be wanted.
+    fn ahead(&mut self, _names: &[(String, String)]) {}
     fn as_any(&mut self) -> &mut dyn std::any::Any;
 }
 

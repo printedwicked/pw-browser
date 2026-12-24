@@ -33,7 +33,19 @@ pub enum Pseudo {
     Where(Vec<Selector>),
     /// `~=`, `|=`, `^=`, `$=`, `*=`: (operator, name, value)
     Attr(u8, String, String),
-    /// `:hover`, `::before` and anything else this engine does not act on: never matches.
+    /// Something near it, seen from the element: `:has(> img)`.
+    Has(Vec<Selector>),
+    /// The element a `:has()` starts from.
+    Scope,
+    Checked,
+    Disabled,
+    Enabled,
+    /// A custom element is defined once a script has said what it does.
+    Defined,
+    /// The boxes a style sheet may add at the start and end of an element.
+    Before,
+    After,
+    /// `:hover`, `::selection` and anything else this engine does not act on: never matches.
     Never,
 }
 
@@ -63,8 +75,8 @@ impl Selector {
             for p in &c.pseudo {
                 // `:is()` and `:not()` count as the best of what's inside, `:where()` as nothing.
                 let t = match p {
-                    Pseudo::Where(_) => (0, 0, 0),
-                    Pseudo::Is(l) | Pseudo::Not(l) => l.iter().map(|x| x.specificity()).max().unwrap_or_default(),
+                    Pseudo::Where(_) | Pseudo::Scope => (0, 0, 0),
+                    Pseudo::Is(l) | Pseudo::Not(l) | Pseudo::Has(l) => l.iter().map(|x| x.specificity()).max().unwrap_or_default(),
                     _ => (0, 1, 0),
                 };
                 s = (s.0 + t.0, s.1 + t.1, s.2 + t.2);
@@ -340,7 +352,7 @@ fn nth(text: &str) -> Option<(i32, i32)> {
 }
 
 /// Index just past the `)` that closes the `(` at `open`.
-fn close_paren(s: &str, open: usize) -> usize {
+pub fn close_paren(s: &str, open: usize) -> usize {
     let mut depth = 0;
     for (i, c) in s[open..].char_indices() {
         match c {
@@ -406,51 +418,74 @@ pub fn parse_declarations(body: &str) -> Vec<Declaration> {
 }
 
 fn media_matches(query: &str, vp: Viewport) -> bool {
-    // A comma means "or". Inside one query, every `and` part must hold.
-    split_top(query, ',').iter().any(|q| {
-        let q = q.to_ascii_lowercase();
-        let mut negate = false;
-        let mut ok = true;
-        for term in q.split(" and ").map(str::trim) {
-            let term = match term.strip_prefix("not ") {
-                Some(t) => {
-                    negate = true;
-                    t.trim()
-                }
-                None => term.strip_prefix("only ").unwrap_or(term).trim(),
-            };
-            let holds = match term {
-                "all" | "screen" | "" => true,
-                "print" | "speech" => false,
-                _ if term.starts_with('(') => {
-                    let inner = term.strip_prefix('(').and_then(|t| t.strip_suffix(')')).unwrap_or(term);
-                    if inner.contains(['<', '>']) {
-                        if !in_range(inner, vp) {
-                            ok = false;
-                        }
-                        continue;
-                    }
-                    let (name, value) = inner.split_once(':').map_or((inner.trim(), ""), |(a, b)| (a.trim(), b.trim()));
-                    let px = crate::length::resolve(value, 16.0, None, vp);
-                    match (name, px) {
-                        ("min-width", Some(v)) => vp.width >= v,
-                        ("max-width", Some(v)) => vp.width <= v,
-                        ("min-height", Some(v)) => vp.height >= v,
-                        ("max-height", Some(v)) => vp.height <= v,
-                        ("orientation", _) => (value == "landscape") == (vp.width >= vp.height),
-                        ("prefers-color-scheme", _) => value == "light",
-                        ("prefers-reduced-motion", _) => value == "no-preference",
-                        ("hover" | "any-hover", _) => value == "hover",
-                        ("pointer" | "any-pointer", _) => value == "fine",
-                        _ => false,
-                    }
-                }
-                _ => false,
-            };
-            ok &= holds;
+    // A comma means "or".
+    split_top(&query.to_ascii_lowercase(), ',').iter().any(|q| condition(q, vp))
+}
+
+/// `screen and (min-width: 40em)`, `not ((hover) or (width < 30em))`.
+fn condition(q: &str, vp: Viewport) -> bool {
+    let q = q.trim();
+    // Words outside any brackets.
+    let cut = |word: &str| -> Vec<String> {
+        let (mut depth, mut out, mut cur) = (0, vec![], String::new());
+        for w in q.split_whitespace() {
+            if depth == 0 && w == word {
+                out.push(std::mem::take(&mut cur));
+                continue;
+            }
+            depth += w.matches('(').count() as i32 - w.matches(')').count() as i32;
+            cur.push_str(w);
+            cur.push(' ');
         }
-        ok != negate
-    })
+        out.push(cur);
+        out
+    };
+    let any = cut("or");
+    if any.len() > 1 {
+        return any.iter().any(|t| condition(t, vp));
+    }
+    // `not` takes in all that follows it.
+    if let Some(rest) = q.strip_prefix("not ").or_else(|| q.strip_prefix("not").filter(|r| r.starts_with('('))) {
+        return !condition(rest, vp);
+    }
+    let all = cut("and");
+    if all.len() > 1 {
+        return all.iter().all(|t| condition(t, vp));
+    }
+    let q = q.strip_prefix("only ").unwrap_or(q).trim();
+    let Some(inner) = q.strip_prefix('(').and_then(|t| t.strip_suffix(')')).map(str::trim) else {
+        return matches!(q, "all" | "screen" | "");
+    };
+    if inner.starts_with('(') || inner.starts_with("not") {
+        return condition(inner, vp);
+    }
+    if inner.contains(['<', '>', '=']) {
+        return in_range(inner, vp);
+    }
+    let (name, value) = inner.split_once(':').map_or((inner, ""), |(a, b)| (a.trim(), b.trim()));
+    let px = crate::length::resolve(&value.replace("rem", "em"), 16.0, None, vp);
+    let ratio = || value.split_once('/').map_or_else(|| value.parse().ok(), |(a, b)| Some(a.trim().parse::<f32>().ok()? / b.trim().parse::<f32>().ok()?));
+    let shape = vp.width / vp.height.max(1.0);
+    match (name, px) {
+        ("min-width" | "min-device-width", Some(v)) => vp.width >= v,
+        ("max-width" | "max-device-width", Some(v)) => vp.width <= v,
+        ("min-height" | "min-device-height", Some(v)) => vp.height >= v,
+        ("max-height" | "max-device-height", Some(v)) => vp.height <= v,
+        ("min-aspect-ratio", _) => ratio().is_some_and(|r| shape >= r),
+        ("max-aspect-ratio", _) => ratio().is_some_and(|r| shape <= r),
+        ("orientation", _) => (value == "landscape") == (vp.width >= vp.height),
+        ("prefers-color-scheme", _) => value == "light",
+        ("prefers-reduced-motion" | "prefers-contrast" | "prefers-reduced-transparency", _) => value == "no-preference",
+        ("hover" | "any-hover", _) => matches!(value, "hover" | ""),
+        ("pointer" | "any-pointer", _) => matches!(value, "fine" | ""),
+        ("scripting", _) => value == "enabled",
+        ("update", _) => value == "fast",
+        ("display-mode", _) => value == "browser",
+        ("forced-colors" | "inverted-colors", _) => value == "none",
+        ("color" | "width" | "height", _) => value.is_empty(),
+        ("max-resolution", _) => value.trim_end_matches("dppx").trim_end_matches('x').parse::<f32>().is_ok_and(|v| v >= 1.0),
+        _ => false,
+    }
 }
 
 /// `width >= 48rem`, or `30em < width <= 60em`.
@@ -470,7 +505,8 @@ fn in_range(q: &str, vp: Viewport) -> bool {
     let value = |t: &str| match t.trim() {
         "width" => Some(vp.width),
         "height" => Some(vp.height),
-        t => crate::length::resolve(t, 16.0, None, vp),
+        // Here `rem` is always the browser's own size.
+        t => crate::length::resolve(&t.replace("rem", "em"), 16.0, None, vp),
     };
     let v: Option<Vec<f32>> = sides.iter().map(|s| value(s)).collect();
     v.is_some_and(|v| signs.iter().enumerate().all(|(i, s)| match s.as_str() {
@@ -563,8 +599,57 @@ fn parse_selector(text: &str) -> Option<Selector> {
     Some(Selector { subject, ancestors })
 }
 
+/// What stands in a `:has()`: a selector tied to the element it is asked of.
+fn near(text: &str) -> Option<Selector> {
+    let t = text.trim();
+    let (link, rest) = match t.as_bytes().first()? {
+        b'>' => (Combinator::Child, &t[1..]),
+        b'+' => (Combinator::NextSibling, &t[1..]),
+        b'~' => (Combinator::LaterSibling, &t[1..]),
+        _ => (Combinator::Descendant, t),
+    };
+    let mut s = parse_selector(rest)?;
+    s.ancestors.push((link, Compound { pseudo: vec![Pseudo::Scope], ..Compound::default() }));
+    Some(s)
+}
+
+/// A sheet with whatever it left open closed, so that one with a brace missing can't swallow the sheets after it.
+pub fn closed(text: &str) -> String {
+    let (mut open, mut quote, mut out) = (0usize, None, String::with_capacity(text.len() + 4));
+    let mut c = text.chars().peekable();
+    while let Some(ch) = c.next() {
+        match (quote, ch) {
+            (_, '\\') => {
+                out.push(ch);
+                out.extend(c.next());
+                continue;
+            }
+            (None, '/') if c.peek() == Some(&'*') => {
+                let mut last = c.next();
+                while let Some(x) = c.next() {
+                    if last == Some('*') && x == '/' { break; }
+                    last = Some(x);
+                }
+                out.push(' ');
+                continue;
+            }
+            (None, '"' | '\'') => quote = Some(ch),
+            // A line's end closes a string that was never closed.
+            (Some(q), _) if ch == q || ch == '\n' => quote = None,
+            (None, '{') => open += 1,
+            (None, '}') if open == 0 => continue,
+            (None, '}') => open -= 1,
+            _ => {}
+        }
+        out.push(ch);
+    }
+    out.extend(quote);
+    out.push_str(&"}".repeat(open));
+    out
+}
+
 /// A name with its backslashes worked out.
-fn plain(name: &str) -> String {
+pub fn plain(name: &str) -> String {
     let mut out = String::new();
     let mut parts = name.split('\\');
     out.push_str(parts.next().unwrap_or(""));
@@ -660,6 +745,17 @@ fn parse_compound(text: &str) -> Option<Compound> {
                     (1, "not") => Pseudo::Not(list()),
                     (1, "is" | "-webkit-any" | "matches") => Pseudo::Is(list()),
                     (1, "where") => Pseudo::Where(list()),
+                    (1, "has") => Pseudo::Has(split_top(arg, ',').iter().filter_map(|x| near(x)).collect()),
+                    (1, "checked") => Pseudo::Checked,
+                    (1, "disabled") => Pseudo::Disabled,
+                    (1, "enabled") => Pseudo::Enabled,
+                    (1, "defined") => Pseudo::Defined,
+                    (1, "required") => Pseudo::Is(parse_selector("[required]").into_iter().collect()),
+                    (1, "optional") => Pseudo::Is(parse_selector(":is(input,select,textarea):not([required])").into_iter().collect()),
+                    (1, "open") => Pseudo::Is(parse_selector("[open]").into_iter().collect()),
+                    (1, "scope") => Pseudo::Root,
+                    (_, "before") => Pseudo::Before,
+                    (_, "after") => Pseudo::After,
                     _ => Pseudo::Never,
                 });
                 i = e;
@@ -679,6 +775,21 @@ fn parse_compound(text: &str) -> Option<Compound> {
 mod tests {
     use super::*;
     const VP: Viewport = Viewport { width: 1280.0, height: 800.0 };
+
+    #[test]
+    fn a_broken_sheet_is_closed() {
+        assert_eq!(closed("a{b:c}} /* { */ @media x { d{e:'}'"), "a{b:c}   @media x { d{e:'}'}}");
+    }
+
+    #[test]
+    fn media_conditions() {
+        for q in ["not print, braille", "(min-width: 50em) and (max-width: 90rem)", "not ((hover: none) or (width < 30em))", "(max-width: 2px) or (400px <= width)", "not (max-width: 10em)", "only screen and (min-aspect-ratio: 16/10)"] {
+            assert!(media(q, VP), "{q}");
+        }
+        for q in ["print", "not all", "(width>=2000px)", "not (hover)", "screen and (max-width: 40em), print"] {
+            assert!(!media(q, VP), "{q}");
+        }
+    }
 
     #[test]
     fn rules_selectors_and_declarations() {

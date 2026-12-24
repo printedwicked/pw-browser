@@ -6,8 +6,9 @@
 
 use crate::css::{self, Combinator, Compound, Pseudo, Selector, Stylesheet, Viewport};
 use crate::dom::{Dom, NodeData, NodeId};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 pub type Style = HashMap<String, String>;
 
@@ -58,13 +59,16 @@ hr { border-top: 1px solid gray; margin-top: .5em; margin-bottom: .5em }
 
 const INHERITED: &[&str] = &[
     "color", "font-family", "font-size", "font-style", "font-weight", "line-height", "letter-spacing", "text-align", "text-transform",
-    "white-space", "visibility", "list-style-type", "word-spacing", "cursor", "direction",
+    "white-space", "visibility", "list-style-type", "word-spacing", "cursor", "direction", "color-scheme",
 ];
 
 pub struct Styles {
     /// Computed style per node id; empty for text and comment nodes.
-    pub by_node: Vec<Style>,
+    pub by_node: Vec<Arc<Style>>,
+    /// Boxes the style sheet adds: at the start (0) or end (1) of an element.
+    pub added: Arc<Added>,
 }
+pub type Added = HashMap<(NodeId, u8), Arc<Style>>;
 
 impl Styles {
     pub fn get(&self, node: NodeId, prop: &str) -> Option<&str> {
@@ -86,100 +90,254 @@ pub fn inline_sheets(dom: &Dom) -> String {
 
 thread_local!(static VIEWPORT: std::cell::Cell<Viewport> = const { std::cell::Cell::new(Viewport { width: 1280.0, height: 800.0 }) });
 
+type Sheets = Rc<[Index; 2]>;
+
 /// The parsed sheets, kept for the next time: scripts change the page far more often than its styles.
-fn sheets(css: &str, viewport: Viewport) -> Rc<(Stylesheet, Stylesheet)> {
+fn sheets(css: &str, viewport: Viewport) -> (u64, Sheets) {
     use std::hash::{Hash, Hasher};
-    type Kept = Vec<(u64, Rc<(Stylesheet, Stylesheet)>)>;
-    thread_local!(static KEPT: std::cell::RefCell<Kept> = const { std::cell::RefCell::new(vec![]) });
+    thread_local!(static KEPT: std::cell::RefCell<Vec<(u64, Sheets)>> = const { std::cell::RefCell::new(vec![]) });
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (css, viewport.width.to_bits(), viewport.height.to_bits()).hash(&mut h);
     let key = h.finish();
     KEPT.with(|k| {
         let mut k = k.borrow_mut();
         if let Some(x) = k.iter().find(|x| x.0 == key) {
-            return x.1.clone();
+            return x.clone();
         }
-        let s = Rc::new((css::parse(UA_CSS, viewport), css::parse(css, viewport)));
+        let s = (key, Rc::new([Index::new(css::parse(UA_CSS, viewport)), Index::new(css::parse(css, viewport))]));
         k.truncate(3);
-        k.insert(0, (key, s.clone()));
+        k.insert(0, s.clone());
         s
     })
 }
 
+/// What was worked out last time and what changed since, so only those parts are done again.
+#[derive(Default)]
+pub struct Kept {
+    key: u64,
+    index: Option<Sheets>,
+    styles: Vec<Arc<Style>>,
+    vars: Vec<Rc<Style>>,
+    added: Arc<Added>,
+    root: f32,
+    /// Which elements have what a `:has()` looks for.
+    found: HashSet<(NodeId, usize, usize)>,
+    /// Elements to look at again: with everything inside them, or by themselves.
+    deep: HashSet<NodeId>,
+    alone: HashSet<NodeId>,
+}
+
+impl Kept {
+    /// Children of this element came or went.
+    pub fn moved(&mut self, parent: NodeId) {
+        self.deep.insert(parent);
+    }
+    /// Something changed that any selector may ask about.
+    pub fn all(&mut self) {
+        self.key = 0;
+    }
+    /// An attribute is about to change from one value to another.
+    pub fn attribute(&mut self, dom: &Dom, n: NodeId, name: &str, was: Option<&str>, now: Option<&str>) {
+        let known = self.index.as_ref().is_none_or(|ix| {
+            match name {
+                "class" => {
+                    let (a, b): (HashSet<&str>, HashSet<&str>) = (was.unwrap_or("").split_ascii_whitespace().collect(), now.unwrap_or("").split_ascii_whitespace().collect());
+                    a.symmetric_difference(&b).any(|c| ix.iter().any(|i| i.named.contains(*c))) || ix.iter().any(|i| i.asks.contains("class"))
+                }
+                "id" | "href" => true,
+                _ => ix.iter().any(|i| i.asks.contains(name)),
+            }
+        });
+        if known {
+            // Whatever comes after it may be told by it too.
+            self.deep.insert(dom.nodes[n].parent.unwrap_or(n));
+        } else {
+            self.alone.insert(n);
+        }
+    }
+}
+
 pub fn compute(dom: &Dom, author_css: &str, viewport: Viewport) -> Styles {
+    compute_again(dom, author_css, viewport, &mut Kept::default())
+}
+
+/// The same, starting from the last answer. Every change to the tree since then must have been noted in `kept`.
+pub fn compute_again(dom: &Dom, author_css: &str, viewport: Viewport, kept: &mut Kept) -> Styles {
     VIEWPORT.with(|c| c.set(viewport));
-    let sheets = sheets(author_css, viewport);
-    let index = [Index::new(&sheets.0), Index::new(&sheets.1)];
-    let mut by_node: Vec<Style> = vec![Style::new(); dom.nodes.len()];
+    let (key, index) = sheets(author_css, viewport);
+    kept.index = Some(index.clone());
+    crate::length::set_root_px(16.0);
+    let mut fresh = kept.key != key || kept.styles.is_empty();
+    let old = std::mem::take(&mut kept.styles);
+    let old_vars = std::mem::take(&mut kept.vars);
+    let old_added = std::mem::take(&mut kept.added);
+    let mut added = Added::new();
+    let marked = [0, 1].map(|m| index.iter().any(|i| !i.marked[m].empty()));
+    let (mut deep, alone) = (std::mem::take(&mut kept.deep), std::mem::take(&mut kept.alone));
+    let mut found = HashSet::new();
+    if index.iter().any(|i| !i.seekers.is_empty()) {
+        for n in dom.descendants(Dom::ROOT).into_iter().filter(|&n| dom.is_element(n)) {
+            for (i, ix) in index.iter().enumerate() {
+                ix.seek.about(dom, n, &mut |(_, k)| if matches_compound(dom, n, &ix.seekers[k]) { found.insert((n, i, k)); });
+            }
+        }
+        // A change anywhere can turn one of these round, and with it all that hangs on the element.
+        deep.extend(found.symmetric_difference(&kept.found).filter_map(|f| dom.nodes.get(f.0)?.parent));
+    }
+    kept.found = found;
+    fresh |= deep.contains(&Dom::ROOT);
+    let none = Arc::new(Style::new());
+    let mut by_node: Vec<Arc<Style>> = vec![none.clone(); dom.nodes.len()];
     // What registered properties are until something sets them.
-    let first = Rc::new(sheets.1.initial.iter().cloned().collect::<Style>());
+    let first = Rc::new(index[1].sheet.initial.iter().cloned().collect::<Style>());
     let mut vars: Vec<Rc<Style>> = vec![first.clone(); dom.nodes.len()];
+    // For each element: must it, and all inside it, be matched again; and did its own style come out different?
+    let mut again = vec![(fresh, fresh); dom.nodes.len()];
     // From the top down, so a parent's style is ready before its children need it.
     for id in dom.descendants(Dom::ROOT) {
+        let up = dom.nodes[id].parent;
+        let inside = up.map_or((fresh, fresh), |p| again[p]);
+        let redo = fresh || inside.0 || deep.contains(&id);
+        again[id].0 = redo;
         if !dom.is_element(id) {
             continue;
         }
-        let parent = dom.nodes[id].parent.filter(|&p| dom.is_element(p));
+        if !redo && !inside.1 && !alone.contains(&id) && old.get(id).is_some_and(|s| !s.is_empty()) {
+            by_node[id] = old[id].clone();
+            vars[id] = old_vars[id].clone();
+            again[id].1 = false;
+            if up == Some(Dom::ROOT) { crate::length::set_root_px(kept.root); }
+            for m in 0..2 { if let Some(s) = old_added.get(&(id, m)) { added.insert((id, m), s.clone()); } }
+            continue;
+        }
+        let parent = up.filter(|&p| dom.is_element(p));
         let inherited = parent.map_or_else(|| first.clone(), |p| vars[p].clone());
-        let (style, own) = compute_one(dom, id, parent.map(|p| &by_node[p]), inherited, &index);
-        by_node[id] = style;
-        vars[id] = own;
+        let (style, own) = compute_one(dom, id, parent.map(|p| &*by_node[p]), inherited, &index, None);
+        if up == Some(Dom::ROOT) && dom.tag(id) == Some("html") {
+            let px = style.get("font-size").and_then(|v| v.strip_suffix("px")).and_then(|v| v.parse().ok()).filter(|p| *p > 0.0).unwrap_or(16.0);
+            crate::length::set_root_px(px);
+            // Any size inside may count in it.
+            fresh |= px != kept.root;
+            kept.root = px;
+        }
+        for m in 0..2 {
+            if !marked[m as usize] || style.get("display").is_some_and(|d| d == "none") || matches!(dom.tag(id), Some("img" | "input" | "br" | "video" | "iframe" | "textarea" | "select" | "canvas" | "svg")) { continue; }
+            let (s, _) = compute_one(dom, id, Some(&style), own.clone(), &index, Some(m));
+            if s.get("content").is_some_and(|c| c != "none" && c != "normal") { added.insert((id, m), Arc::new(s)); }
+        }
+        if !fresh && old.get(id).is_some_and(|s| **s == style) && (Rc::ptr_eq(&old_vars[id], &own) || old_vars[id] == own) {
+            by_node[id] = old[id].clone();
+            vars[id] = old_vars[id].clone();
+            again[id].1 = false;
+        } else {
+            by_node[id] = Arc::new(style);
+            vars[id] = own;
+            again[id].1 = true;
+        }
     }
-    Styles { by_node }
+    kept.key = key;
+    kept.styles = by_node.clone();
+    kept.vars = vars;
+    let added = Arc::new(added);
+    kept.added = added.clone();
+    Styles { by_node, added }
 }
 
 /// A sheet's selectors filed under the most telling part of their subject, so an element is only tested against
 /// rules that could match it.
-struct Index<'a> {
-    sheet: &'a Stylesheet,
-    ids: HashMap<&'a str, Vec<(usize, usize)>>,
-    classes: HashMap<&'a str, Vec<(usize, usize)>>,
-    tags: HashMap<&'a str, Vec<(usize, usize)>>,
+struct Index {
+    sheet: Stylesheet,
+    plain: Lists,
+    /// Rules for the boxes added at the start and end of elements.
+    marked: [Lists; 2],
+    /// Every class and every attribute that any selector mentions.
+    named: HashSet<String>,
+    asks: HashSet<String>,
+    /// The parts of selectors that hold a `:has()`, and where to look them up.
+    seekers: Vec<Compound>,
+    seek: Lists,
+}
+#[derive(Default)]
+struct Lists {
+    ids: HashMap<String, Vec<(usize, usize)>>,
+    classes: HashMap<String, Vec<(usize, usize)>>,
+    tags: HashMap<String, Vec<(usize, usize)>>,
     any: Vec<(usize, usize)>,
 }
-
-impl<'a> Index<'a> {
-    fn new(sheet: &'a Stylesheet) -> Self {
-        let mut ix = Index { sheet, ids: HashMap::new(), classes: HashMap::new(), tags: HashMap::new(), any: vec![] };
-        for (r, rule) in sheet.rules.iter().enumerate() {
-            for (k, sel) in rule.selectors.iter().enumerate() {
-                let c = &sel.subject;
-                match (&c.id, c.classes.first(), &c.tag) {
-                    (Some(id), _, _) => ix.ids.entry(id).or_default().push((r, k)),
-                    (_, Some(cl), _) => ix.classes.entry(cl).or_default().push((r, k)),
-                    (_, _, Some(t)) => ix.tags.entry(t).or_default().push((r, k)),
-                    _ => ix.any.push((r, k)),
-                }
+impl Lists {
+    fn file(&mut self, c: &Compound, at: (usize, usize)) {
+        match (&c.id, c.classes.first(), &c.tag) {
+            (Some(id), _, _) => self.ids.entry(id.clone()).or_default().push(at),
+            (_, Some(cl), _) => self.classes.entry(cl.clone()).or_default().push(at),
+            (_, _, Some(t)) => self.tags.entry(t.clone()).or_default().push(at),
+            _ => self.any.push(at),
+        }
+    }
+    /// Everything filed under what this element is.
+    fn about(&self, dom: &Dom, n: NodeId, f: &mut dyn FnMut((usize, usize))) {
+        let lists = [Some(&self.any), dom.tag(n).and_then(|t| self.tags.get(t)), dom.attr(n, "id").and_then(|t| self.ids.get(t))];
+        let named = dom.attr(n, "class").unwrap_or("").split_ascii_whitespace().map(|c| self.classes.get(c));
+        for l in lists.into_iter().chain(named).flatten() {
+            l.iter().for_each(|x| f(*x));
+        }
+    }
+    fn empty(&self) -> bool {
+        self.ids.is_empty() && self.classes.is_empty() && self.tags.is_empty() && self.any.is_empty()
+    }
+}
+fn mentions(sel: &Selector, named: &mut HashSet<String>, asks: &mut HashSet<String>, seekers: &mut Vec<Compound>) {
+    for c in std::iter::once(&sel.subject).chain(sel.ancestors.iter().map(|a| &a.1)) {
+        named.extend(c.classes.iter().cloned());
+        asks.extend(c.attrs.iter().map(|a| a.0.clone()));
+        if c.pseudo.iter().any(|p| matches!(p, Pseudo::Has(_))) && !seekers.contains(c) {
+            seekers.push(c.clone());
+        }
+        for p in &c.pseudo {
+            match p {
+                Pseudo::Attr(_, k, _) => { asks.insert(k.clone()); }
+                Pseudo::Checked => asks.extend(["checked".to_string(), "selected".to_string()]),
+                Pseudo::Disabled | Pseudo::Enabled => { asks.insert("disabled".into()); }
+                Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) => l.iter().for_each(|s| mentions(s, named, asks, seekers)),
+                _ => {}
             }
         }
-        ix
+    }
+}
+
+impl Index {
+    fn new(mut sheet: Stylesheet) -> Self {
+        let (mut plain, mut marked) = (Lists::default(), [Lists::default(), Lists::default()]);
+        let (mut named, mut asks, mut seekers) = (HashSet::new(), HashSet::new(), vec![]);
+        for (r, rule) in sheet.rules.iter_mut().enumerate() {
+            for (k, sel) in rule.selectors.iter_mut().enumerate() {
+                mentions(sel, &mut named, &mut asks, &mut seekers);
+                let c = &mut sel.subject;
+                let list = match c.pseudo.iter().position(|p| matches!(p, Pseudo::Before | Pseudo::After)) {
+                    Some(i) => &mut marked[(c.pseudo.remove(i) == Pseudo::After) as usize],
+                    None => &mut plain,
+                };
+                list.file(c, (r, k));
+            }
+        }
+        let mut seek = Lists::default();
+        for (k, c) in seekers.iter().enumerate() {
+            seek.file(c, (0, k));
+        }
+        Index { sheet, plain, marked, named, asks, seekers, seek }
     }
 
     /// Matching rules with the specificity of their best selector.
-    fn matching(&self, dom: &Dom, id: NodeId) -> Vec<(usize, (u32, u32, u32))> {
+    fn matching(&self, dom: &Dom, id: NodeId, mark: Option<u8>) -> Vec<(usize, (u32, u32, u32))> {
+        let lists = mark.map_or(&self.plain, |m| &self.marked[m as usize]);
         let mut best: HashMap<usize, (u32, u32, u32)> = HashMap::new();
-        let mut test = |list: &[(usize, usize)]| {
-            for &(r, k) in list {
-                let sel = &self.sheet.rules[r].selectors[k];
-                if matches(dom, id, sel) {
-                    let sp = sel.specificity();
-                    let e = best.entry(r).or_insert(sp);
-                    *e = (*e).max(sp);
-                }
+        lists.about(dom, id, &mut |(r, k)| {
+            let sel = &self.sheet.rules[r].selectors[k];
+            if matches(dom, id, sel) {
+                let sp = sel.specificity();
+                let e = best.entry(r).or_insert(sp);
+                *e = (*e).max(sp);
             }
-        };
-        test(&self.any);
-        if let Some(l) = dom.tag(id).and_then(|t| self.tags.get(t)) {
-            test(l);
-        }
-        if let Some(l) = dom.attr(id, "id").and_then(|t| self.ids.get(t)) {
-            test(l);
-        }
-        for c in dom.attr(id, "class").unwrap_or("").split_ascii_whitespace() {
-            if let Some(l) = self.classes.get(c) {
-                test(l);
-            }
-        }
+        });
         best.into_iter().collect()
     }
 }
@@ -191,6 +349,10 @@ fn attribute_hints(dom: &Dom, id: NodeId) -> Vec<(&'static str, String)> {
     let size = |v: &str| if v.trim().ends_with('%') { v.trim().to_string() } else { format!("{}px", v.trim().trim_end_matches("px")) };
     let size = |v: &str| if v.trim().ends_with("em") { v.trim().to_string() } else { size(v) };
     let get = |n: &str| dom.attr(id, n).filter(|v| !v.trim().is_empty());
+    // Drawings read their own attributes; only those that need the page's custom properties come through here.
+    for k in ["fill", "stroke", "stop-color"] {
+        if let Some(v) = get(k).filter(|v| v.contains("var(")) { out.push((k, v.to_string())); }
+    }
     if let Some(v) = get("bgcolor") {
         out.push(("background-color", v.to_string()));
     }
@@ -245,11 +407,11 @@ fn attribute_hints(dom: &Dom, id: NodeId) -> Vec<(&'static str, String)> {
     out
 }
 
-fn compute_one(dom: &Dom, id: NodeId, parent: Option<&Style>, mut vars: Rc<Style>, index: &[Index; 2]) -> (Style, Rc<Style>) {
+fn compute_one(dom: &Dom, id: NodeId, parent: Option<&Style>, mut vars: Rc<Style>, index: &[Index; 2], mark: Option<u8>) -> (Style, Rc<Style>) {
     // (important, origin, layer, specificity, source order, name, value)
     let mut found: Vec<(bool, u8, i64, (u32, u32, u32), usize, &str, &str)> = vec![];
     for (origin, ix) in index.iter().enumerate() {
-        for (r, spec) in ix.matching(dom, id) {
+        for (r, spec) in ix.matching(dom, id, mark) {
             let layer = ix.sheet.rules[r].layer as i64;
             for (k, d) in ix.sheet.rules[r].declarations.iter().enumerate() {
                 // Among important ones the first layer wins.
@@ -257,11 +419,11 @@ fn compute_one(dom: &Dom, id: NodeId, parent: Option<&Style>, mut vars: Rc<Style
             }
         }
     }
-    let hints = attribute_hints(dom, id);
+    let hints = if mark.is_some() { vec![] } else { attribute_hints(dom, id) };
     for (k, (name, value)) in hints.iter().enumerate() {
         found.push((false, 1, 0, (0, 0, 0), k, name, value));
     }
-    let inline = dom.attr(id, "style").map(css::parse_declarations).unwrap_or_default();
+    let inline = dom.attr(id, "style").filter(|_| mark.is_none()).map(css::parse_declarations).unwrap_or_default();
     for (k, d) in inline.iter().enumerate() {
         found.push((d.important, 3, 0, (0, 0, 0), k, &d.name, &d.value));
     }
@@ -299,8 +461,21 @@ fn compute_one(dom: &Dom, id: NodeId, parent: Option<&Style>, mut vars: Rc<Style
     for (name, value) in alone {
         Rc::make_mut(&mut own).insert(name.to_string(), value.to_string());
     }
+    // Which half of `light-dark()` this element takes. A page that offers both gets the light one.
+    if let Some(v) = declared.iter().rev().find(|d| d.0 == "color-scheme") {
+        let v = substitute_vars(v.1, &own, 0);
+        if v != "inherit" { style.insert("color-scheme".into(), v); }
+    }
+    let dark = style.get("color-scheme").is_some_and(|v| v.contains("dark") && !v.contains("light"));
+    if dark && parent.is_none() { style.insert("color".into(), "#fff".into()); }
     for (name, value) in declared {
-        let value = substitute_vars(value, &own, 0);
+        let mut value = substitute_vars(value, &own, 0);
+        while let Some(i) = value.find("light-dark(") {
+            let end = css::close_paren(&value, i + 10);
+            let pick = css::split_top(&value[i + 11..end].trim_end().strip_suffix(')').unwrap_or(""), ',').get(dark as usize).map_or(String::new(), |p| p.trim().to_string());
+            value.replace_range(i..end, &pick);
+        }
+        if !understood(name, value.trim()) { continue; }
         match value.as_str() {
             "inherit" if name == "font" => {
                 for k in ["font-style", "font-weight", "font-size", "line-height", "font-family"] {
@@ -331,6 +506,26 @@ fn compute_one(dom: &Dom, id: NodeId, parent: Option<&Style>, mut vars: Rc<Style
     };
     style.insert("font-size".into(), format!("{font}px"));
     (style, vars)
+}
+
+/// Could any browser of today act on this? What it can't is skipped, so that the plainer value written before it stays.
+fn understood(name: &str, v: &str) -> bool {
+    if ["-moz-", "-ms-", "-o-", "progid", "expression("].iter().any(|p| v.starts_with(p)) { return false; }
+    if v.is_empty() { return true; }
+    let v = v.to_ascii_lowercase();
+    if matches!(v.as_str(), "inherit" | "initial" | "unset" | "revert" | "revert-layer") { return true; }
+    match name {
+        "display" => v.split(' ').all(|w| matches!(w, "none" | "block" | "inline" | "contents" | "flex" | "grid" | "table" | "flow" | "flow-root" | "list-item" | "ruby" | "math" | "-webkit-box" | "-webkit-inline-box" | "-webkit-flex" | "-webkit-inline-flex" | "box") || w.starts_with("inline-") || w.starts_with("table-") || w.starts_with("ruby-")),
+        "position" => matches!(v.as_str(), "static" | "relative" | "absolute" | "fixed" | "sticky" | "-webkit-sticky"),
+        "float" => matches!(v.as_str(), "left" | "right" | "none" | "inline-start" | "inline-end"),
+        "white-space" => v.split(' ').all(|w| matches!(w, "normal" | "nowrap" | "pre" | "pre-wrap" | "pre-line" | "break-spaces" | "collapse" | "preserve" | "wrap" | "preserve-breaks")),
+        "visibility" => matches!(v.as_str(), "visible" | "hidden" | "collapse"),
+        "box-sizing" => matches!(v.as_str(), "border-box" | "content-box"),
+        "overflow" | "overflow-x" | "overflow-y" => v.split(' ').all(|w| matches!(w, "visible" | "hidden" | "clip" | "scroll" | "auto" | "overlay")),
+        "color" | "background-color" => v.contains("currentcolor") || crate::color::parse(&v).is_some(),
+        "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height" => v.starts_with(|c: char| c.is_ascii_digit() || c == '.' || c == '+') || v.contains('(') || matches!(v.as_str(), "auto" | "none" | "min-content" | "max-content" | "fit-content" | "stretch" | "-webkit-fill-available"),
+        _ => true,
+    }
 }
 
 fn font_size_px(v: &str, parent: f32) -> f32 {
@@ -439,6 +634,10 @@ fn expand_shorthand(name: &str, value: &str, style: &mut Style) {
         }
         "inline-size" | "block-size" | "min-inline-size" | "max-inline-size" | "min-block-size" | "max-block-size" => {
             style.insert(name.replace("inline-size", "width").replace("block-size", "height"), value.to_string());
+        }
+        // Text runs left to right here.
+        "float" | "clear" => {
+            style.insert(name.into(), match value { "inline-start" => "left", "inline-end" => "right", v => v }.into());
         }
         "inset" => {
             let mut four = Style::new();
@@ -648,14 +847,25 @@ fn matches_chain(dom: &Dom, node: NodeId, chain: &[(Combinator, Compound)]) -> b
             false
         }
         Combinator::NextSibling => dom.prev_elements(node).first().map_or(false, |&s| matches_compound(dom, s, compound) && matches_chain(dom, s, rest)),
-        Combinator::LaterSibling => dom.prev_elements(node).into_iter().any(|s| matches_compound(dom, s, compound) && matches_chain(dom, s, rest)),
+        Combinator::LaterSibling => before(dom, node).any(|s| matches_compound(dom, s, compound) && matches_chain(dom, s, rest)),
     }
 }
 
-/// Element siblings after `id`.
-fn after(dom: &Dom, id: NodeId) -> Vec<NodeId> {
-    let Some(p) = dom.nodes[id].parent else { return vec![] };
-    dom.nodes[p].children.iter().rev().copied().take_while(|&c| c != id).filter(|&c| dom.is_element(c)).collect()
+/// Element siblings before and after this one, first to last and last to first.
+fn before(dom: &Dom, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+    dom.nodes[id].parent.into_iter().flat_map(move |p| dom.nodes[p].children.iter().copied().take_while(move |&c| c != id)).filter(|&c| dom.is_element(c))
+}
+fn after(dom: &Dom, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+    dom.nodes[id].parent.into_iter().flat_map(move |p| dom.nodes[p].children.iter().rev().copied().take_while(move |&c| c != id)).filter(|&c| dom.is_element(c))
+}
+
+thread_local!(static SCOPE: std::cell::Cell<NodeId> = const { std::cell::Cell::new(usize::MAX) });
+
+fn some_below(dom: &Dom, n: NodeId, test: &dyn Fn(NodeId) -> bool) -> bool {
+    dom.nodes[n].children.iter().any(|&c| dom.is_element(c) && (test(c) || some_below(dom, c, test)))
+}
+fn form_part(dom: &Dom, n: NodeId) -> bool {
+    matches!(dom.tag(n), Some("input" | "button" | "select" | "textarea" | "option" | "optgroup" | "fieldset"))
 }
 
 fn nth_ok(pos: i32, a: i32, b: i32) -> bool {
@@ -681,7 +891,24 @@ fn matches_compound(dom: &Dom, node: NodeId, c: &Compound) -> bool {
         return false;
     }
     c.pseudo.iter().all(|p| match p {
-        Pseudo::Never => false,
+        Pseudo::Never | Pseudo::Before | Pseudo::After => false,
+        Pseudo::Scope => SCOPE.with(|s| s.get()) == node,
+        Pseudo::Has(list) => {
+            let was = SCOPE.with(|s| s.replace(node));
+            let hit = list.iter().any(|q| match q.ancestors.last().map(|a| a.0) {
+                Some(Combinator::NextSibling | Combinator::LaterSibling) => after(dom, node).any(|s| matches(dom, s, q) || (q.ancestors.len() > 1 && dom.descendants(s).into_iter().any(|d| matches(dom, d, q)))),
+                _ => some_below(dom, node, &|d| matches(dom, d, q)),
+            });
+            SCOPE.with(|s| s.set(was));
+            hit
+        }
+        Pseudo::Checked => match dom.tag(node) {
+            Some("option") => dom.attr(node, "selected").is_some(),
+            _ => dom.attr(node, "checked").is_some(),
+        },
+        Pseudo::Disabled => form_part(dom, node) && dom.attr(node, "disabled").is_some(),
+        Pseudo::Enabled => form_part(dom, node) && dom.attr(node, "disabled").is_none(),
+        Pseudo::Defined => dom.tag(node).is_none_or(|t| !t.contains('-') || dom.defined.contains(t)),
         Pseudo::Root => dom.nodes[node].parent == Some(Dom::ROOT),
         Pseudo::Not(list) => !list.iter().any(|s| matches(dom, node, s)),
         Pseudo::Is(list) | Pseudo::Where(list) => list.iter().any(|s| matches(dom, node, s)),
@@ -697,18 +924,74 @@ fn matches_compound(dom: &Dom, node: NodeId, c: &Compound) -> bool {
                     _ => have.contains(want.as_str()),
                 }
         }),
-        Pseudo::NthChild(a, b) => nth_ok(dom.prev_elements(node).len() as i32 + 1, *a, *b),
-        Pseudo::NthLastChild(a, b) => nth_ok(after(dom, node).len() as i32 + 1, *a, *b),
-        Pseudo::NthOfType(a, b) => nth_ok(dom.prev_elements(node).iter().filter(|&&s| dom.tag(s) == Some(tag)).count() as i32 + 1, *a, *b),
-        Pseudo::FirstOfType => !dom.prev_elements(node).iter().any(|&s| dom.tag(s) == Some(tag)),
-        Pseudo::LastOfType => !after(dom, node).iter().any(|&s| dom.tag(s) == Some(tag)),
-        Pseudo::OnlyChild => dom.prev_elements(node).is_empty() && after(dom, node).is_empty(),
-        Pseudo::FirstChild => dom.prev_elements(node).is_empty(),
+        Pseudo::NthChild(a, b) => nth_ok(before(dom, node).count() as i32 + 1, *a, *b),
+        Pseudo::NthLastChild(a, b) => nth_ok(after(dom, node).count() as i32 + 1, *a, *b),
+        Pseudo::NthOfType(a, b) => nth_ok(before(dom, node).filter(|&s| dom.tag(s) == Some(tag)).count() as i32 + 1, *a, *b),
+        Pseudo::FirstOfType => !before(dom, node).any(|s| dom.tag(s) == Some(tag)),
+        Pseudo::LastOfType => !after(dom, node).any(|s| dom.tag(s) == Some(tag)),
+        Pseudo::OnlyChild => before(dom, node).next().is_none() && after(dom, node).next().is_none(),
+        Pseudo::FirstChild => before(dom, node).next().is_none(),
         Pseudo::LastChild => {
             let sibs = &dom.nodes[dom.nodes[node].parent.unwrap_or(Dom::ROOT)].children;
             sibs.iter().rev().find(|&&s| dom.is_element(s)) == Some(&node)
         }
     })
+}
+
+/// The page with the boxes its style adds put in as elements of their own, after all the real ones. Nothing if there are none.
+pub fn with_added(dom: &Dom, st: &Styles) -> Option<(Dom, Styles)> {
+    if st.added.is_empty() {
+        return None;
+    }
+    let (mut d, mut by) = (dom.clone(), st.by_node.clone());
+    by.resize(d.nodes.len(), Arc::new(Style::new()));
+    let mut list: Vec<_> = st.added.iter().filter(|a| a.1.get("display").is_none_or(|d| d != "none")).collect();
+    list.sort_by_key(|a| *a.0);
+    for (&(owner, end), style) in list {
+        let text = style.get("content").map_or("", String::as_str);
+        let picture = text.trim().strip_prefix("url(").and_then(|_| crate::layout::css_url(text));
+        let id = d.nodes.len();
+        let attrs = picture.clone().map(|p| vec![("src".to_string(), p)]).unwrap_or_default();
+        d.nodes.push(crate::dom::Node { parent: Some(owner), children: vec![], data: NodeData::Element { tag: if picture.is_some() { "img".into() } else { "::box".into() }, attrs } });
+        by.push(style.clone());
+        let words = written(text, dom, owner);
+        if picture.is_none() && !words.is_empty() {
+            d.append(id, NodeData::Text(words));
+            by.push(Arc::new(Style::new()));
+        }
+        let kids = &mut d.nodes[owner].children;
+        if end == 0 { kids.insert(0, id) } else { kids.push(id) }
+    }
+    Some((d, Styles { by_node: by, added: Arc::default() }))
+}
+
+/// The words of a `content` value.
+fn written(v: &str, dom: &Dom, n: NodeId) -> String {
+    let (mut out, mut rest) = (String::new(), v.trim());
+    while let Some(c) = rest.chars().next() {
+        match c {
+            '"' | '\'' => {
+                let mut end = rest.len();
+                let mut skip = false;
+                for (i, ch) in rest.char_indices().skip(1) {
+                    if skip { skip = false } else if ch == '\\' { skip = true } else if ch == c { end = i; break; }
+                }
+                out.push_str(&css::plain(&rest[1..end]));
+                rest = rest.get(end + 1..).unwrap_or("");
+            }
+            // What follows a slash is for reading aloud.
+            '/' => break,
+            _ => {
+                let end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
+                let word = &rest[..end];
+                if let Some(a) = word.strip_prefix("attr(") { out.push_str(dom.attr(n, &a.trim_end_matches(')').to_ascii_lowercase()).unwrap_or("")); }
+                match word { "open-quote" => out.push('\u{201C}'), "close-quote" => out.push('\u{201D}'), _ => {} }
+                rest = &rest[end..];
+            }
+        }
+        rest = rest.trim_start();
+    }
+    out
 }
 
 #[cfg(test)]
@@ -722,6 +1005,25 @@ mod tests {
         let css = inline_sheets(&dom);
         let styles = compute(&dom, &css, VP);
         (dom, styles)
+    }
+
+    #[test]
+    fn boxes_the_sheet_adds_and_near_selectors() {
+        let (dom, st) = styled("<style>b::before{content:'\\201C' attr(title) \";}\"} b:after{content:none} p:has(> i.x){color:red} p:has(+ p){margin-top:3px} x-a:not(:defined){display:none} input:checked{opacity:.5}</style><b title=T>m</b><p><i class=x></i></p><p><u><i class=x></i></u></p><x-a></x-a><input checked>");
+        let (d, _) = with_added(&dom, &st).expect("boxes");
+        assert_eq!(d.text_content(dom.find_tag("b")[0]), "\u{201C}T;}m");
+        let p = dom.find_tag("p");
+        assert_eq!((st.get(p[0], "color"), st.get(p[1], "color") == Some("red")), (Some("red"), false));
+        assert_eq!((st.get(p[0], "margin-top"), st.get(p[1], "margin-top") == Some("3px")), (Some("3px"), false));
+        assert_eq!(st.display(dom.find_tag("x-a")[0]), "none");
+        assert_eq!(st.get(dom.find_tag("input")[0], "opacity"), Some(".5"));
+    }
+
+    #[test]
+    fn values_nobody_knows_are_skipped() {
+        let (dom, st) = styled("<style>b{white-space:pre-wrap;white-space:-moz-pre-wrap;color:red;color:rainbow;width:5px;width:-5px;float:inline-end}</style><b>m</b>");
+        let b = dom.find_tag("b")[0];
+        assert_eq!(["white-space", "color", "width", "float"].map(|k| st.get(b, k)), [Some("pre-wrap"), Some("red"), Some("5px"), Some("right")]);
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! block and inline flow, floats, flexbox, grid, tables, replaced elements and positioned boxes.
 
 use crate::color::{self, Rgba};
+use crate::shade::{self, Shade, Shadow};
 use crate::css::{split_top, Viewport};
 use crate::dom::{Dom, NodeData, NodeId};
 use crate::length;
@@ -28,6 +29,10 @@ pub trait Metrics {
     fn width(&mut self, text: &str, font: &Font) -> f32;
     /// (ascent, descent)
     fn vertical(&mut self, font: &Font) -> (f32, f32);
+    /// Does one of the page's own fonts have this character?
+    fn draws(&mut self, _c: char, _font: &Font) -> bool {
+        false
+    }
     /// Natural size of a loaded image.
     fn image(&self, src: &str) -> Option<(f32, f32)>;
 }
@@ -98,7 +103,9 @@ pub const PLAIN: Lay = Lay { at: (0.5, 0.5), off: (0.0, 0.0), mix: Mix::Plain, f
 #[derive(Debug, Clone)]
 pub enum Paint {
     Rect { color: Rgba, radius: f32 },
-    Gradient { from: Rgba, to: Rgba, across: bool, radius: f32 },
+    Gradient { shade: std::sync::Arc<Shade>, solid: f32, radius: f32 },
+    /// Drawn round the box (or inside it), never under it.
+    Shadow { shadow: Shadow, radius: f32 },
     /// Border: widths and colours in top, right, bottom, left order.
     Border { width: [f32; 4], color: [Rgba; 4], radius: f32 },
     Text { text: String, font: std::sync::Arc<Font>, color: Rgba, underline: bool, strike: bool },
@@ -221,6 +228,10 @@ impl Frag {
                 Paint::Border { width, radius, .. } => {
                     *radius *= k;
                     *width = width.map(|w| w * k);
+                }
+                Paint::Shadow { shadow, radius } => {
+                    *radius *= k;
+                    (shadow.x, shadow.y, shadow.blur, shadow.spread) = (shadow.x * sx, shadow.y * sy, shadow.blur * k, shadow.spread * k);
                 }
                 Paint::Drawing { .. } => {}
                 Paint::Text { font, .. } => {
@@ -352,8 +363,14 @@ enum Tok {
 }
 
 pub fn layout(dom: &Dom, styles: &Styles, vp: Viewport, metrics: &mut dyn Metrics) -> Page {
+    if let Some((d, st)) = crate::style::with_added(dom, styles) {
+        let mut p = layout(&d, &st, vp, metrics);
+        p.boxes.retain(|b| b.0 < dom.nodes.len());
+        return p;
+    }
     let mut e = Engine { dom, st: styles, vp, m: metrics, widths: HashMap::new(), intr: HashMap::new(), blocky: HashMap::new(), depth: 0, relays: 0, tall: None };
     let root = dom.nodes[Dom::ROOT].children.iter().copied().find(|&c| dom.tag(c) == Some("html")).unwrap_or(Dom::ROOT);
+    crate::length::set_root_px(if dom.is_element(root) { styles.font_px(root) } else { 16.0 });
     let mut floats = Floats::default();
     let mut f = Frag::default();
     if dom.is_element(root) {
@@ -386,7 +403,7 @@ pub fn layout(dom: &Dom, styles: &Styles, vp: Viewport, metrics: &mut dyn Metric
     let boxes: Vec<(NodeId, Rect, bool)> = marks.into_iter().filter_map(|l| Some((l.href[1..].parse().ok()?, l.r, l.fixed))).collect();
     let (controls, links): (Vec<Link>, Vec<Link>) = links.into_iter().partition(|l| l.href.starts_with('\u{1}'));
     let controls = controls.into_iter().filter_map(|l| Some((l.href[1..].parse().ok()?, l.r, l.fixed))).collect();
-    Page { items, links, controls, boxes, anchors: f.anchors, width, height, background: bg(Some(root).filter(|&r| dom.is_element(r))).or(bg(body)).unwrap_or(Rgba(255, 255, 255, 255)) }
+    Page { items, links, controls, boxes, anchors: f.anchors, width, height, background: bg(Some(root).filter(|&r| dom.is_element(r))).or(bg(body)).unwrap_or(if styles.get(root, "color-scheme").is_some_and(|v| v.contains("dark") && !v.contains("light")) { Rgba(18, 18, 18, 255) } else { Rgba(255, 255, 255, 255) }) }
 }
 
 struct Engine<'a> {
@@ -507,6 +524,8 @@ impl Engine<'_> {
         let px = self.st.font_px(n);
         let line = match self.get(n, "line-height") {
             "" | "normal" => px * 1.2,
+            // A sum of bare numbers is a multiple too.
+            v if v.starts_with("calc(") && !v[5..].contains(|c: char| c.is_ascii_alphabetic() || c == '%') => length::resolve(v, px, None, self.vp).map_or(px * 1.2, |k| k * px),
             v => v.parse::<f32>().map(|k| k * px).ok().or_else(|| length::resolve(v, px, Some(px), self.vp)).unwrap_or(px * 1.2),
         };
         let deco = self.get(n, "text-decoration");
@@ -657,8 +676,10 @@ impl Engine<'_> {
         };
         for c in t.chars() {
             match c {
-                // Private-use characters are icon fonts, soft hyphens and joiners have no shape: nothing to draw.
-                '\u{E000}'..='\u{F8FF}' | '\u{AD}' | '\u{200B}'..='\u{200F}' | '\u{FEFF}' | '\u{2060}' | '\r' => {}
+                // Private-use characters are pictures in an icon font: nothing to draw without it.
+                '\u{E000}'..='\u{F8FF}' if !self.m.draws(c, &look.font) => {}
+                // Soft hyphens and joiners have no shape.
+                '\u{AD}' | '\u{200B}'..='\u{200F}' | '\u{FEFF}' | '\u{2060}' | '\r' => {}
                 '\n' if look.keep_lines => {
                     flush(self, &mut word, out);
                     out.push(Tok::Br(look.clone()));
@@ -749,9 +770,9 @@ impl Engine<'_> {
                         _ => 0.0,
                     };
                     let cw: f32 = chunk.iter().map(size).sum();
-                    let fixed = matches!(&chunk[0], Tok::Word(_, _, l) if l.no_wrap);
+                    let fixed = match &chunk[0] { Tok::Word(_, _, l) => l.no_wrap, _ => base.no_wrap };
                     let has = line.iter().any(|t| matches!(t.1, Tok::Word(..) | Tok::Atom(..)));
-                    if x + cw > band.1 - band.0 + 0.5 && !(fixed && has && !matches!(line.last(), Some((_, Tok::Atom(..))))) {
+                    if x + cw > band.1 - band.0 + 0.5 && !(fixed && has && (base.no_wrap || !matches!(line.last(), Some((_, Tok::Atom(..)))))) {
                         if has {
                             y += self.finish(&mut line, y, band, env.x, align, &base, 0.0, out);
                             x = 0.0;
@@ -1055,7 +1076,9 @@ impl Engine<'_> {
 
     /// An inline drawing with a `viewBox` and no size of its own.
     fn sizeless(&self, n: NodeId) -> bool {
-        self.dom.tag(n) == Some("svg") && self.dom.attr(n, "width").is_none() && self.dom.attr(n, "height").is_none() && self.dom.attr(n, "viewbox").or(self.dom.attr(n, "viewBox")).is_some()
+        // A share of the box it's in is no size of its own.
+        let own = |k: &str| self.dom.attr(n, k).is_some_and(|v| !v.trim().ends_with('%') && v.trim() != "auto");
+        self.dom.tag(n) == Some("svg") && !own("width") && !own("height") && self.dom.attr(n, "viewbox").or(self.dom.attr(n, "viewBox")).is_some()
     }
 
     /// Natural content size of a replaced element.
@@ -1240,10 +1263,10 @@ impl Engine<'_> {
                     line += w;
                 }
                 Tok::Atom(f, _) => {
-                    lo = lo.max(f.h);
+                    word = if look.no_wrap { word + f.w } else { 0.0 };
+                    lo = lo.max(f.h).max(word);
                     line += trail + f.w;
                     trail = 0.0;
-                    word = 0.0;
                 }
                 Tok::Space(w, l) => {
                     trail += w;
@@ -1343,14 +1366,16 @@ impl Engine<'_> {
                 (None, Some(v)) => v,
                 (None, None) if want.shrink || inner == "table" => {
                     let (lo, hi) = self.intrinsic(n);
-                    let out = e.across() + e.m[1].unwrap_or(0.0) + e.m[3].unwrap_or(0.0);
+                    let z = self.edges(n, 0.0);
+                    let out = z.across() + z.m[1].unwrap_or(0.0) + z.m[3].unwrap_or(0.0);
                     let auto_ratio = ratio.filter(|_| hi <= out).zip(css_h).map(|(r, h)| r * h);
                     auto_ratio.unwrap_or((hi - out).min(avail).max((lo - out).min(avail.max(lo - out))).max(0.0))
                 }
                 _ => match self.get(n, "width") {
                     "max-content" | "fit-content" | "min-content" | "-moz-fit-content" => {
                         let (lo, hi) = self.intrinsic(n);
-                        let out = e.across() + e.m[1].unwrap_or(0.0) + e.m[3].unwrap_or(0.0);
+                        let z = self.edges(n, 0.0);
+                    let out = z.across() + z.m[1].unwrap_or(0.0) + z.m[3].unwrap_or(0.0);
                         match self.get(n, "width") {
                             "min-content" => lo - out,
                             "max-content" => hi - out,
@@ -1407,6 +1432,10 @@ impl Engine<'_> {
                 }
             }
         }
+        // `-webkit-line-clamp`: only so many lines are shown.
+        if let (Ok(lines @ 1..), true) = (self.get(n, "-webkit-line-clamp").parse::<u32>(), self.clips(n)) {
+            content_h = content_h.min(lines as f32 * self.look(n, None, None).line);
+        }
         let h = fixed_h.unwrap_or_else(|| content_h.min(max_h).max(min_h)) + e.down();
         if display == "list-item" {
             self.marker(n, &mut c);
@@ -1424,6 +1453,9 @@ impl Engine<'_> {
         f.own = f.items.len();
         let base = c.baseline;
         f.take(c, px, py + nudge);
+        if !unseen {
+            self.dye(n, bw, h, &mut f);
+        }
         f.baseline = base.map(|b| b + py + nudge).filter(|_| !self.clips(n) || self.dom.tag(n) == Some("button"));
         if matches!(self.dom.tag(n), Some("input" | "select")) {
             f.baseline = Some(h - e.b[2] - e.p[2] - self.st.font_px(n) * 0.3);
@@ -1459,6 +1491,13 @@ impl Engine<'_> {
                 l.r = l.r.intersect(Rect::new(0.0, 0.0, bw, h));
             }
             f.links.retain(|l| l.r.w > 0.0 && l.r.h > 0.0);
+        }
+        if let Some([t, r, b, l]) = self.inset(n, bw, h) {
+            let r = Rect::new(l, t, (bw - l - r).max(0.0), (h - t - b).max(0.0));
+            for i in f.items.iter_mut().chain(f.top.iter_mut().map(|t| &mut t.1)) { i.clip = Some(i.clip.map_or(r, |c| c.intersect(r))); }
+            f.items.retain(|i| i.clip.map_or(true, |c| c.w > 0.0 && c.h > 0.0));
+            f.top.retain(|i| i.1.clip.map_or(true, |c| c.w > 0.0 && c.h > 0.0));
+            f.own = f.own.min(f.items.len());
         }
         if self.get(n, "opacity").parse::<f32>().map_or(false, |o| o <= 0.01) || clipped_away(self.get(n, "clip")) || self.get(n, "clip-path").contains("inset(50%") {
             f.items.clear();
@@ -1649,6 +1688,12 @@ impl Engine<'_> {
         let mut own: Vec<Item> = vec![];
         let mut add = |paint| own.push(Item { r, fixed: false, clip: None, paint });
         let lay = self.lay(n);
+        let ink = self.color(n, "color").unwrap_or(Rgba(0, 0, 0, 255));
+        let mut inner = vec![];
+        for mut shadow in shade::shadows(self.get(n, "box-shadow"), &|v| length::resolve(v, self.st.font_px(n), None, self.vp), ink, &|c| self.paint(n, c)).into_iter().rev() {
+            shadow.color.3 = (shadow.color.3 as f32 * lay.solid) as u8;
+            if shadow.inside { inner.push(shadow) } else { add(Paint::Shadow { shadow, radius }) }
+        }
         // An icon cut out of a flat colour: the picture gives the shape.
         let mask = ["mask-image", "-webkit-mask-image"].iter().find_map(|k| css_url(split_top(self.get(n, k), ',').first()?).map(|u| (u, k.trim_end_matches("image"))));
         if let (Some(color), Some((src, kind))) = (self.color(n, "background-color").filter(|c| c.3 > 0), &mask) {
@@ -1657,7 +1702,13 @@ impl Engine<'_> {
             let fit = self.sized(n, &first("size"), &first("repeat"), w, h);
             add(Paint::Image { src: src.clone(), fit, radius, lay: Lay { at, off, tint: Some(color), ..lay } });
         } else if let Some(color) = self.color(n, "background-color").filter(|c| c.3 > 0) {
-            add(Paint::Rect { color, radius });
+            let blur = self.blur(n);
+            add(if blur > 0.5 {
+                // A flat shape out of focus: only its soft edge is left.
+                Paint::Shadow { shadow: Shadow { x: 0.0, y: 0.0, blur: blur * 2.0, spread: 0.0, color: Rgba(color.0, color.1, color.2, (color.3 as f32 * lay.solid) as u8), inside: false, whole: true }, radius }
+            } else {
+                self.cut(n, w, h, color).unwrap_or(Paint::Rect { color, radius })
+            });
         }
         let layers = split_top(self.get(n, "background-image"), ',');
         let nth = |k: &str, i: usize| {
@@ -1665,13 +1716,29 @@ impl Engine<'_> {
             if v.is_empty() { String::new() } else { v[i % v.len()].trim().to_string() }
         };
         for (i, layer) in layers.iter().enumerate().rev() {
-            if let Some(g) = gradient(layer) {
-                add(Paint::Gradient { from: g.0, to: g.1, across: g.2, radius });
+            if layer.contains("gradient(") {
+                if nth("background-clip", i) == "text" {
+                    continue;
+                }
+                let size = nth("background-size", i);
+                let fit = self.sized(n, &size, &nth("background-repeat", i), w, h);
+                let (tw, th, rx, ry) = match fit { Fit::Size(a, b, rx, ry) => (a.unwrap_or(w), b.unwrap_or(h), rx, ry), _ => (w, h, false, false) };
+                if let Some(mut g) = self.shade(n, layer, tw, th) {
+                    if tw < w - 0.5 || th < h - 0.5 || tw > w + 0.5 || th > h + 0.5 {
+                        let (at, off) = self.spot(n, &nth("background-position", i), 0.0);
+                        g.tile = Some(([(w - tw) * at.0 + off.0, (h - th) * at.1 + off.1, tw.max(0.1), th.max(0.1)], rx, ry));
+                        g.size = (w, h);
+                    }
+                    add(Paint::Gradient { shade: std::sync::Arc::new(g), solid: lay.solid, radius });
+                }
             } else if let Some(src) = css_url(layer) {
                 let fit = self.sized(n, &nth("background-size", i), &nth("background-repeat", i), w, h);
                 let (at, off) = self.spot(n, &nth("background-position", i), 0.0);
                 add(Paint::Image { src, fit, radius, lay: Lay { at, off, ..lay } });
             }
+        }
+        for shadow in inner {
+            add(Paint::Shadow { shadow, radius });
         }
         if e.b.iter().any(|b| *b > 0.0) {
             let own = self.color(n, "color").unwrap_or(Rgba(0, 0, 0, 255));
@@ -1682,6 +1749,60 @@ impl Engine<'_> {
             add(Paint::Border { width: e.b, color, radius });
         }
         f.items.append(&mut own);
+    }
+
+    /// `clip-path: inset()`: how much is cut off each side.
+    fn inset(&self, n: NodeId, w: f32, h: f32) -> Option<[f32; 4]> {
+        let v = self.get(n, "clip-path").trim().strip_prefix("inset(")?.trim_end_matches(')').split(" round ").next()?;
+        let p: Vec<f32> = split_top(v, ' ').iter().filter(|p| !p.trim().is_empty()).enumerate().map(|(i, p)| length::resolve(p, self.st.font_px(n), Some(if i % 2 == 0 { h } else { w }), self.vp)).collect::<Option<_>>()?;
+        let at = |i: usize, or: usize| p.get(i).or(p.get(or)).or(p.first()).copied().unwrap_or(0.0);
+        Some([at(0, 0), at(1, 0), at(2, 0), at(3, 1)])
+    }
+
+    /// `clip-path: polygon()` or `circle()`: a flat background as the shape it is cut to.
+    fn cut(&self, n: NodeId, w: f32, h: f32, color: Rgba) -> Option<Paint> {
+        let v = self.get(n, "clip-path").trim();
+        let len = |v: &str, full: f32| length::resolve(v.trim(), self.st.font_px(n), Some(full), self.vp);
+        let d = if let Some(p) = v.strip_prefix("polygon(") {
+            let mut d = String::new();
+            for (i, p) in split_top(p.strip_suffix(')')?, ',').iter().filter(|p| !matches!(p.trim(), "nonzero" | "evenodd")).enumerate() {
+                let xy: Vec<_> = split_top(p.trim(), ' ').into_iter().filter(|p| !p.trim().is_empty()).collect();
+                d.push_str(&format!("{}{} {}", if i == 0 { 'M' } else { 'L' }, len(xy.first()?, w)?, len(xy.get(1)?, h)?));
+            }
+            format!("<path d='{d}Z' fill='rgb({} {} {})' fill-opacity='{}'/>", color.0, color.1, color.2, color.3 as f32 / 255.0)
+        } else {
+            let (r, at) = v.strip_prefix("circle(")?.strip_suffix(')')?.split_once("at").map_or((v.strip_prefix("circle(")?.strip_suffix(')')?, "50% 50%"), |x| x);
+            let at = split_top(&at.trim().replace("center", "50%").replace("left", "0%").replace("top", "0%").replace("right", "100%").replace("bottom", "100%"), ' ').iter().map(|p| p.to_string()).collect::<Vec<_>>();
+            let r = if r.trim().is_empty() || r.contains("side") { w.min(h) / 2.0 } else { len(r, w.hypot(h) / std::f32::consts::SQRT_2)? };
+            format!("<circle r='{r}' cx='{}' cy='{}' fill='rgb({} {} {})' fill-opacity='{}'/>", len(at.first()?, w)?, len(at.get(1).or(at.first())?, h)?, color.0, color.1, color.2, color.3 as f32 / 255.0)
+        };
+        Some(Paint::Drawing { art: std::sync::Arc::new(crate::svg::file(&format!("<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}' viewBox='0 0 {w} {h}'>{d}</svg>"))?), lay: self.lay(n) })
+    }
+
+    fn paint(&self, n: NodeId, v: &str) -> Option<Rgba> {
+        let low = v.to_ascii_lowercase();
+        if low.contains("currentcolor") { color::parse(&low.replace("currentcolor", self.get(n, "color"))) } else { color::parse(v) }
+    }
+
+    fn shade(&self, n: NodeId, v: &str, w: f32, h: f32) -> Option<Shade> {
+        let len = |v: &str, full: f32| length::resolve(v, self.st.font_px(n), Some(full), self.vp);
+        Shade::read(v, w, h, &len, &|c| self.paint(n, c))
+    }
+
+    /// See-through words over a gradient cut to their shape: each word takes the colour the gradient has there.
+    fn dye(&self, n: NodeId, w: f32, h: f32, f: &mut Frag) {
+        if !["background-clip", "-webkit-background-clip"].iter().any(|k| self.get(n, k).contains("text")) {
+            return;
+        }
+        let Some(g) = split_top(self.get(n, "background-image"), ',').iter().find_map(|l| self.shade(n, l, w, h)) else { return };
+        for i in f.items.iter_mut().chain(f.top.iter_mut().map(|t| &mut t.1)) {
+            if let Paint::Text { color, .. } = &mut i.paint {
+                if color.3 < 128 {
+                    let c = g.at(i.r.x + i.r.w / 2.0, i.r.y + i.r.h / 2.0);
+                    *color = Rgba(c.0, c.1, c.2, c.3.max(40));
+                }
+            }
+        }
     }
 
     /// `background-size` and `-repeat` (or a mask's), for a box this large.
@@ -2258,6 +2379,34 @@ impl Engine<'_> {
         out
     }
 
+    /// `[name]` in a list of tracks, and which line it names.
+    fn line_names(&self, spec: &str, n: NodeId, w: f32, gap: f32) -> Vec<(String, usize)> {
+        let (mut out, mut at) = (vec![], 0);
+        if !spec.contains('[') {
+            return out;
+        }
+        let mut add = |p: &str, at: usize| p.trim_matches(['[', ']']).split_whitespace().for_each(|x| out.push((x.to_string(), at)));
+        for p in split_top(spec, ' ') {
+            if p.starts_with('[') {
+                add(&p, at);
+                continue;
+            }
+            let count = self.tracks(&p, n, w, gap).len();
+            if let Some((_, rest)) = p.strip_prefix("repeat(").and_then(|a| a.strip_suffix(')')).filter(|a| a.contains('[')).and_then(|a| a.split_once(',')) {
+                let inner = split_top(rest.trim(), ' ');
+                let each = inner.iter().filter(|t| !t.starts_with('[')).count().max(1);
+                for r in 0..count / each {
+                    let mut k = at + r * each;
+                    for t in &inner {
+                        if t.starts_with('[') { add(t, k) } else { k += 1 }
+                    }
+                }
+            }
+            at += count;
+        }
+        out
+    }
+
     fn grid(&mut self, n: NodeId, kids: &[NodeId], w: f32, fixed_h: Option<f32>, out: &mut Frag) -> f32 {
         let (rg, cg) = (self.len(n, "row-gap", Some(w)).unwrap_or(0.0), self.len(n, "column-gap", Some(w)).unwrap_or(0.0));
         let spec = self.get(n, "grid-template-columns").to_string();
@@ -2279,6 +2428,12 @@ impl Engine<'_> {
             cols.push((0.0, 0.0, 0.001));
         }
         let nc = cols.len();
+        // Every area's edges are lines with a name, too.
+        let (mut col_names, mut row_names) = (self.line_names(&spec, n, w, cg), self.line_names(&self.get(n, "grid-template-rows").to_string(), n, fixed_h.unwrap_or(0.0), rg));
+        for (k, a) in &areas {
+            col_names.extend([(format!("{k}-start"), a.1), (format!("{k}-end"), a.1 + a.3)]);
+            row_names.extend([(format!("{k}-start"), a.0), (format!("{k}-end"), a.0 + a.2)]);
+        }
         let mut items: Vec<(NodeId, Option<usize>, usize, Option<usize>, usize)> = vec![];
         for &k in kids {
             if self.out_of_flow(k) {
@@ -2293,7 +2448,8 @@ impl Engine<'_> {
                 continue;
             }
             let area = self.get(k, "grid-area").to_string();
-            if let Some(&(r, c, rs, cs)) = areas.get(area.trim()) {
+            let one = area.split('/').map(str::trim).collect::<Vec<_>>();
+            if let Some(&(r, c, rs, cs)) = areas.get(one[0]).filter(|_| one.iter().all(|a| *a == one[0])) {
                 items.push((k, Some(c), cs, Some(r), rs));
                 continue;
             }
@@ -2302,9 +2458,22 @@ impl Engine<'_> {
                 let (s, t) = short.split_once('/').unwrap_or((short, ""));
                 let s = if s.trim().is_empty() { e.get(k, &format!("grid-{axis}-start")) } else { s }.trim().to_string();
                 let t = if t.trim().is_empty() { e.get(k, &format!("grid-{axis}-end")) } else { t }.trim().to_string();
+                let part = |i: usize| one.get(i).map_or(String::new(), |v| v.to_string());
+                let (s, t) = match (s.as_str(), t.as_str(), axis) {
+                    ("", "", "row") if !area.is_empty() => (part(0), part(2)),
+                    ("", "", "column") if !area.is_empty() => (if one.len() > 1 { part(1) } else { part(0) }, part(3)),
+                    _ => (s, t),
+                };
+                // One name alone is both its lines.
+                let t = if t.is_empty() && !s.is_empty() && !s.starts_with("span") && s != "auto" && s.parse::<i32>().is_err() { s.clone() } else { t };
                 let span = |v: &str| v.strip_prefix("span").and_then(|x| x.trim().parse::<usize>().ok());
-                let at = |v: &str| v.parse::<i32>().ok().and_then(|i| if i > 0 { Some(i as usize - 1) } else { count.map(|c| (c as i32 + 1 + i).max(0) as usize) });
-                match (at(&s), at(&t), span(&s).or(span(&t))) {
+                let names = if axis == "row" { &row_names } else { &col_names };
+                let at = |v: &str, end: &str| v.parse::<i32>().ok().and_then(|i| if i > 0 { Some(i as usize - 1) } else { count.map(|c| (c as i32 + 1 + i).max(0) as usize) }).or_else(|| {
+                    let (name, nth) = v.split_once(' ').map_or((v, 1), |(a, b)| b.trim().parse::<usize>().map_or((v, 1), |i| (a, i.max(1))));
+                    let full = format!("{name}{end}");
+                    names.iter().filter(|x| x.0 == full).nth(nth - 1).or_else(|| names.iter().filter(|x| x.0 == name).nth(nth - 1)).map(|x| x.1)
+                });
+                match (at(&s, "-start"), at(&t, "-end"), span(&s).or(span(&t))) {
                     (Some(a), Some(b), _) => (Some(a.min(b)), (b.max(a) - a.min(b)).max(1)),
                     (Some(a), None, sp) => (Some(a), sp.unwrap_or(1)),
                     (None, Some(b), sp) => (Some(b.saturating_sub(sp.unwrap_or(1))), sp.unwrap_or(1)),
@@ -2736,25 +2905,6 @@ pub fn css_url(v: &str) -> Option<String> {
 fn clipped_away(clip: &str) -> bool {
     let Some(inner) = clip.trim().strip_prefix("rect(") else { return false };
     inner.trim_end_matches(')').split([',', ' ']).filter(|p| !p.is_empty()).all(|p| matches!(p.trim_end_matches("px"), "0" | "1"))
-}
-
-/// First and last colour stop, and whether the gradient runs left to right.
-fn gradient(v: &str) -> Option<(Rgba, Rgba, bool)> {
-    let v = v.trim();
-    let inner = v.strip_suffix(')')?;
-    let (name, args) = inner.split_once('(')?;
-    if !name.ends_with("gradient") {
-        return None;
-    }
-    let parts = split_top(args, ',');
-    let stops: Vec<Rgba> = parts.iter().filter_map(|p| split_top(p, ' ').first().and_then(|c| color::parse(c))).collect();
-    // `to right in oklab`: which way, then how the colours are mixed.
-    let dir = parts.first().and_then(|d| d.split(" in ").next()).unwrap_or("").trim();
-    let deg = dir.strip_suffix("deg").and_then(|d| d.trim().parse::<f32>().ok()).map(|d| d.rem_euclid(360.0));
-    let across = dir.contains("left") || dir.contains("right") || deg.map_or(false, |d| (46.0..135.0).contains(&d) || (226.0..315.0).contains(&d));
-    let back = dir == "to top" || dir.starts_with("to left") || deg.map_or(false, |d| (226.0..315.0).contains(&d) || !(46.0..315.0).contains(&d));
-    let (a, b) = (*stops.first()?, *stops.last()?);
-    Some(if back { (b, a, across) } else { (a, b, across) })
 }
 
 /// `filter`: every colour change in the list as one sum. Blurs and shadows are left out.

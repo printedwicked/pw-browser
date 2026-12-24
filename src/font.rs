@@ -24,7 +24,7 @@ pub fn faces(css: &str) -> Vec<Face> {
             let Some((k, v)) = d.split_once(':') else { continue };
             let v = v.trim();
             match k.trim().to_ascii_lowercase().as_str() {
-                "font-family" => f.family = v.trim_matches(['"', '\'']).to_lowercase(),
+                "font-family" => f.family = crate::css::plain(v.trim_matches(['"', '\''])).to_lowercase(),
                 "font-style" => f.italic = v.starts_with("italic") || v.starts_with("oblique"),
                 "font-weight" => {
                     let w: Vec<u16> = v.split_whitespace().filter_map(|w| match w { "normal" => Some(400), "bold" => Some(700), w => w.parse::<f32>().ok().map(|w| w as u16) }).collect();

@@ -16,7 +16,8 @@ pub struct Mod { pub url: Rc<str>, unit: Rc<Unit>, f: Option<Rc<Func>>, info: Mo
 impl Vm {
     /// Load, join up and start a module. The promise settles when it, and all it imports, has run.
     pub fn run_module(&mut self, src: Option<&str>, url: &str) -> R<O> {
-        let m = self.load(url, src, "")?;
+        // The same file asked for by two script tags runs once.
+        let m = match self.modules.iter().position(|m| *m.url == *url) { Some(i) => i as u32, None => self.load(url, src, "")? };
         self.start_module(m)
     }
     fn start_module(&mut self, m: u32) -> R<O> { self.link(m)?; self.evaluate(m) }
@@ -24,8 +25,13 @@ impl Vm {
         let first = self.modules.len();
         let top = self.add_module(url, src, from)?;
         // Everything new needs its own imports found, which may bring in more.
-        let mut i = first;
+        let (mut i, mut seen) = (first, first);
         while i < self.modules.len() {
+            if i == seen {
+                seen = self.modules.len();
+                let ask: Vec<(String, String)> = self.modules[i..].iter().flat_map(|m| m.info.requests.iter().map(|n| (self.h.key_text(*n), m.url.to_string()))).collect();
+                if let Some(h) = &mut self.host { h.ahead(&ask); }
+            }
             let (names, from) = (self.modules[i].info.requests.clone(), self.modules[i].url.clone());
             for n in names {
                 let name = self.h.key_text(n);

@@ -187,13 +187,14 @@ fn sheet(address: &str, from: &str, depth: u8) -> Option<String> {
         rest = &rest[end + 1..];
     }
     out.push_str(rest);
-    Some(out)
+    Some(crate::css::closed(&out))
 }
 
 fn in_media(dom: &Dom, n: NodeId, css: &str) -> String {
+    let css = crate::css::closed(css);
     match dom.attr(n, "media").filter(|m| !m.trim().is_empty()) {
         Some(m) => format!("@media {m} {{ {css} }}"),
-        None => css.to_string(),
+        None => css,
     }
 }
 

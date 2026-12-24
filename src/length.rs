@@ -2,6 +2,15 @@
 
 use crate::css::Viewport;
 
+thread_local!(static ROOT: std::cell::Cell<f32> = const { std::cell::Cell::new(16.0) });
+/// The text size of the page's outermost element, which `rem` counts in.
+pub fn root_px() -> f32 {
+    ROOT.with(|r| r.get())
+}
+pub fn set_root_px(px: f32) -> f32 {
+    ROOT.with(|r| r.replace(px))
+}
+
 /// None for `auto`, keywords, and a percentage with nothing to be a percentage of.
 pub fn resolve(value: &str, font: f32, base: Option<f32>, vp: Viewport) -> Option<f32> {
     let v = value.trim();
@@ -148,7 +157,7 @@ impl Parser<'_> {
         Some(match unit.as_str() {
             "" | "px" => n,
             "em" => n * self.font,
-            "rem" => n * 16.0,
+            "rem" => n * root_px(),
             "ex" | "ch" => n * self.font * 0.5,
             "%" => n * self.base? / 100.0,
             "vw" | "svw" | "dvw" | "lvw" | "vi" => n * w,

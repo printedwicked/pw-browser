@@ -290,8 +290,11 @@ pub fn stream(method: &str, address: &str, headers: &str, data: &[u8], referrer:
         } else {
             address.to_string()
         };
-        // Windows opens gzip itself. Brotli is opened here, once it's all there: some sites send it without being asked.
-        let br = head.lines().filter_map(|l| l.split_once(':')).any(|(k, v)| k.trim().eq_ignore_ascii_case("content-encoding") && v.trim().eq_ignore_ascii_case("br"));
+        // Windows opens gzip itself when it asked for it. Brotli, and anything still squeezed, is opened here once it's all
+        // there: some sites send it without being asked.
+        let how = head.lines().filter_map(|l| l.split_once(':')).find(|(k, _)| k.trim().eq_ignore_ascii_case("content-encoding")).map_or(String::new(), |(_, v)| v.trim().to_ascii_lowercase());
+        let br = how == "br";
+        let mut zipped = false;
         let mut held = vec![];
         let mut size = 0u64;
         let mut chunk = vec![0u8; 65536];
@@ -307,9 +310,12 @@ pub fn stream(method: &str, address: &str, headers: &str, data: &[u8], referrer:
             if got == 0 {
                 break;
             }
+            if size == 0 && !br && !how.is_empty() {
+                zipped = crate::inflate::gzipped(&chunk[..got as usize]) || how == "deflate" && crate::inflate::looks(&chunk[..got as usize]);
+            }
             size += got as u64;
             DOWN.fetch_add(got as u64, Relaxed);
-            if br {
+            if br || zipped {
                 held.extend_from_slice(&chunk[..got as usize]);
                 if held.len() > MAX_BODY {
                     return Err(format!("{name} sent more than this can open."));
@@ -319,7 +325,7 @@ pub fn stream(method: &str, address: &str, headers: &str, data: &[u8], referrer:
             }
         }
         if !held.is_empty() {
-            let body = crate::brotli::open(&held, MAX_BODY).ok_or_else(|| format!("What {name} sent came damaged."))?;
+            let body = if br { crate::brotli::open(&held, MAX_BODY) } else { crate::inflate::open(&held, MAX_BODY) }.ok_or_else(|| format!("What {name} sent came damaged."))?;
             take(status, &kind, &head, &body)?;
         }
         Ok(Reply { url: last, status, kind, body: vec![], head })

@@ -159,7 +159,7 @@ class DOMParser { parseFromString(s) { return wrap($.parsePage(S(s))); } }
 class XMLSerializer { serializeToString(n) { return $.html(n[ID], true); } }
 
 // ---- running the page's scripts
-const runCode = (src, url, e) => { const was = current; current = e; try { $.run(src, url); } catch (err) { fail(err); } finally { current = was; } };
+const runCode = (src, url, e) => { const was = current; current = e; try { $.run(src, url); } catch (err) { fail(err); } finally { if (!was) try { $.jobs(); } catch (err) { fail(err); } current = was; } };
 let inlines = 0;
 const inlineName = () => `${$.url().split('#')[0]}#script${++inlines}`;
 // classic, module, map, or null for something that isn't a script at all
@@ -170,7 +170,9 @@ const scriptKind = (e) => {
   return (t === '' || /^(text|application)\/(x-)?(java|ecma)script$/.test(t)) && !e.hasAttribute('nomodule') ? 'classic' : null;
 };
 const readMap = (e) => guard(() => { for (const [k, u] of Object.entries(JSON.parse(e.textContent).imports ?? {})) $.importMap(k, $.join($.base(), u)); });
-const fetchScript = async (e) => { const u = $.join($.base(), e.getAttribute('src')), r = await request('GET', u, {}, null, 3, true); if (r.status >= 400) throw new Error(`${u} answered ${r.status}`); return { src: utf8(r.body), url: u }; };
+const askedFor = new Map();
+const fetchScript = (e) => { const u = $.join($.base(), e.getAttribute('src')); let p = askedFor.get(u); if (!p) { askedFor.set(u, p = askScript(u)); const drop = () => askedFor.delete(u); p.then(() => setTimeout(drop, 15000), drop); } return p; };
+const askScript = async (u) => { const r = await request('GET', u, {}, null, 3, true); if (r.status >= 400) throw new Error(`${u} answered ${r.status}`); return { src: utf8(r.body), url: u }; };
 const lost = (e, err) => { $.log('error', S(err?.message ?? err)); fire(e, new Event('error')); };
 const runModule = async (e, src, url) => { try { await $.module(url, src); if (e.hasAttribute('src')) fire(e, new Event('load')); } catch (err) { fail(err); fire(e, new Event('error')); } };
 const runFetched = (e, kind, r) => { if (kind === 'module') return runModule(e, r.src, r.url); runCode(r.src, r.url, e); fire(e, new Event('load')); };
@@ -417,10 +419,11 @@ class BroadcastChannel extends EventTarget { constructor(n) { super(); this.name
 handled(BroadcastChannel.prototype, ['message', 'messageerror']);
 // What a property is when nothing sets it.
 const UNSET = { display: 'inline', position: 'static', visibility: 'visible', opacity: '1', float: 'none', clear: 'none', overflow: 'visible', 'overflow-x': 'visible', 'overflow-y': 'visible', transform: 'none', 'z-index': 'auto', 'text-align': 'start', 'white-space': 'normal', cursor: 'auto', 'pointer-events': 'auto', 'background-color': 'rgba(0, 0, 0, 0)', 'background-image': 'none', color: 'rgb(0, 0, 0)', 'font-weight': '400', 'font-style': 'normal', 'flex-direction': 'row', 'box-sizing': 'content-box', 'transition-duration': '0s', 'transition-delay': '0s', 'transition-property': 'all', 'animation-duration': '0s', 'animation-delay': '0s', 'animation-name': 'none', direction: 'ltr', 'line-height': 'normal', 'user-select': 'auto', content: 'normal', width: 'auto', height: 'auto', 'max-width': 'none', 'max-height': 'none', 'min-width': 'auto', 'min-height': 'auto', top: 'auto', left: 'auto', right: 'auto', bottom: 'auto', filter: 'none', 'clip-path': 'none', 'box-shadow': 'none' };
-const getComputedStyle = (e) => {
+const getComputedStyle = (e, part) => {
   if (!(e instanceof Element)) throw new TypeError("Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'.");
-  return extra(e, 'cs', () => {
-    const val = (k) => { const v = $.computed(e[ID], k); return v === null ? UNSET[k] ?? (/^(margin|padding|border-.*-?(width|radius)|letter-spacing|gap|row-gap|column-gap)/.test(k) ? '0px' : '') : k === 'font-weight' ? { normal: '400', bold: '700' }[v] ?? v : v; };
+  const box = /^::?before$/.test(part ?? '') ? 0 : /^::?after$/.test(part ?? '') ? 1 : -1;
+  return extra(e, 'cs' + box, () => {
+    const val = (k) => { const v = box < 0 ? $.computed(e[ID], k) : $.added(e[ID], box, k) ?? (k === 'content' ? 'none' : null); return v === null ? UNSET[k] ?? (/^(margin|padding|border-.*-?(width|radius)|letter-spacing|gap|row-gap|column-gap)/.test(k) ? '0px' : '') : k === 'font-weight' ? { normal: '400', bold: '700' }[v] ?? v : v; };
     const own = { getPropertyValue: (k) => val(propName(k)), getPropertyPriority: () => '', removeProperty: () => '', item: () => '', length: 0, cssText: '', setProperty() { throw new DOMException('These styles are computed, and therefore read-only.', 'NoModificationAllowedError'); } };
     return new Proxy(Object.create(CSSStyleDeclaration.prototype), { get: (t, k) => (Object.hasOwn(own, k) ? own[k] : typeof k === 'symbol' ? undefined : val(dash(k))), set: () => true, has: () => true });
   });
@@ -562,7 +565,51 @@ Object.setPrototypeOf(g, Window.prototype);
 const byName = (k) => (typeof k === 'string' && k ? document.getElementById(k) ?? undefined : undefined);
 Object.setPrototypeOf(Window.prototype, new Proxy(EventTarget.prototype, { get: (t, k, r) => (k in t ? Reflect.get(t, k, r) : byName(k)), has: (t, k) => k in t || byName(k) !== undefined, getOwnPropertyDescriptor: (t, k) => Reflect.getOwnPropertyDescriptor(t, k) }));
 handled(g, NAMES);
+// ---- things pages expect to find, kept small: what can't work here says so the way it would when it fails
+const blank = (n, P = Object) => ({ [n]: class extends P { constructor() { throw new TypeError('Illegal constructor'); } } })[n];
+const lateFail = (o, ...events) => { setTimeout(() => { for (const e of events) fire(o, e()); }); return o; };
+class Worker extends EventTarget { constructor(u) { super(); this._u = S(u); lateFail(this, () => new kinds.ErrorEvent('error', { message: "This browser doesn't run background scripts yet.", cancelable: true })); } postMessage() {} terminate() {} }
+class SharedWorker extends EventTarget { constructor(u) { super(); this.port = new MessageChannel().port1; lateFail(this, () => new Event('error')); } }
+handled(Worker.prototype, ['message', 'messageerror', 'error']); handled(SharedWorker.prototype, ['error']);
+class WebSocket extends EventTarget {
+  constructor(u, p) { super(); u = new URL(S(u), $.base()); u.protocol = u.protocol.replace('http', 'ws'); if (!/^wss?:$/.test(u.protocol)) throw new DOMException('The address must start with ws or wss.', 'SyntaxError'); hide(this, { url: u.href, readyState: 0, protocol: '', extensions: '', bufferedAmount: 0, binaryType: 'blob' }); setTimeout(() => { if (this.readyState !== 3) { this.readyState = 3; fire(this, new Event('error')); fire(this, new kinds.CloseEvent('close', { code: 1006, wasClean: false })); } }); }
+  send() { if (!this.readyState) throw new DOMException('Still connecting.', 'InvalidStateError'); }
+  close() { if (this.readyState < 2) { this.readyState = 3; post2(this, new kinds.CloseEvent('close', { code: 1000, wasClean: true })); } }
+}
+const post2 = (t, e) => setTimeout(() => fire(t, e));
+Object.entries({ CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 }).forEach(([k, value]) => { dp(WebSocket, k, { value }); dp(WebSocket.prototype, k, { value }); });
+handled(WebSocket.prototype, ['open', 'message', 'error', 'close']);
+class EventSource extends EventTarget { constructor(u) { super(); hide(this, { url: new URL(S(u), $.base()).href, readyState: 0, withCredentials: false }); setTimeout(() => { this.readyState = 2; fire(this, new Event('error')); }); } close() { this.readyState = 2; } }
+Object.entries({ CONNECTING: 0, OPEN: 1, CLOSED: 2 }).forEach(([k, value]) => { dp(EventSource, k, { value }); dp(EventSource.prototype, k, { value }); });
+handled(EventSource.prototype, ['open', 'message', 'error']);
+class Notification extends EventTarget { constructor() { super(); post2(this, new Event('error')); } close() {} static requestPermission(f) { f?.('denied'); return Promise.resolve('denied'); } }
+hide(Notification, { permission: 'denied', maxActions: 0 }); handled(Notification.prototype, ['click', 'close', 'error', 'show']);
+// Nothing is kept in a database: opening one fails, as it does in other browsers' private windows.
+class IDBRequest extends EventTarget {} class IDBOpenDBRequest extends IDBRequest {} handled(IDBRequest.prototype, ['success', 'error', 'blocked', 'upgradeneeded']);
+class IDBFactory { open() { const r = new IDBOpenDBRequest(); hide(r, { result: undefined, error: null, readyState: 'pending', source: null, transaction: null }); setTimeout(() => { r.error = new DOMException('This browser keeps no databases.', 'InvalidStateError'); r.readyState = 'done'; fire(r, new Event('error', { bubbles: true, cancelable: true })); }); return r; } deleteDatabase() { return this.open(); } databases() { return Promise.resolve([]); } cmp(a, b) { return a < b ? -1 : a > b ? 1 : 0; } }
+const cookieList = () => document.cookie.split('; ').filter(Boolean).map((c) => { const i = c.indexOf('='); return { name: i < 0 ? '' : c.slice(0, i), value: c.slice(i + 1) }; });
+class CookieStore extends EventTarget {
+  async getAll(n) { n = n?.name ?? n; return cookieList().filter((c) => n === undefined || typeof n === 'object' || c.name === n); }
+  async get(n) { return (await this.getAll(n))[0] ?? null; }
+  async set(n, v) { const o = typeof n === 'object' ? n : { name: n, value: v }; document.cookie = `${o.name}=${o.value ?? ''}; path=${o.path ?? '/'}${o.domain ? `; domain=${o.domain}` : ''}${o.expires != null ? `; expires=${new Date(+o.expires).toUTCString()}` : ''}; samesite=${o.sameSite ?? 'strict'}; secure`; }
+  async delete(n) { const o = typeof n === 'object' ? n : { name: n }; await this.set({ ...o, value: '', expires: 0 }); }
+}
+handled(CookieStore.prototype, ['change']);
+class Scheduler { postTask(f, o = {}) { return new Promise((ok, no) => { if (o.signal?.aborted) return no(o.signal.reason); setTimeout(() => { try { ok(f()); } catch (e) { no(e); } }, o.delay ?? 0); }); } yield() { return new Promise((r) => setTimeout(r)); } }
+class LockManager { async request(n, o, f) { f ??= o; while (locks.has(n)) { if (o?.ifAvailable) return f(null); await locks.get(n); } const p = (async () => f({ name: S(n), mode: o?.mode ?? 'exclusive' }))(); const done = p.then(() => {}, () => {}).then(() => { if (locks.get(n) === done) locks.delete(n); }); locks.set(n, done); return p; } async query() { return { held: [], pending: [] }; } }
+const locks = new Map();
+class Geolocation { getCurrentPosition(ok, no) { setTimeout(() => no?.({ code: 1, message: 'Not allowed', PERMISSION_DENIED: 1, POSITION_UNAVAILABLE: 2, TIMEOUT: 3 })); } watchPosition(ok, no) { this.getCurrentPosition(ok, no); return 0; } clearWatch() {} }
+hide(Navigator.prototype, { locks: new LockManager(), geolocation: new Geolocation() });
+for (const k of 'atomic autoComplete braille braillelabel brailleRoleDescription busy checked colCount colIndex colSpan current description disabled expanded hasPopup hidden invalid keyShortcuts label level live modal multiLine multiSelectable orientation placeholder posInSet pressed readOnly relevant required roleDescription rowCount rowIndex rowSpan selected setSize sort valueMax valueMin valueNow valueText'.split(' ')) {
+  const a = 'aria-' + k.toLowerCase(), p = 'aria' + k[0].toUpperCase() + k.slice(1);
+  dp(Element.prototype, p, { get() { return this.getAttribute(a); }, set(v) { if (v == null) this.removeAttribute(a); else this.setAttribute(a, v); }, enumerable: true, configurable: true });
+}
+if (!('role' in Element.prototype)) dp(Element.prototype, 'role', { get() { return this.getAttribute('role'); }, set(v) { if (v == null) this.removeAttribute('role'); else this.setAttribute('role', v); }, enumerable: true, configurable: true });
+const spares = { Worker, SharedWorker, WebSocket, EventSource, Notification, IDBFactory, IDBRequest, IDBOpenDBRequest, CookieStore, Scheduler, LockManager, Geolocation, SVGAnimatedString, SVGPathElement: byTag.path, SVGUseElement: byTag.use, SVGGElement: byTag.g };
+for (const n of 'DocumentType ProcessingInstruction CDATASection NamedNodeMap DOMStringMap StyleSheetList CSSRule CSSRuleList MediaList NodeIterator StaticRange RadioNodeList DOMQuad SVGAnimatedLength SVGLength SVGPoint SVGMatrix IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBKeyRange ReportingObserver'.split(' ')) if (!(n in g)) spares[n] = blank(n);
+spares.CSSStyleRule = class CSSStyleRule extends spares.CSSRule {}; spares.CSSMediaRule = class CSSMediaRule extends spares.CSSRule {};
 const ctors = {
+  ...spares,
   Window, Navigator, Location, History, Storage, EventTarget, Event, ...kinds, DOMException, Node, Element, HTMLElement, SVGElement, SVGGraphicsElement, SVGSVGElement, ...classes, CharacterData, Text, Comment, Attr, Document, HTMLDocument, DocumentFragment, ShadowRoot, NodeList, HTMLCollection, DOMTokenList, CSSStyleDeclaration, CSSStyleSheet, DOMRect, DOMRectReadOnly, DOMPoint, DOMMatrix, Animation,
   MutationObserver, IntersectionObserver, ResizeObserver, PerformanceObserver, Performance, NodeFilter, TreeWalker, Range, Selection, DOMParser, XMLSerializer, CustomElementRegistry, MediaQueryList, Headers, Request, Response, AbortController, AbortSignal, XMLHttpRequest, XMLHttpRequestEventTarget, Blob, File, FileReader, FormData, ReadableStream, WritableStream, TransformStream, TextDecoder, TextEncoder, TextDecoderStream, URL, URLSearchParams,
   MessageChannel, MessagePort, BroadcastChannel, CanvasRenderingContext2D, OffscreenCanvasRenderingContext2D, CanvasGradient, CanvasPattern, OffscreenCanvas, WebGLRenderingContext, WebGL2RenderingContext, ...glClasses, WebGLActiveInfo, WebGLShaderPrecisionFormat, ImageBitmap, ImageData, TextMetrics, Path2D,
@@ -571,7 +618,7 @@ for (const [n, C] of Object.entries(ctors)) if (!Object.hasOwn(C.prototype, Symb
 hide(g, ctors);
 hide(g, {
   window: g, self: g, frames: g, parent: g, top: g, document, history: new History(), navigator, clientInformation: navigator, screen, console, performance, crypto, localStorage, sessionStorage, customElements: new CustomElementRegistry(), CSS, Image, Audio, Option, XMLDocument: Document, webkitURL: URL, StyleSheet: CSSStyleSheet,
-  fetch, setTimeout, setInterval, clearTimeout, clearInterval: clearTimeout, requestAnimationFrame, cancelAnimationFrame, requestIdleCallback, cancelIdleCallback: clearTimeout, queueMicrotask, btoa, atob, structuredClone, createImageBitmap, getComputedStyle, reportError: fail, matchMedia: (q) => new MediaQueryList(S(q)), getSelection: () => selection,
+  fetch, setTimeout, setInterval, clearTimeout, clearInterval: clearTimeout, requestAnimationFrame, cancelAnimationFrame, requestIdleCallback, cancelIdleCallback: clearTimeout, queueMicrotask, indexedDB: new IDBFactory(), cookieStore: new CookieStore(), scheduler: new Scheduler(), btoa, atob, structuredClone, createImageBitmap, getComputedStyle, reportError: fail, matchMedia: (q) => new MediaQueryList(S(q)), getSelection: () => selection,
   postMessage(d) { post(g, structuredClone(d), { origin: location.origin, source: g }); },
   scrollTo(a, b) { const o = whereTo(a, b), s = scroll(); $.scroll(+(o.left ?? s[0]) || 0, +(o.top ?? s[1]) || 0); }, scrollBy(a, b) { const o = whereTo(a, b), s = scroll(); $.scroll(s[0] + (+o.left || 0), s[1] + (+o.top || 0)); },
   alert(m = '') { $.dialog('alert', S(m), ''); }, confirm(m = '') { return $.dialog('confirm', S(m), '') !== null; }, prompt(m = '', d = '') { return $.dialog('prompt', S(m), S(d)); },
